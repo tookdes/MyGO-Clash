@@ -41,7 +41,8 @@ type server struct {
 	paths   Paths
 	started time.Time
 
-	updating sync.Mutex // one update at a time
+	updating  sync.Mutex // one update at a time
+	lifecycle sync.Mutex // serialize whole stop/start pairs, not just assignment of the PID
 
 	mu       sync.Mutex
 	core     *exec.Cmd
@@ -80,12 +81,15 @@ func Run(ctx context.Context, cfg Config) error {
 				return coreapi.Dial(ctx, coreAddr)
 			},
 			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     30 * time.Second,
 		},
 		FlushInterval: -1, // streams (traffic, logs) flush every write
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			writeError(w, http.StatusBadGateway, fmt.Errorf("the core is not running: %v", err))
 		},
 	}
+	defer s.logFile.Close()
+	defer s.proxy.Transport.(*http.Transport).CloseIdleConnections()
 	ln, err := listen(p.Socket, cfg.Owner)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", p.Socket, err)
@@ -101,8 +105,10 @@ func Run(ctx context.Context, cfg Config) error {
 	mux.HandleFunc("POST "+PathUpdateApply, s.handleUpdateApply)
 	mux.Handle("/", s.proxy)
 	srv := &http.Server{
-		Handler:     s.authorize(mux),
-		ConnContext: connContext,
+		Handler:           s.authorize(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ConnContext:       connContext,
 	}
 	go func() {
 		<-ctx.Done()
@@ -148,7 +154,12 @@ func (s *server) status() Status {
 func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 	var req StartRequest
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
-	s.stopCore()
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	s.stopCoreLocked()
 	if err := s.startCore(req); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -170,6 +181,7 @@ func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, fmt.Errorf("the core exited: %s", s.status().CoreError))
 			return
 		case <-ctx.Done():
+			s.stopCoreLocked()
 			writeError(w, http.StatusGatewayTimeout, errors.New("the core did not answer"))
 			return
 		case <-time.After(100 * time.Millisecond):
@@ -202,7 +214,9 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("an update is under way"))
 		return
 	}
-	s.stopCore()
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	s.stopCoreLocked()
 	if err := apply(s.paths); err != nil {
 		s.updating.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
@@ -250,7 +264,9 @@ func (s *server) startCore(req StartRequest) error {
 		return err
 	}
 	if _, err := stdin.Write(append(line, '\n')); err != nil {
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return err
 	}
 	done := make(chan struct{})
@@ -279,6 +295,12 @@ func (s *server) startCore(req StartRequest) error {
 // stopCore stops the core: closing its input makes it clean its routes up
 // and exit; it is killed if it has not within five seconds.
 func (s *server) stopCore() {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	s.stopCoreLocked()
+}
+
+func (s *server) stopCoreLocked() {
 	s.mu.Lock()
 	cmd, in, done := s.core, s.coreIn, s.coreDone
 	s.core, s.coreIn = nil, nil

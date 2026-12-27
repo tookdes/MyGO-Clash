@@ -11,23 +11,28 @@ import (
 
 // Routes the core adds to mihomo's REST API.
 const (
-	PathHealth        = "/mygo/health"
-	PathApply         = "/mygo/apply"
-	PathValidate      = "/mygo/validate"
-	PathGeneral       = "/mygo/general"
-	PathGeoUpdate     = "/mygo/geo/update"
-	PathRulesDisable  = "/mygo/rules/disable"
-	PathRulesMatch    = "/mygo/rules/match"
-	PathShutdown      = "/mygo/shutdown"
-	PathTSStatus      = "/mygo/tailscale/status"
-	PathTSWatch       = "/mygo/tailscale/watch"
-	PathTSLogin       = "/mygo/tailscale/login"
-	PathTSLogout      = "/mygo/tailscale/logout"
-	PathTSPrefs       = "/mygo/tailscale/prefs"
-	PathTSPing        = "/mygo/tailscale/ping"
-	PathTSPost        = "/mygo/tailscale/post"
-	PathGeoIP         = "/mygo/geoip"
-	PathTSStateExport = "/mygo/tailscale/state"
+	PathHealth         = "/mygo/health"
+	PathApply          = "/mygo/apply"
+	PathValidate       = "/mygo/validate"
+	PathGeneral        = "/mygo/general"
+	PathGeoUpdate      = "/mygo/geo/update"
+	PathGeoFiles       = "/mygo/geo/files"
+	PathEasyTier       = "/mygo/easytier/status"
+	PathSequences      = "/mygo/sequences"
+	PathSequenceSelect = "/mygo/sequences/select"
+	PathSequenceProbe  = "/mygo/sequences/probe"
+	PathRulesDisable   = "/mygo/rules/disable"
+	PathRulesMatch     = "/mygo/rules/match"
+	PathShutdown       = "/mygo/shutdown"
+	PathTSStatus       = "/mygo/tailscale/status"
+	PathTSWatch        = "/mygo/tailscale/watch"
+	PathTSLogin        = "/mygo/tailscale/login"
+	PathTSLogout       = "/mygo/tailscale/logout"
+	PathTSPrefs        = "/mygo/tailscale/prefs"
+	PathTSPing         = "/mygo/tailscale/ping"
+	PathTSPost         = "/mygo/tailscale/post"
+	PathGeoIP          = "/mygo/geoip"
+	PathTSStateExport  = "/mygo/tailscale/state"
 )
 
 // Bootstrap is what the core needs to start, which the app or the service
@@ -53,8 +58,24 @@ type Bootstrap struct {
 	ExitWithStdin bool `json:"exitWithStdin"`
 }
 
+// FeatureLevel is independent of the privileged launcher protocol. Older
+// services may still run ordinary profiles, but cannot silently ignore a
+// routing policy or an embedded network they do not understand.
+const FeatureLevel = 1
+
+type GeoFile struct {
+	Name    string `json:"name"`
+	Size    int64  `json:"size"`
+	Updated int64  `json:"updated"`
+	Path    string `json:"path"`
+	Mode    string `json:"mode"`
+	Error   string `json:"error,omitempty"`
+}
+
 // Health describes a running core.
 type Health struct {
+	Features    int       `json:"features"`
+	Stage       string    `json:"stage,omitempty"`
 	Version     string    `json:"version"`     // the app version of the core binary
 	CoreVersion string    `json:"coreVersion"` // mihomo's version
 	PID         int       `json:"pid"`
@@ -70,10 +91,13 @@ type Health struct {
 type ApplyRequest struct {
 	Config    string           `json:"config"` // YAML
 	Tailscale *TailscaleConfig `json:"tailscale,omitempty"`
+	EasyTier  *EasyTierConfig  `json:"easyTier,omitempty"`
+	Sequences []Sequence       `json:"sequences,omitempty"`
 }
 
 // ApplyResponse reports how applying went.
 type ApplyResponse struct {
+	MixedPort  int      `json:"mixedPort"`
 	ConfigHash string   `json:"configHash"`
 	Warnings   []string `json:"warnings,omitempty"`
 }

@@ -13,7 +13,9 @@ func TestPlaceOf(t *testing.T) {
 		"connections": {"activity", "connections"}, "stats": {"activity", "stats"}, "logs": {"activity", "logs"},
 		"connectivity": {"connectivity", ""}, "tailscale": {"tailscale", ""},
 		"providers": {"proxies", "providers"}, "rules": {"rules", ""}, "settings": {"settings", ""},
-		"nowhere": {"", ""},
+		"easytier": {"tailscale", "easytier"}, "tailnet": {"tailscale", "tailnet"},
+		"sequences": {"proxies", "sequences"},
+		"nowhere":   {"", ""},
 	} {
 		if pl, tab := placeOf(page); pl != want[0] || tab != want[1] {
 			t.Errorf("placeOf(%q) = %q, %q; want %q, %q", page, pl, tab, want[0], want[1])

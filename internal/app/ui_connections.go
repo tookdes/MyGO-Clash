@@ -20,6 +20,8 @@ import (
 // connsPage is what the connections page keeps between frames.
 type connsPage struct {
 	started   bool
+	mount     uint64
+	request   uint64
 	snap      coreapi.Connections
 	snapSig   *ui.Signal[coreapi.Connections]
 	closed    []coreapi.Connection
@@ -102,6 +104,28 @@ func (s *connsPage) ensure() {
 	}
 	if s.table == nil {
 		s.table = ui.NewSignal(false)
+	}
+}
+
+func (s *connsPage) release() {
+	s.started = false
+	s.mount++
+	s.request++
+	s.snap, s.closed, s.ends, s.total = coreapi.Connections{}, nil, nil, 0
+	if s.snapSig != nil {
+		s.snapSig.Set(s.snap)
+		s.closedSig.Set(nil)
+		s.totalSig.Set(0)
+		s.paused.Set(false)
+		s.detail.Set("")
+		s.detailOn.Set(false)
+	}
+}
+
+func (s *connsPage) accept(v coreapi.Connections) {
+	if s.started && !s.paused.Peek() {
+		s.snap = v
+		s.snapSig.Set(v)
 	}
 }
 
@@ -192,23 +216,28 @@ func (m *mainUI) connectionsView() {
 	s, a := &m.connPage, m.a
 	s.ensure()
 
-	if !s.started {
-		s.started = true
-		win := m.window()
-		go follow(a.ctx, a.conns, func(v coreapi.Connections) {
-			if win == nil {
-				return
-			}
-			win.Update(func() {
-				if !s.paused.Peek() {
-					s.snap = v
-					s.snapSig.Set(v)
-				}
-			})
-		})
+	// Reuse the window subscription; do not retain a second snapshot queue
+	// (or a follower bound to the entire application's lifetime).
+	s.started = true
+	s.mount++
+	mount := s.mount
+	ui.OnCleanup(func() {
+		if s.mount == mount {
+			s.release()
+		}
+	})
+	if a.conns != nil {
+		if v, ok := a.conns.Last(); ok {
+			s.accept(v)
+		}
 	}
 
 	loadClosed := func(q string) {
+		if s.mount != mount {
+			return
+		}
+		s.request++
+		request := s.request
 		win := m.window()
 		go func() {
 			page, err := (Stats{a}).Closed(context.Background(), usage.ClosedQuery{Filter: strings.TrimSpace(q), Limit: 500})
@@ -216,13 +245,17 @@ func (m *mainUI) connectionsView() {
 				return
 			}
 			win.Update(func() {
-				s.closed = s.closed[:0]
+				if s.mount != mount || s.request != request || s.search.Peek() != q {
+					return
+				}
+				s.closed = make([]coreapi.Connection, 0, len(page.Items))
+				s.ends = make(map[string]time.Time, len(page.Items))
 				for _, it := range page.Items {
 					s.closed = append(s.closed, fromClosed(it))
 					s.ends[it.ID] = it.End
 				}
 				s.total = page.Total
-				s.closedSig.Set(slices.Clone(s.closed))
+				s.closedSig.Set(s.closed)
 				s.totalSig.Set(page.Total)
 			})
 		}()

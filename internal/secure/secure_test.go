@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -56,7 +57,9 @@ func TestOpenWithFileKeyringKeepsKey(t *testing.T) {
 	if err := sec.Set("webdav.password", "s3cret"); err != nil {
 		t.Fatal(err)
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("secrets: %v, %v", fi, err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // see TestPrivateFileDACL
 		t.Fatalf("mode %v", fi.Mode().Perm())
 	}
 	s2, err := Open("MyGO-Clash Test", dir)

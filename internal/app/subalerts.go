@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
 )
 
@@ -24,6 +26,10 @@ const rollbackWindow = 10 * time.Minute
 // core refused a configuration right after the profile was updated, and
 // reports whether it did.
 func (a *App) rollbackAfter(ctx context.Context, applyErr error) bool {
+	var apiErr *coreapi.APIError
+	if !errors.Is(applyErr, profiles.ErrInvalidYAML) && (!errors.As(applyErr, &apiErr) || apiErr.Status != 400) {
+		return false
+	}
 	if !a.settings.Get().Subscriptions.Rollback {
 		return false
 	}

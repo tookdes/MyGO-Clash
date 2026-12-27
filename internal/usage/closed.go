@@ -43,14 +43,17 @@ func (s *Store) recordClosed(c *coreapi.Connection, final Entry, end time.Time) 
 	if cc == Unknown {
 		cc = ""
 	}
-	s.closed = append(s.closed, Closed{
+	item := Closed{
 		ID: c.ID, Start: c.Start, End: end, Network: c.Metadata.Network, Type: c.Metadata.Type,
 		Host: host, DestinationIP: c.Metadata.DestinationIP, DestinationPort: c.Metadata.DestinationPort, SourceIP: c.Metadata.SourceIP,
 		Process: c.Metadata.Process, ProcessPath: c.Metadata.ProcessPath, Rule: c.Rule, RulePayload: c.RulePayload,
 		Chains: c.Chains, Country: cc, Up: max(final.Up, c.Upload), Down: max(final.Down, c.Download),
-	})
-	if n := len(s.closed) - maxClosed; n > 0 {
-		s.closed = append([]Closed(nil), s.closed[n:]...)
+	}
+	if len(s.closed) < maxClosed {
+		s.closed = append(s.closed, item)
+	} else {
+		s.closed[s.closedHead] = item
+		s.closedHead = (s.closedHead + 1) % maxClosed
 	}
 	s.closedDirty = true
 }
@@ -84,7 +87,7 @@ func (s *Store) Closed(q ClosedQuery) ClosedPage {
 	}
 	page := ClosedPage{Items: []Closed{}, Kept: maxClosed}
 	for i := len(s.closed) - 1; i >= 0; i-- {
-		c := s.closed[i]
+		c := s.closed[(s.closedHead+i)%maxClosed]
 		if f != "" && !closedMatches(c, f) {
 			continue
 		}
@@ -108,7 +111,7 @@ func closedMatches(c Closed, f string) bool {
 // ClearClosed forgets the closed connections.
 func (s *Store) ClearClosed() error {
 	s.mu.Lock()
-	s.closed = nil
+	s.closed, s.closedHead = nil, 0
 	s.closedDirty = true
 	s.mu.Unlock()
 	return s.Flush()
@@ -124,9 +127,9 @@ func (s *Store) loadClosed() {
 	var list []Closed
 	if json.Unmarshal(data, &list) == nil {
 		if n := len(list) - maxClosed; n > 0 {
-			list = list[n:]
+			list = append([]Closed(nil), list[n:]...)
 		}
-		s.closed = list
+		s.closed, s.closedHead = list, 0
 	}
 }
 
@@ -136,10 +139,12 @@ func (s *Store) closedData() []byte {
 		return nil
 	}
 	s.closedDirty = false
-	data, _ := json.Marshal(s.closed)
-	if s.closed == nil {
-		data = []byte("[]")
+	// Preserve the oldest-first JSON format without copying the records.
+	ordered := make([]*Closed, len(s.closed))
+	for i := range ordered {
+		ordered[i] = &s.closed[(s.closedHead+i)%maxClosed]
 	}
+	data, _ := json.Marshal(ordered)
 	return data
 }
 

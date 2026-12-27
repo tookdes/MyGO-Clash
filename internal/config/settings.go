@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/tools"
 )
@@ -59,7 +60,9 @@ type Settings struct {
 	RuleSets []RuleSet `json:"ruleSets,omitempty"`
 	// ProxyChains front some proxies with others: the matched ones dial
 	// through their front first.
-	ProxyChains []ProxyChain `json:"proxyChains,omitempty"`
+	ProxyChains    []ProxyChain       `json:"proxyChains,omitempty"`
+	ProxySequences []coreapi.Sequence `json:"proxySequences,omitempty"`
+	EasyTier       EasyTier           `json:"easyTier"`
 	// WiFiRules act once each time the computer joins the network they
 	// name: the profile to switch to, the proxy and TUN to turn on or off,
 	// the mode to set. A nil switch keeps what there is.
@@ -313,9 +316,11 @@ type RuleSet struct {
 // ProxyChain fronts the proxies whose name matches with a node or group of
 // the profile: a chain, as dialer-proxy sets it.
 type ProxyChain struct {
-	Match   string `json:"match"`   // a name, or a regular expression of names
-	Through string `json:"through"` // the node or group that fronts them
-	Enabled bool   `json:"enabled"`
+	Match      string `json:"match"`   // a name, or a regular expression of names
+	Through    string `json:"through"` // the node or group that fronts them
+	Enabled    bool   `json:"enabled"`
+	ProfileUID string `json:"profileUid,omitempty"` // empty for legacy all-profile rules
+	Replace    bool   `json:"replace,omitempty"`    // only applies within a named profile
 }
 
 // WiFiRule is what to do when the computer joins a Wi-Fi network.
@@ -663,8 +668,9 @@ func Defaults() Settings {
 		Lightweight: Lightweight{
 			DelayMinutes: 10,
 		},
-		Updates: Updates{AutoCheck: true, Interval: "daily"},
-		Logs:    Logs{Level: "info", MaxSizeMB: 8, MaxFiles: 5, AutoCleanDays: 7},
+		Updates:  Updates{AutoCheck: true, Interval: "daily"},
+		Logs:     Logs{Level: "info", MaxSizeMB: 8, MaxFiles: 5, AutoCleanDays: 7},
+		EasyTier: EasyTier{Mode: "off", Priority: "ask", Coexist: true, MagicDNS: true},
 		Tailscale: Tailscale{
 			Mode:           "off",
 			ProxyName:      "Tailscale",
@@ -918,6 +924,9 @@ func (s *Settings) Normalize() error {
 		s.Logs.MaxFiles = d.Logs.MaxFiles
 	}
 
+	if err := s.normalizeRouting(); err != nil {
+		return err
+	}
 	ts := &s.Tailscale
 	if !oneOf(ts.Mode, "off", "embedded", "system") {
 		ts.Mode = "off"

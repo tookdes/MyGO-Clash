@@ -14,6 +14,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/service"
 	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
 	"github.com/mygo-clash/mygo-clash/internal/webrtc"
@@ -146,7 +147,7 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 		structural := changed(func(s config.Settings) any {
 			c := s.Clash
 			c.Mode = ""
-			return []any{c, s.Tun, s.DNS, s.BuiltinEnhanced, s.Tailscale, s.RuleSets, s.ProxyChains}
+			return []any{c, s.Tun, s.DNS, s.BuiltinEnhanced, s.Tailscale, s.RuleSets, s.ProxyChains, s.ProxySequences, s.EasyTier}
 		})
 		switch {
 		case structural:
@@ -349,12 +350,13 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	sp := st.SystemProxy
 	if !sp.Enabled {
 		a.guard.Stop()
-		a.pac.Close()
 		if !a.snapshot().SystemProxy && (!a.lastSysApplied || !a.lastSysSpec.want.Enabled) {
+			a.pac.Close()
 			return nil
 		}
 		err := a.sysproxySet(sysproxy.Proxy{Enabled: false})
 		if err == nil {
+			a.pac.Close()
 			a.lastSysSpec = sysProxySpec{want: sysproxy.Proxy{Enabled: false}}
 			a.lastSysApplied = true
 		} else {
@@ -366,7 +368,7 @@ func (a *App) applySystemProxy(st config.Settings) error {
 		})
 		return err
 	}
-	if a.core != nil && a.core.Client() == nil {
+	if a.core != nil && (a.core.Client() == nil || !a.snapshot().Ready || a.snapshot().MixedPort != st.Clash.MixedPort) {
 		// The proxy goes on once the core runs: until then it would break
 		// every connection.
 		return nil
@@ -383,14 +385,20 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	if st.Tailscale.Mode == "system" && st.Tailscale.Coexist {
 		want.Bypass = append(want.Bypass, "*.ts.net", "100.64.0.0/10")
 	}
+	if mesh := a.et.routes(st.EasyTier); mesh != nil && mesh.Mode == "system" && a.ts != nil {
+		if _, routes, err := enhance.MeshPrefixes(a.ts.tailnet(st), *mesh); err == nil {
+			want.Bypass = append(want.Bypass, routes...)
+			if mesh.MagicDNS {
+				want.Bypass = append(want.Bypass, "*."+mesh.Zone)
+			}
+		}
+	}
 	if sp.PAC {
 		url, err := a.pac.Serve(sysproxy.RenderPAC(sp.PACScript, sp.Host, st.Clash.MixedPort))
 		if err != nil {
 			return err
 		}
 		want.PAC = url
-	} else {
-		a.pac.Close()
 	}
 	spec := sysProxySpec{
 		want:          want,
@@ -401,8 +409,12 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	if a.lastSysApplied && a.snapshot().SystemProxy && sysProxySpecEqual(a.lastSysSpec, spec) {
 		return nil
 	}
+	a.guard.Stop()
 	err := a.sysproxySet(want)
 	if err == nil {
+		if !sp.PAC {
+			a.pac.Close()
+		}
 		a.lastSysSpec = spec
 		a.lastSysApplied = true
 	} else {
@@ -415,7 +427,7 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	if err != nil {
 		return err
 	}
-	if sp.Guard {
+	if sp.Guard && a.setSysProxy == nil {
 		a.guard.OnFix = func() { log.Printf("the system proxy was changed; set it again") }
 		a.guard.OnFail = func(err error) {
 			a.notify(Notice{Level: "warning", Message: tr(a, "guardStopped"), Detail: err.Error(), Page: "settings/network"})
@@ -490,6 +502,10 @@ func webrtcHandling(st config.Settings, tunAvailable bool) webrtc.Handling {
 
 // applyWebRTC sets the browsers' WebRTC policy for the settings.
 func (a *App) applyWebRTC(st config.Settings) {
+	if a.setSysProxy != nil {
+		// A simulated system proxy must never write real browser policies.
+		return
+	}
 	h := webrtcHandling(st, a.snapshot().TunAvailable)
 	if err := webrtc.Apply(h, filepath.Join(a.dirs.Data, "webrtc-policy.json")); err != nil {
 		log.Printf("webrtc policy: %v", err)
@@ -568,9 +584,24 @@ func (a *App) registerHotkeys(st config.Settings) {
 // syncable is the part of the settings that syncs between devices:
 // everything but what belongs to one device.
 func syncable(s config.Settings) map[string]any {
+	// Older clients ignore profileUid and would apply a private override
+	// to every subscription. Only share explicitly global chain rules.
+	var global []config.ProxyChain
+	for _, r := range s.ProxyChains {
+		if r.ProfileUID == "" {
+			r.Replace = false
+			global = append(global, r)
+		}
+	}
+	s.ProxyChains = global
 	data, _ := json.Marshal(s)
 	var m map[string]any
 	_ = json.Unmarshal(data, &m)
+	// A missing field means “keep the other device's value” in a merge
+	// patch. Send an explicit empty list when the last global rule is gone.
+	if len(global) == 0 {
+		m["proxyChains"] = []any{}
+	}
 	for _, k := range deviceKeys {
 		delete(m, k)
 	}
@@ -601,4 +632,4 @@ func syncable(s config.Settings) map[string]any {
 }
 
 // deviceKeys are settings of one device, which never sync.
-var deviceKeys = []string{"sync", "coreMode", "silentStart", "hotkeys", "lightweight", "logs", "backup", "dns", "updates", "agent"}
+var deviceKeys = []string{"easyTier", "proxySequences", "sync", "coreMode", "silentStart", "hotkeys", "lightweight", "logs", "backup", "dns", "updates", "agent"}

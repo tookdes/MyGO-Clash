@@ -608,6 +608,15 @@ func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
 				errs = append(errs, err)
 				continue
 			}
+			if raw, exists := m["proxyChains"]; exists {
+				b, _ := json.Marshal(raw)
+				var remote []config.ProxyChain
+				if err := json.Unmarshal(b, &remote); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				m["proxyChains"] = mergeGlobalChains(s.a.settings.Get().ProxyChains, remote)
+			}
 			mergeSyncable(settingsPatch, m)
 		case path == pathTailscale && data != nil:
 			var m map[string]any
@@ -690,6 +699,27 @@ func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Keep local rules at their previous priority when another device updates
+// global rules. A remote setting cannot consent to replacing a local front.
+func mergeGlobalChains(local, remote []config.ProxyChain) []config.ProxyChain {
+	var globals, out []config.ProxyChain
+	for _, r := range remote {
+		if r.ProfileUID == "" {
+			r.Replace = false
+			globals = append(globals, r)
+		}
+	}
+	for _, r := range local {
+		if r.ProfileUID != "" {
+			out = append(out, r)
+		} else if len(globals) > 0 {
+			out = append(out, globals[0])
+			globals = globals[1:]
+		}
+	}
+	return append(out, globals...)
 }
 
 // mergeSyncable writes the remote values of synced settings into a patch.

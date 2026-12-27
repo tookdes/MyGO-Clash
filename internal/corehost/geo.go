@@ -3,27 +3,31 @@ package corehost
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
+	geo "github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/mmdb"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/oschwald/maxminddb-golang"
 
+	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/corehost/geodata"
+	"github.com/mygo-clash/mygo-clash/internal/geocheck"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
-// geoMirrors serve the files of MetaCubeX/meta-rules-dat, GitHub last:
-// it is out of reach on many networks, and mihomo would try nothing else.
 var geoMirrors = []string{
 	"https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
 	"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
@@ -32,101 +36,275 @@ var geoMirrors = []string{
 }
 
 type geoFile struct {
-	key  string        // its key under geox-url
-	name string        // its name in meta-rules-dat
-	path func() string // where mihomo looks for it
-	mmdb bool
+	key, name string
+	path      func() string
 }
 
-// ensureGeo downloads the geo databases a configuration uses and the home
-// lacks. mihomo would download them itself while parsing the
-// configuration, directly from GitHub alone, and fail to start where
-// GitHub is out of reach: on a new machine, everything else works.
-func ensureGeo(ctx context.Context, raw string) {
-	cfg, err := yamlx.Parse([]byte(raw))
-	if err != nil {
-		return // the parse reports it
-	}
-	text := strings.ToUpper(raw)
-	datMode, _ := cfg.Bool("geodata-mode")
-	var need []geoFile
-	if strings.Contains(text, "GEOIP") {
-		if datMode {
-			need = append(need, geoFile{"geoip", "geoip.dat", C.Path.GeoIP, false})
-		} else {
-			need = append(need, geoFile{"mmdb", "geoip.metadb", C.Path.MMDB, true})
-		}
-	}
-	if strings.Contains(text, "GEOSITE") {
-		need = append(need, geoFile{"geosite", "geosite.dat", C.Path.GeoSite, false})
-	}
-	if strings.Contains(text, "IP-ASN") {
-		need = append(need, geoFile{"asn", "GeoLite2-ASN.mmdb", C.Path.ASN, true})
-	}
-	// The app waits a minute for the answer.
-	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
-	defer cancel()
-	urls := cfg.Map("geox-url")
-	for _, f := range need {
-		path := f.path()
-		if path == "" {
-			continue
-		}
-		if _, err := os.Stat(path); err == nil {
-			continue
-		}
-		// The copy this build carries, before any download.
-		if b, ok := geodata.Read(f.name); ok {
-			err := place(path, bytes.NewReader(b), f.mmdb)
-			if err == nil {
-				log.Infoln("[Geo] %s from the app", filepath.Base(path))
-				continue
-			}
-			log.Warnln("[Geo] the app's %s: %v", f.name, err)
-		}
-		var sources []string
-		if urls != nil {
-			if u := strings.TrimSpace(urls.String(f.key)); u != "" {
-				sources = append(sources, u)
-			}
-		}
-		for _, m := range geoMirrors {
-			if u := m + f.name; !slices.Contains(sources, u) {
-				sources = append(sources, u)
-			}
-		}
-		var errs []string
-		for _, u := range sources {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Infoln("[Geo] downloading %s from %s", filepath.Base(path), u)
-			if err := download(ctx, u, path, f.mmdb); err != nil {
-				log.Warnln("[Geo] %s: %v", u, err)
-				errs = append(errs, err.Error())
-				continue
-			}
-			errs = nil
-			break
-		}
-		if errs != nil {
-			log.Errorln("[Geo] no source of %s worked", f.name)
-		}
-	}
+var databases = []geoFile{
+	{"asn", "GeoLite2-ASN.mmdb", C.Path.ASN},
+	{"mmdb", "geoip.metadb", C.Path.MMDB},
+	{"geoip", "geoip.dat", C.Path.GeoIP},
+	{"geosite", "geosite.dat", C.Path.GeoSite},
 }
 
-// download fetches url into path.
-func download(ctx context.Context, url, path string, isMMDB bool) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// A rule type, optionally inside a logical rule, or a DNS policy prefix.
+// Never inspect comments, proxy names or geox-url: MyGO fills in all four URLs.
+var geoToken = regexp.MustCompile(`(?i)(?:^|\()\s*(?:SRC-)?(IP-ASN|GEOIP|GEOSITE)\s*[:,]`)
+
+type geoPlan struct {
+	need     map[string]bool // true: required; false: offline preseed only
+	sources  map[string]string
+	interval time.Duration
+}
+
+func planGeo(cfg *yamlx.Map) geoPlan {
+	p := geoPlan{need: map[string]bool{}, sources: map[string]string{}}
+	if auto, _ := cfg.Bool("geo-auto-update"); auto {
+		h, _ := cfg.Int("geo-update-interval")
+		if h <= 0 || h > 168 {
+			h = 24
+		}
+		p.interval = time.Duration(h) * time.Hour
+	}
+	ip := "mmdb"
+	if dat, _ := cfg.Bool("geodata-mode"); dat {
+		ip = "geoip"
+	}
+	for _, f := range databases {
+		p.sources[f.key] = strings.TrimSpace(cfg.Map("geox-url").String(f.key))
+	}
+	mark := func(s string) {
+		for _, match := range geoToken.FindAllStringSubmatch(s, -1) {
+			switch strings.ToUpper(match[1]) {
+			case "IP-ASN":
+				p.need["asn"] = true
+			case "GEOIP":
+				p.need[ip] = true
+			case "GEOSITE":
+				p.need["geosite"] = true
+			}
+		}
+	}
+	var scan func(any)
+	scan = func(x any) {
+		switch v := x.(type) {
+		case string:
+			mark(v)
+		case []any:
+			for _, item := range v {
+				scan(item)
+			}
+		case *yamlx.Map:
+			v.Range(func(k string, val any) bool { mark(k); scan(val); return true })
+		}
+	}
+	for _, k := range []string{"rules", "sub-rules", "dns", "sniffer", "hosts"} {
+		scan(cfg.Value(k))
+	}
+	dns := cfg.Map("dns")
+	if enabled, _ := dns.Bool("enable"); enabled {
+		ff := dns.Map("fallback-filter")
+		if b, ok := ff.Bool("geoip"); b || (!ok && len(dns.Slice("fallback")) != 0) {
+			p.need[ip] = true
+		}
+		if len(ff.Slice("geosite")) != 0 {
+			p.need["geosite"] = true
+		}
+	}
+	providers := cfg.Map("rule-providers")
+	for _, name := range providers.Keys() {
+		pr := providers.Map(name)
+		if !strings.EqualFold(pr.String("behavior"), "classical") {
+			continue
+		}
+		scan(pr.Value("payload"))
+		// The contents of a remote classical provider may not be known until
+		// after initialization. Never block on the network solely for that.
+		if pr.String("type") != "inline" {
+			for _, k := range []string{ip, "geosite", "asn"} {
+				if _, found := p.need[k]; !found {
+					p.need[k] = false
+				}
+			}
+		}
+	}
+	return p
+}
+
+// geoStore is serialized with parsing and apply. Only cache expensive DAT
+// validation; MMDBs must actually open under the current process identity.
+type geoStore struct {
+	checked map[string]os.FileInfo
+	plan    geoPlan
+	next    time.Time
+}
+
+func (g *geoStore) check(path, key string) error {
+	if key == "asn" || key == "mmdb" {
+		return geocheck.Check(path, key)
+	}
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	// A source out of reach fails fast and leaves the time to the next.
+	if old := g.checked[path]; old != nil && os.SameFile(old, fi) && old.Size() == fi.Size() && fi.ModTime() == old.ModTime() {
+		return nil
+	}
+	if err := geocheck.Check(path, key); err != nil {
+		return err
+	}
+	if g.checked == nil {
+		g.checked = make(map[string]os.FileInfo)
+	}
+	g.checked[path] = fi
+	return nil
+}
+
+func databasePath(f geoFile) (string, error) {
+	path := f.path()
+	if path == "" {
+		if _, err := os.ReadDir(C.Path.HomeDir()); err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("empty %s path under %s", f.key, C.Path.HomeDir())
+	}
+	return filepath.Abs(path)
+}
+
+func (g *geoStore) prepare(ctx context.Context, mode, raw string) (geoPlan, error) {
+	if ctx.Err() != nil {
+		return geoPlan{}, ctx.Err()
+	}
+	cfg, err := yamlx.Parse([]byte(raw))
+	if err != nil {
+		return geoPlan{}, err
+	}
+	p := planGeo(cfg)
+	// Presence of an ASN rule cannot always be deduced locally (providers,
+	// scripts). Preseed a missing built-in copy without a network request.
+	if _, known := p.need["asn"]; !known {
+		if path := C.Path.ASN(); path != "" {
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				p.need["asn"] = false
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
+	defer cancel()
+	for _, f := range databases {
+		required, used := p.need[f.key]
+		if !used {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return p, err
+		}
+		path, err := databasePath(f)
+		if err == nil {
+			err = g.ensure(ctx, f, path, p.sources[f.key], required)
+		}
+		if err != nil {
+			// Never pass a known bad file to InitASN/InitGeoIP: mihomo
+			// otherwise unlinks it even for access and mmap errors.
+			if !required && f.key == "asn" && !cfg.Has("rule-providers") {
+				log.Warnln("[Geo] optional %s %s: %v", f.key, path, err)
+				continue
+			}
+			return p, fmt.Errorf("geo [%s] %s %s: %w", mode, f.key, path, err)
+		}
+	}
+	return p, nil
+}
+
+func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string, required bool) error {
+	err := g.check(path, f.key)
+	if err == nil {
+		return nil
+	}
+	missing := errors.Is(err, os.ErrNotExist)
+	if !missing && !errors.Is(err, geocheck.Invalid) {
+		return err
+	}
+	if !missing {
+		log.Warnln("[Geo] %s: %v; keeping file until a verified replacement is ready", path, err)
+	}
+	if f.key == "asn" {
+		alias := filepath.Join(filepath.Dir(path), f.name)
+		if r, openErr := os.Open(alias); openErr == nil {
+			placeErr := place(path, r, f.key)
+			_ = r.Close()
+			if placeErr == nil {
+				log.Infoln("[Geo] %s from %s", path, alias)
+				return nil
+			}
+			log.Warnln("[Geo] %s: %v", alias, placeErr)
+		}
+	}
+	if b, ok := geodata.Read(f.name); ok {
+		if e := place(path, bytes.NewReader(b), f.key); e == nil {
+			log.Infoln("[Geo] %s from the app", path)
+			return nil
+		} else if !errors.Is(e, geocheck.Invalid) {
+			return e
+		}
+	}
+	if !required {
+		if missing {
+			return nil
+		}
+		return err
+	}
+	if e := fetchGeo(ctx, f, path, preferred); e != nil {
+		return errors.Join(err, e)
+	}
+	return nil
+}
+
+func fetchGeo(ctx context.Context, f geoFile, path, preferred string) error {
+	var sources []string
+	if preferred != "" {
+		sources = append(sources, preferred)
+	}
+	for _, mirror := range geoMirrors {
+		if u := mirror + f.name; !slices.Contains(sources, u) {
+			sources = append(sources, u)
+		}
+	}
+	var errs []error
+	for _, raw := range sources {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+			errs = append(errs, errors.New("invalid geo source URL"))
+			continue
+		}
+		one, cancel := context.WithTimeout(ctx, 14*time.Second)
+		err = download(one, raw, path, f.key)
+		cancel()
+		if err == nil {
+			log.Infoln("[Geo] %s from %s", path, u.Hostname())
+			return nil
+		}
+		// A custom URL may include a token in its userinfo, path or query.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", u.Hostname(), err))
+	}
+	return errors.Join(errs...)
+}
+
+func download(ctx context.Context, raw, path, key string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return err
+	}
 	client := &http.Client{Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   8 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 6 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 8 * time.Second, DisableKeepAlives: true,
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -134,86 +312,173 @@ func download(ctx context.Context, url, path string, isMMDB bool) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %s", resp.Status)
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return place(path, resp.Body, isMMDB)
+	return place(path, resp.Body, key)
 }
 
-// place writes a database to path through a temporary file that must
-// check out, so a broken copy never stands in for it.
-func place(path string, r io.Reader, isMMDB bool) error {
+func place(path string, r io.Reader, key string) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".geo-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	head := make([]byte, 64)
-	n, _ := io.ReadFull(r, head)
-	if bytes.HasPrefix(bytes.TrimSpace(head[:n]), []byte("<")) {
-		tmp.Close()
-		return fmt.Errorf("got a web page, not the database")
+	n, err := io.Copy(tmp, io.LimitReader(r, geocheck.MaxBytes+1))
+	if err == nil && n > geocheck.MaxBytes {
+		err = fmt.Errorf("%w: too large", geocheck.Invalid)
 	}
-	_, err = tmp.Write(head[:n])
 	if err == nil {
-		_, err = io.Copy(tmp, r)
+		err = tmp.Sync()
 	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	if fi, err := os.Stat(tmp.Name()); err != nil || fi.Size() < 1024 {
-		return fmt.Errorf("the file is too small")
+	if err := geocheck.Check(tmp.Name(), key); err != nil {
+		return err
 	}
-	if isMMDB && !mmdb.Verify(tmp.Name()) {
-		return fmt.Errorf("not a valid MMDB file")
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return err
 	}
-	_ = os.Chmod(tmp.Name(), 0o644)
-	return os.Rename(tmp.Name(), path)
+	switch key {
+	case "asn":
+		mmdb.ReloadASN()
+	case "mmdb":
+		mmdb.ReloadIP()
+	case "geoip":
+		geo.ClearGeoIPCache()
+	case "geosite":
+		geo.ClearGeoSiteCache()
+	}
+	return nil
 }
 
-// lookupCountries returns the country codes of addresses from the GeoIP
-// database, when there is one: mihomo exits when asked for a database it
-// cannot open.
-func lookupCountries(ips []string) map[string]string {
-	out := make(map[string]string, len(ips))
-	path := C.Path.MMDB()
-	if fi, err := os.Stat(path); err != nil || fi.Size() == 0 || !mmdbUsable(path) {
-		return out
+func (g *geoStore) commit(plan geoPlan) {
+	if g.plan.interval != plan.interval || g.next.IsZero() {
+		g.next = time.Now().Add(plan.interval)
 	}
-	reader := mmdb.IPInstance()
-	for _, s := range ips {
-		ip := net.ParseIP(s)
-		if ip == nil || len(out) >= 512 {
+	g.plan = plan
+}
+
+// The embedded executor sets updater preferences but only mihomo's main
+// registers its ticker. Use one host-owned job and the same verified writer
+// for manual and automatic updates. Never unlink a mapped file to make room.
+func (g *geoStore) update(ctx context.Context) error {
+	var errs []error
+	for _, f := range databases {
+		active := g.plan.need[f.key]
+		switch f.key {
+		case "asn":
+			active = active || geo.ASNEnable()
+		case "geoip":
+			active = active || geo.GeoIpEnable() && geo.GeodataMode()
+		case "mmdb":
+			active = active || geo.GeoIpEnable() && !geo.GeodataMode()
+		case "geosite":
+			active = active || geo.GeoSiteEnable()
+		}
+		if !active {
 			continue
 		}
-		code := ""
-		for _, c := range reader.LookupCode(ip) {
-			if len(c) == 2 {
-				code = strings.ToUpper(c)
-				break
+		path, err := databasePath(f)
+		if err == nil {
+			err = fetchGeo(ctx, f, path, g.plan.sources[f.key])
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s %s: %w", f.key, path, err))
+		}
+	}
+	g.next = time.Now().Add(g.plan.interval)
+	return errors.Join(errs...)
+}
+
+func (h *host) autoGeo(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tick.C:
+			if !h.applyMu.TryLock() {
+				continue
+			}
+			if h.geo.plan.interval > 0 && !now.Before(h.geo.next) {
+				job, cancel := context.WithTimeout(ctx, 110*time.Second)
+				if err := h.geo.update(job); err != nil {
+					log.Warnln("[Geo] automatic update: %v", err)
+				}
+				cancel()
+			}
+			h.applyMu.Unlock()
+		}
+	}
+}
+
+func (g *geoStore) files(mode string) []coreapi.GeoFile {
+	out := []coreapi.GeoFile{}
+	for _, f := range databases {
+		path, err := databasePath(f)
+		info := coreapi.GeoFile{Name: filepath.Base(path), Path: path, Mode: mode}
+		if err == nil {
+			var st os.FileInfo
+			st, err = os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err == nil {
+				info.Size, info.Updated = st.Size(), st.ModTime().Unix()
+				err = g.check(path, f.key)
 			}
 		}
-		out[s] = code
+		if err != nil {
+			info.Error = err.Error()
+		}
+		out = append(out, info)
 	}
 	return out
 }
 
-var (
-	mmdbChecked = map[string]bool{}
-	mmdbMu      sync.Mutex
-)
-
-func mmdbUsable(path string) bool {
-	mmdbMu.Lock()
-	defer mmdbMu.Unlock()
-	if mmdbChecked[path] {
-		return true
+// Use a short-lived read-only map here, independent of the rule engine.
+// A missing/unreadable optional GeoIP database must not trigger log.Fatal.
+func lookupCountries(ips []string) map[string]string {
+	out := make(map[string]string, min(len(ips), 512))
+	path := C.Path.MMDB()
+	if path == "" || len(ips) == 0 {
+		return out
 	}
-	ok := mmdb.Verify(path)
-	if ok {
-		mmdbChecked[path] = true
+	r, err := maxminddb.Open(path)
+	if err != nil {
+		return out
 	}
-	return ok
+	defer r.Close()
+	for _, s := range ips[:min(len(ips), 512)] {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			continue
+		}
+		var v any
+		if r.Lookup(ip, &v) != nil {
+			continue
+		}
+		var codes []any
+		switch rec := v.(type) {
+		case string:
+			codes = []any{rec}
+		case []any:
+			codes = rec
+		case map[string]any:
+			country, _ := rec["country"].(map[string]any)
+			codes = []any{country["iso_code"]}
+		}
+		for _, code := range codes {
+			if c, ok := code.(string); ok && len(c) == 2 {
+				out[s] = strings.ToUpper(c)
+				break
+			}
+		}
+	}
+	return out
 }

@@ -9,12 +9,14 @@ package corehost
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,23 +25,25 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
+	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 
 	mhttp "github.com/metacubex/http"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/tailnet"
 )
 
@@ -82,6 +86,12 @@ type host struct {
 	node    *tailnet.Node
 
 	applyMu   sync.Mutex
+	geo       geoStore
+	et        *easynet.Node
+	unregET   func()
+	sequences atomic.Pointer[sequenceManager]
+	stateMu   sync.RWMutex // never held during parsing, downloads or network operations
+	stage     string
 	hash      string
 	appliedAt time.Time
 	tsName    string
@@ -114,6 +124,11 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 	if boot.Home == "" || boot.Socket == "" {
 		return errors.New("bootstrap needs a home and a socket")
 	}
+	abs, err := filepath.Abs(boot.Home)
+	if err != nil {
+		return fmt.Errorf("core home: %w", err)
+	}
+	boot.Home = abs
 	if err := os.MkdirAll(boot.Home, 0o700); err != nil {
 		return err
 	}
@@ -133,8 +148,13 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		boot:    boot,
 		started: time.Now(),
 		node:    tailnet.NewNode(boot.Home),
+		et:      easynet.NewNode(boot.Home),
 		stop:    make(chan struct{}),
 	}
+	maintenance, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.autoGeo(maintenance)
+	log.Infoln("[Core] mode=%s home=%s privileged=%t %s", boot.Mode, boot.Home, isPrivileged(), processIdentity())
 	// Embed mode keeps the API from replacing the configuration, the
 	// binary (upgrade) or the process (restart) behind the app's back.
 	route.SetEmbedMode(true)
@@ -159,6 +179,8 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		log.Warnln("received %v; stopping", s)
 	case <-h.stop:
 	}
+	cancel()
+	signal.Stop(sig)
 	h.cleanup()
 	return nil
 }
@@ -168,8 +190,20 @@ func (h *host) shutdown() { h.stopOnce.Do(func() { close(h.stop) }) }
 func (h *host) cleanup() {
 	done := make(chan struct{})
 	go func() {
+		h.applyMu.Lock()
+		defer h.applyMu.Unlock()
+		if sm := h.sequences.Swap(nil); sm != nil {
+			sm.close()
+		}
+		if h.unregET != nil {
+			h.unregET()
+		}
+		if h.unregDNS != nil {
+			h.unregDNS()
+		}
 		h.trust.release()
 		executor.Shutdown() // removes TUN routes and firewall rules
+		h.et.Close()
 		h.node.Close()
 		close(done)
 	}()
@@ -198,12 +232,69 @@ func (h *host) startController(c controller) {
 	h.ctrl = c
 }
 
+// Mihomo also registers extension routes on its optional dashboard TCP
+// listener. The dashboard token must not authorize privileged MyGO actions,
+// including exporting node state or replacing the running configuration.
+func privateControl(next mhttp.Handler) mhttp.Handler {
+	return mhttp.HandlerFunc(func(w mhttp.ResponseWriter, r *mhttp.Request) {
+		addr, _ := r.Context().Value(mhttp.LocalAddrContextKey).(net.Addr)
+		if addr == nil || (addr.Network() != "pipe" && addr.Network() != "unix") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *host) routes(r chi.Router) {
+	r = r.With(privateControl)
 	r.Get(coreapi.PathHealth, h.health)
 	r.Post(coreapi.PathApply, h.apply)
 	r.Post(coreapi.PathValidate, h.validate)
 	r.Patch(coreapi.PathGeneral, h.general)
 	r.Post(coreapi.PathGeoUpdate, h.geoUpdate)
+	r.Get(coreapi.PathGeoFiles, func(w mhttp.ResponseWriter, r *mhttp.Request) {
+		h.applyMu.Lock()
+		files := h.geo.files(h.boot.Mode)
+		h.applyMu.Unlock()
+		writeJSON(w, http.StatusOK, files)
+	})
+	r.Get(coreapi.PathEasyTier, func(w mhttp.ResponseWriter, r *mhttp.Request) {
+		writeJSON(w, http.StatusOK, h.et.Status())
+	})
+	r.Get(coreapi.PathSequences, func(w mhttp.ResponseWriter, r *mhttp.Request) {
+		out := []coreapi.SequenceStatus{}
+		if sm := h.sequences.Load(); sm != nil {
+			out = sm.status()
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	r.Post(coreapi.PathSequenceSelect, func(w mhttp.ResponseWriter, r *mhttp.Request) {
+		var req struct{ Group, Name string }
+		if !readJSON(w, r, &req) {
+			return
+		}
+		sm := h.sequences.Load()
+		if sm == nil {
+			writeError(w, http.StatusConflict, errors.New("no active configuration"))
+			return
+		}
+		respond(w, sm.selectTemporary(req.Group, req.Name))
+	})
+	r.Post(coreapi.PathSequenceProbe, func(w mhttp.ResponseWriter, r *mhttp.Request) {
+		var req struct {
+			Group string `json:"group"`
+		}
+		if !readJSON(w, r, &req) {
+			return
+		}
+		sm := h.sequences.Load()
+		if sm == nil {
+			writeError(w, http.StatusConflict, errors.New("no active configuration"))
+			return
+		}
+		respond(w, sm.probe(req.Group))
+	})
 	r.Post(coreapi.PathRulesDisable, h.rulesDisable)
 	r.Post(coreapi.PathRulesMatch, h.rulesMatch)
 	r.Post(coreapi.PathShutdown, func(w mhttp.ResponseWriter, r *mhttp.Request) {
@@ -270,11 +361,19 @@ func (h *host) routes(r chi.Router) {
 	})
 }
 
+func (h *host) setStage(stage string) {
+	h.stateMu.Lock()
+	h.stage = stage
+	h.stateMu.Unlock()
+}
+
 func (h *host) health(w mhttp.ResponseWriter, r *mhttp.Request) {
-	h.applyMu.Lock()
-	hash, at := h.hash, h.appliedAt
-	h.applyMu.Unlock()
+	h.stateMu.RLock()
+	hash, at, stage := h.hash, h.appliedAt, h.stage
+	h.stateMu.RUnlock()
 	writeJSON(w, http.StatusOK, coreapi.Health{
+		Features:    coreapi.FeatureLevel,
+		Stage:       stage,
 		Version:     AppVersion,
 		CoreVersion: C.Version,
 		PID:         os.Getpid(),
@@ -295,25 +394,59 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
 
-	var warnings []string
-	if err := h.node.Configure(req.Tailscale); err != nil {
-		warnings = append(warnings, "tailscale: "+err.Error())
+	defer h.setStage("")
+	h.setStage("geo")
+	plan, err := h.geo.prepare(r.Context(), h.boot.Mode, req.Config)
+	if err != nil {
+		log.Errorln("[Core] apply: %v", err)
+		writeError(w, http.StatusFailedDependency, err)
+		return
 	}
-	ensureGeo(r.Context(), req.Config)
+	h.setStage("parse")
 	cfg, err := executor.ParseWithBytes([]byte(req.Config))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	next := new(sequenceManager)
+	if err := next.bind(cfg, req.Sequences); err != nil {
+		closeCandidate(cfg)
+		writeError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	if err := r.Context().Err(); err != nil {
+		closeCandidate(cfg)
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
+	h.setStage("networks")
+	if err := h.bindEasyTier(cfg, req.EasyTier); err != nil {
+		closeCandidate(cfg)
+		writeError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	var warnings []string
+	if err := h.node.Configure(req.Tailscale); err != nil {
+		warnings = append(warnings, "tailscale: "+err.Error())
+	}
 	h.bindTailscale(cfg, req.Tailscale)
+	h.setStage("listeners")
 	// force makes mihomo (re)create the listeners of ports; it leaves those
 	// whose address did not change alone.
 	executor.ApplyConfig(cfg, true)
+	mixed := listener.GetPorts().MixedPort
+	if old := h.sequences.Swap(next); old != nil {
+		old.close()
+	}
+	next.start()
+	h.geo.commit(plan)
 	go h.trust.sync()
 
 	sum := sha256.Sum256([]byte(req.Config))
+	h.stateMu.Lock()
 	h.hash = hex.EncodeToString(sum[:])
 	h.appliedAt = time.Now()
+	h.stateMu.Unlock()
 
 	var c controller // without a TCP address, secret and CORS do not matter
 	if cfg.Controller.ExternalController != "" {
@@ -331,10 +464,12 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 			time.Sleep(200 * time.Millisecond)
 			h.applyMu.Lock()
 			defer h.applyMu.Unlock()
-			h.startController(c)
+			if h.ctrl.Addr == c.Addr && h.ctrl.Secret == c.Secret && h.ctrl.Private == c.Private && slices.Equal(h.ctrl.Origins, c.Origins) {
+				h.startController(c)
+			}
 		}()
 	}
-	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings})
+	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings, MixedPort: mixed})
 }
 
 // bindTailscale swaps the placeholder outbound of the tailnet, a reject
@@ -365,12 +500,59 @@ func (h *host) bindTailscale(cfg *config.Config, ts *coreapi.TailscaleConfig) {
 	}
 }
 
+func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) error {
+	var proxy *adapter.Proxy
+	if et != nil && et.Enabled {
+		if et.NativeTUN && (runtime.GOOS != "windows" || h.boot.Mode != "service" || !isPrivileged()) {
+			return errors.New("EasyTier native TUN requires the privileged service")
+		}
+		proxy, _ = cfg.Proxies[et.ProxyName].(*adapter.Proxy)
+		if proxy == nil || proxy.Type() != C.Reject || et.ProxyName == "REJECT" || et.ProxyName == "" {
+			return errors.New("missing EasyTier placeholder")
+		}
+	}
+	if err := h.et.Configure(et); err != nil {
+		return err
+	}
+	if h.unregET != nil {
+		h.unregET()
+		h.unregET = nil
+	}
+	if proxy != nil {
+		_ = proxy.ProxyAdapter.Close()
+		proxy.ProxyAdapter = easynet.NewAdapter(h.et, et.ProxyName)
+		h.unregET = dns.RegisterEasyTierDnsClient(et.ProxyName, easynet.DNSClient{Name: et.ProxyName, Node: h.et})
+	}
+	return nil
+}
+
+func closeCandidate(cfg *config.Config) {
+	for _, p := range cfg.Proxies {
+		_ = p.Close()
+	}
+	for _, p := range cfg.Providers {
+		if c, ok := p.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	for _, p := range cfg.RuleProviders {
+		if c, ok := p.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+}
+
 func (h *host) validate(w mhttp.ResponseWriter, r *mhttp.Request) {
 	var req coreapi.ValidateRequest
 	if !readJSON(w, r, &req) {
 		return
 	}
-	ensureGeo(r.Context(), req.Config)
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	if _, err := h.geo.prepare(r.Context(), h.boot.Mode, req.Config); err != nil {
+		writeError(w, http.StatusFailedDependency, err)
+		return
+	}
 	cfg, err := executor.ParseWithBytes([]byte(req.Config))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -378,9 +560,7 @@ func (h *host) validate(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}
 	// Parsing made proxies and providers; close them now rather than at
 	// the next garbage collection.
-	for _, p := range cfg.Proxies {
-		_ = p.Close()
-	}
+	closeCandidate(cfg)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -410,7 +590,12 @@ func (h *host) general(w mhttp.ResponseWriter, r *mhttp.Request) {
 }
 
 func (h *host) geoUpdate(w mhttp.ResponseWriter, r *mhttp.Request) {
-	if err := updater.UpdateGeoDatabases(); err != nil {
+	if !h.applyMu.TryLock() {
+		writeError(w, http.StatusConflict, errors.New("configuration or database update in progress"))
+		return
+	}
+	defer h.applyMu.Unlock()
+	if err := h.geo.update(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

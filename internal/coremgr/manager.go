@@ -32,6 +32,7 @@ type State struct {
 	CoreVersion string    `json:"coreVersion,omitempty"` // mihomo's
 	Privileged  bool      `json:"privileged"`
 	StartedAt   time.Time `json:"startedAt,omitzero"`
+	Features    int       `json:"features"`
 	Restarts    int       `json:"restarts"`
 }
 
@@ -162,6 +163,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	m.mu.Lock()
 	if gen != m.gen {
 		m.mu.Unlock()
+		client.Close()
 		_ = proc.Stop(context.Background())
 		return context.Canceled
 	}
@@ -177,6 +179,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 		if s.PID == 0 {
 			s.PID = health.PID
 		}
+		s.Features = health.Features
 		s.Version, s.CoreVersion = health.Version, health.CoreVersion
 		s.Privileged, s.StartedAt = health.Privileged, health.StartedAt
 	})
@@ -323,18 +326,27 @@ func (m *Manager) Restart(ctx context.Context) error {
 
 // Apply sends a configuration to the core and remembers it for restarts.
 func (m *Manager) Apply(ctx context.Context, req coreapi.ApplyRequest) (coreapi.ApplyResponse, error) {
-	m.mu.Lock()
-	r := req
-	m.lastReq = &r
-	m.mu.Unlock()
 	c, err := m.Must()
 	if err != nil {
 		return coreapi.ApplyResponse{}, err
+	}
+	if (len(req.Sequences) > 0 || req.EasyTier != nil) && m.State().Features < coreapi.FeatureLevel {
+		return coreapi.ApplyResponse{}, errors.New("this core does not support priority order or EasyTier; update the service first")
 	}
 	res, err := c.Apply(ctx, req)
 	if err != nil {
 		return res, err
 	}
+	m.mu.Lock()
+	if m.client != c {
+		m.mu.Unlock()
+		return res, context.Canceled
+	}
+	if m.OnReady != nil {
+		req.EasyTier, req.Tailscale = nil, nil
+	} // app regenerates secrets on restart
+	m.lastReq = &req
+	m.mu.Unlock()
 	m.setState(func(s *State) {
 		if strings.HasPrefix(s.Error, "apply: ") {
 			s.Error = ""

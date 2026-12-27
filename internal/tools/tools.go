@@ -33,6 +33,7 @@ func transport(proxy string, timeout time.Duration, keep bool) *http.Transport {
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
 		DisableKeepAlives:     !keep,
+		IdleConnTimeout:       30 * time.Second,
 	}
 	if proxy != "" {
 		if u, err := url.Parse(proxy); err == nil {

@@ -28,7 +28,7 @@ type logsPage struct {
 	logs    []logEntry
 	nextSeq uint64
 	logsSig *ui.Signal[[]logEntry]
-	started bool
+	users   int // logs page and the machine sheet may overlap
 	stop    context.CancelFunc
 	level   *ui.Signal[int] // 0 all, then logLevels+1
 	search  *ui.Signal[string]
@@ -53,45 +53,69 @@ func (s *logsPage) ensure() {
 
 func (s *logsPage) appendEvents(evs ...coreapi.LogEvent) {
 	s.ensure()
+	if n := len(evs) - logsMax; n > 0 {
+		evs = evs[n:]
+	}
+	if n := len(s.logs) + len(evs) - logsMax; n > 0 {
+		clear(s.logs[:n])
+		s.logs = s.logs[n:]
+	}
 	for _, ev := range evs {
 		s.nextSeq++
 		s.logs = append(s.logs, logEntry{seq: s.nextSeq, ev: ev})
-	}
-	if n := len(s.logs); n > logsMax {
-		s.logs = slices.Clone(s.logs[n-logsMax:])
 	}
 	s.logsSig.Set(s.logs)
 }
 
 func (s *logsPage) prependEvents(evs []coreapi.LogEvent) {
 	s.ensure()
-	add := make([]logEntry, len(evs))
+	evs = evs[max(0, len(evs)+len(s.logs)-logsMax):]
+	add := make([]logEntry, len(evs), len(evs)+len(s.logs))
 	for i, ev := range evs {
 		s.nextSeq++
 		add[i] = logEntry{seq: s.nextSeq, ev: ev}
 	}
 	s.logs = append(add, s.logs...)
-	if n := len(s.logs); n > logsMax {
-		s.logs = slices.Clone(s.logs[n-logsMax:])
-	}
 	s.logsSig.Set(s.logs)
+}
+
+func (s *logsPage) release() {
+	if s.stop != nil {
+		s.stop()
+	}
+	s.stop, s.users, s.listEl, s.logs = nil, 0, nil, nil
+	if s.logsSig != nil {
+		s.logsSig.Set(nil)
+	}
 }
 
 // follow streams the core's logs into the page while it lives.
 func (m *mainUI) followLogs() {
 	s := &m.logs
 	s.ensure()
-	if s.started {
+	s.users++
+	ui.OnCleanup(func() {
+		if s.users > 0 {
+			s.users--
+			if s.users == 0 {
+				s.release()
+			}
+		}
+	})
+	if s.users > 1 {
 		return
 	}
-	s.started = true
 	c, a := ui.Current(), m.a
 	ctx, cancel := context.WithCancel(a.ctx)
 	s.stop = cancel
 	go func() {
 		recent := a.logs.recent()
 		if len(recent) > 0 {
-			m.postUI(c, func() { s.prependEvents(recent) })
+			m.postUI(c, func() {
+				if ctx.Err() == nil {
+					s.prependEvents(recent)
+				}
+			})
 		}
 		if a.logs.hub == nil {
 			return
@@ -110,6 +134,9 @@ func (m *mainUI) followLogs() {
 				if !ok {
 					return
 				}
+				if len(buf) == logsMax {
+					buf = buf[1:]
+				}
 				buf = append(buf, e)
 			case <-tick.C:
 				if len(buf) == 0 {
@@ -118,7 +145,7 @@ func (m *mainUI) followLogs() {
 				add := buf
 				buf = nil
 				m.postUI(c, func() {
-					if s.paused.Peek() {
+					if ctx.Err() != nil || s.paused.Peek() {
 						return
 					}
 					s.appendEvents(add...)

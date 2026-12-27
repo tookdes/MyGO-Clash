@@ -2,6 +2,19 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.2
+
+- 链式代理自动展示订阅和代理集合中的前置关系，按策略组当前选项解析多跳路径，标记动态选择和循环风险。/ Proxy chains now show subscription and provider dialers, resolve hops using current group selections, and flag dynamic choices and potential loops.
+- 新增按订阅保存的本地规则、匹配预览和覆盖保护；只有明确允许时才替换已有前置，关闭规则即可恢复。/ Adds per-profile rules, match previews and override protection. Existing dialers are only replaced with explicit consent; disabling a rule restores the underlying configuration.
+
+## 1.2.5-test.1
+
+- 内置 ASN 数据库，替换前先校验新文件，加载期间健康检查不再等待配置锁。/ Bundles the ASN database, validates replacements before use, and keeps health checks responsive during configuration changes.
+- 修复 Windows 系统代理字符串生命周期、UWP 原生内存释放和轻量模式窗口订阅回收，限制连接历史与界面缓存。/ Fixes Windows proxy string lifetimes, UWP native memory release and window subscriptions in lightweight mode; bounds connection history and UI caches.
+- 代理新增「顺序选择」：每份订阅独立保存优先顺序，仅在勾选节点之间切换，全部不可用时拒绝连接。/ Priority order saves a per-profile allowlist, fails over among checked nodes only, and rejects connections when none are available.
+- 新增「组网」→ EasyTier：查看系统客户端，或使用内置节点、分流规则和显式端口转发；可与 Tailscale 共用。/ Adds EasyTier under Virtual networks: inspect a system client or use the embedded node, routing rules and explicit port forwards alongside Tailscale.
+- 本地测试版使用新版服务协议，旧服务需手动更新。/ This local test build requires a manual upgrade of older privileged services.
+
 ## 1.2.4
 
 小修复：修复窗口顶部标题栏无法拖动窗口，以及 Windows 上右上角通知遮挡最小化、最大化、关闭按钮的问题。/ A bugfix release: fixes the window not dragging from the top title bar and top-right notifications covering the minimize, maximize and close buttons on Windows.

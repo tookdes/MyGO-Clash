@@ -77,6 +77,22 @@ type flowData struct {
 	total int64
 }
 
+func (v *vizState) prune(d flowData) {
+	for name := range v.acc {
+		if !slices.ContainsFunc(d.srcs, func(s flowNode) bool { return s.name == name }) {
+			delete(v.acc, name)
+		}
+	}
+	for name := range v.sumOut {
+		if !slices.Contains(d.exits, name) {
+			delete(v.sumOut, name)
+		}
+	}
+	if len(d.srcs) == 0 {
+		v.parts = nil
+	}
+}
+
 func computeFlowData(conns []*coreapi.Connection) flowData {
 	type agg struct {
 		rate  int64
@@ -149,10 +165,7 @@ func computeFlowData(conns []*coreapi.Connection) flowData {
 func (m *mainUI) flowView(conns any) {
 	c := ui.Current()
 	m.ensure()
-	v := &m.viz
-	if v.acc == nil {
-		v.acc, v.sumOut = map[string]float32{}, map[string]float32{}
-	}
+	v := &vizState{acc: map[string]float32{}, sumOut: map[string]float32{}}
 	getConns := func() []*coreapi.Connection {
 		switch x := conns.(type) {
 		case []*coreapi.Connection:
@@ -193,6 +206,7 @@ func (m *mainUI) flowView(conns any) {
 				kept = append(kept, pa)
 			}
 		}
+		clear(v.parts[len(kept):])
 		v.parts = kept
 		for _, e := range d.exits {
 			v.sumOut[e] = ease(v.sumOut[e], float32(d.outs[e]), dt, 4)
@@ -225,7 +239,7 @@ func (m *mainUI) flowView(conns any) {
 		}
 	})
 	ui.Effect(func() {
-		_ = data.Get()
+		v.prune(data.Get())
 		_ = c.Theme()
 		box.Repaint()
 	})

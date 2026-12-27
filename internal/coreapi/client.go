@@ -58,7 +58,7 @@ func New(addr string) *Client {
 	}
 	return &Client{
 		addr:   addr,
-		hc:     &http.Client{Transport: transport(), Timeout: 60 * time.Second},
+		hc:     &http.Client{Transport: transport()},
 		stream: &http.Client{Transport: transport()},
 	}
 }
@@ -75,6 +75,17 @@ func (c *Client) Close() {
 const base = "http://core"
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	// Bound even background callers. A shorter caller deadline always wins;
+	// streaming requests use their own cancellable transport.
+	budget := 60 * time.Second
+	switch path {
+	case PathApply, PathValidate, PathGeoUpdate:
+		budget = 2 * time.Minute
+	case PathHealth:
+		budget = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	var rd io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -181,6 +192,32 @@ func (c *Client) Validate(ctx context.Context, config string) error {
 // PatchGeneral changes the mode or the log level.
 func (c *Client) PatchGeneral(ctx context.Context, p GeneralPatch) error {
 	return c.do(ctx, http.MethodPatch, PathGeneral, nil, p, nil)
+}
+
+func (c *Client) GeoFiles(ctx context.Context) ([]GeoFile, error) {
+	var files []GeoFile
+	err := c.do(ctx, http.MethodGet, PathGeoFiles, nil, nil, &files)
+	return files, err
+}
+
+func (c *Client) EasyTierStatus(ctx context.Context) (EasyTierStatus, error) {
+	var st EasyTierStatus
+	err := c.do(ctx, http.MethodGet, PathEasyTier, nil, nil, &st)
+	return st, err
+}
+
+func (c *Client) Sequences(ctx context.Context) ([]SequenceStatus, error) {
+	var st []SequenceStatus
+	err := c.do(ctx, http.MethodGet, PathSequences, nil, nil, &st)
+	return st, err
+}
+
+func (c *Client) SelectTemporary(ctx context.Context, group, name string) error {
+	return c.do(ctx, http.MethodPost, PathSequenceSelect, nil, map[string]string{"group": group, "name": name}, nil)
+}
+
+func (c *Client) ProbeSequence(ctx context.Context, group string) error {
+	return c.do(ctx, http.MethodPost, PathSequenceProbe, nil, map[string]string{"group": group}, nil)
 }
 
 // UpdateGeo downloads the GeoIP, GeoSite and ASN databases again.
@@ -318,6 +355,17 @@ func (c *Client) ProxyDelay(ctx context.Context, name, testURL string, timeout t
 		Delay int `json:"delay"`
 	}
 	err := c.do(ctx, http.MethodGet, "/proxies/"+url.PathEscape(name)+"/delay", delayQuery(testURL, timeout), nil, &r)
+	return r.Delay, err
+}
+
+// ProviderProxyDelay probes one provider member (not every member of the
+// provider, nor a same-named static node).
+func (c *Client) ProviderProxyDelay(ctx context.Context, provider, name, testURL string, timeout time.Duration) (int, error) {
+	var r struct {
+		Delay int `json:"delay"`
+	}
+	path := "/providers/proxies/" + url.PathEscape(provider) + "/" + url.PathEscape(name) + "/healthcheck"
+	err := c.do(ctx, http.MethodGet, path, delayQuery(testURL, timeout), nil, &r)
 	return r.Delay, err
 }
 

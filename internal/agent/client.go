@@ -93,7 +93,7 @@ func Dial(ctx context.Context, targets []Target) (*Client, error) {
 		}
 		sock := t.Socket
 		return &Client{Target: t, token: strings.TrimSpace(string(token)), hc: &http.Client{
-			Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			Transport: &http.Transport{IdleConnTimeout: 30 * time.Second, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return d.DialContext(ctx, "unix", sock)
 			}},
 		}}, nil

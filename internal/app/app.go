@@ -76,11 +76,12 @@ type App struct {
 	logs       *logRing
 
 	ts     *tailscaleManager
+	et     *easyTierManager
 	syncer *syncer
 	nudge  *nudger
 	tray   *trayUI
 	panel  *quickPanel
-	main   *mainUI
+	main   mainWindow
 	// keepRunning ends what keeps App Nap off.
 	keepRunning func()
 	updates     *updateChecker
@@ -104,6 +105,7 @@ type App struct {
 	runtime     *profiles.Runtime
 	win         *mygo.Window
 	lightTimer  *time.Timer
+	lightID     uint64
 	quitting    bool
 	cleaned     bool
 	released    bool // the system proxy is off for good
@@ -205,7 +207,6 @@ func (a *App) start() {
 		// Once the app has settled, so as not to slow its start.
 		time.AfterFunc(2*time.Second, func() { mygo.RunOnMain(a.panel.prepare) })
 	}
-	a.main = newMainUI(a)
 	a.updates = newUpdateChecker(a)
 	if !st.SilentStart && !mygo.App.WasOpenedAtLogin() {
 		a.showMain()
@@ -218,6 +219,7 @@ func (a *App) start() {
 	if !st.SystemProxy.Enabled {
 		go a.clearStaleProxy(st)
 	}
+	go a.et.watch(a.ctx)
 	go a.startCore(context.Background())
 	go a.profiles.RunScheduler(a.ctx, a.onProfileUpdated)
 	go a.background()
@@ -304,6 +306,7 @@ func (a *App) init() error {
 	a.applyStatsOptions(st)
 	a.logs = newLogRing(2000)
 	a.ts = newTailscaleManager(a)
+	a.et = &easyTierManager{a: a}
 	a.syncer = newSyncer(a)
 	a.nudge = newNudger(a)
 	a.nudge.start()
@@ -404,6 +407,11 @@ func (a *App) notifyErr(page, msg string, err error) {
 // showMain shows the main window, creating it when it does not exist (in
 // lightweight mode, or the first time).
 func (a *App) showMain() {
+	mygo.RunOnMain(func() { a.openMain("") })
+}
+
+// Creation, navigation and destruction are serialized on the UI thread.
+func (a *App) openMain(page string) {
 	a.mu.Lock()
 	win := a.win
 	if a.lightTimer != nil {
@@ -419,6 +427,9 @@ func (a *App) showMain() {
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	}
 	if win != nil && !win.IsDestroyed() {
+		if page != "" {
+			a.main.Load().navigate(page)
+		}
 		if win.IsMinimized() {
 			win.Restore()
 		}
@@ -439,7 +450,11 @@ func (a *App) showMain() {
 		TitleBarHeight:  44,
 		BackgroundColor: windowBackground(a.settings.Get()),
 	}
-	opts.Content = ui.View(a.main.view)
+	m := newMainUI(a)
+	if page != "" {
+		m.navigate(page)
+	}
+	opts.Content = ui.View(m.view)
 	// A swipe between pages goes back, as a mouse's back button does.
 	opts.Page.SwipeNavigation = true
 	win = mygo.NewWindow(opts)
@@ -459,7 +474,9 @@ func (a *App) showMain() {
 		win.Hide()
 		a.afterHide()
 	})
-	a.main.attach(win)
+	win.OnClosed(func() { a.detachMain(win, m) })
+	a.main.Store(m)
+	m.attach(win)
 	a.mu.Lock()
 	a.win = win
 	a.mu.Unlock()
@@ -480,15 +497,43 @@ func (a *App) afterHide() {
 	if a.lightTimer != nil {
 		a.lightTimer.Stop()
 	}
-	a.lightTimer = time.AfterFunc(time.Duration(st.Lightweight.DelayMinutes)*time.Minute, a.enterLightweight)
+	a.lightID++
+	id := a.lightID
+	a.lightTimer = time.AfterFunc(time.Duration(st.Lightweight.DelayMinutes)*time.Minute, func() {
+		mygo.RunOnMain(func() { a.enterLightweightOnMain(id) })
+	})
 }
 
 // enterLightweight closes the main window, which frees its memory; the core, the tray and the quick panel stay.
 func (a *App) enterLightweight() {
+	mygo.RunOnMain(func() { a.enterLightweightOnMain(0) })
+}
+
+func (a *App) detachMain(win *mygo.Window, m *mainUI) {
+	if m == nil || !a.main.CompareAndSwap(m, nil) {
+		return
+	}
 	a.mu.Lock()
-	win := a.win
-	a.win = nil
+	if a.win == win {
+		a.win = nil
+	}
 	a.mu.Unlock()
+	m.detach()
+}
+
+func (a *App) enterLightweightOnMain(timerID uint64) {
+	a.mu.Lock()
+	if timerID != 0 && (a.lightTimer == nil || timerID != a.lightID) {
+		a.mu.Unlock()
+		return // shown again since the timer fired
+	}
+	if a.lightTimer != nil {
+		a.lightTimer.Stop()
+		a.lightTimer = nil
+	}
+	win := a.win
+	a.mu.Unlock()
+	a.detachMain(win, a.main.Load())
 	if win != nil && !win.IsDestroyed() {
 		win.Destroy()
 	}
@@ -516,8 +561,7 @@ func (a *App) navigate(page string) {
 	if page == "" {
 		page = "home"
 	}
-	a.main.navigate(page)
-	a.showMain()
+	mygo.RunOnMain(func() { a.openMain(page) })
 }
 
 // ---- Deep links ----

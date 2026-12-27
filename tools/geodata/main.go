@@ -15,9 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/mygo-clash/mygo-clash/internal/geocheck"
 )
 
-var names = []string{"geoip.metadb", "geosite.dat"}
+var names = []string{"geoip.metadb", "geosite.dat", "GeoLite2-ASN.mmdb"}
+var kinds = map[string]string{"geoip.metadb": "mmdb", "geosite.dat": "geosite", "GeoLite2-ASN.mmdb": "asn"}
 
 var sources = []string{
 	"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/",
@@ -31,7 +34,7 @@ func main() {
 	flag.Parse()
 	for _, name := range names {
 		path := filepath.Join(*dir, name)
-		if fi, err := os.Stat(path); err == nil && !*force && time.Since(fi.ModTime()) < 7*24*time.Hour {
+		if fi, err := os.Stat(path); err == nil && !*force && time.Since(fi.ModTime()) < 7*24*time.Hour && geocheck.Check(path, kinds[name]) == nil {
 			continue
 		}
 		if err := fetch(name, path); err != nil {
@@ -54,6 +57,11 @@ func fetch(name, path string) error {
 		if err := os.WriteFile(tmp, b, 0o644); err != nil {
 			return err
 		}
+		if err := geocheck.Check(tmp, kinds[name]); err != nil {
+			_ = os.Remove(tmp)
+			last = fmt.Errorf("%s: %w", src, err)
+			continue
+		}
 		log.Printf("geodata: %s, %d bytes, from %s", name, len(b), src)
 		return os.Rename(tmp, path)
 	}
@@ -73,7 +81,7 @@ func get(ctx context.Context, url string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, geocheck.MaxBytes+1))
 	if err != nil {
 		return nil, err
 	}

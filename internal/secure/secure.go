@@ -168,6 +168,10 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
+	if err := protectTemp(tmp, perm); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
@@ -228,16 +232,24 @@ func (s *Secrets) Has(name string) bool { return s.Get(name) != "" }
 func (s *Secrets) Set(name, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previous, had := s.values[name]
 	if value == "" {
 		delete(s.values, name)
 	} else {
 		s.values[name] = value
 	}
 	data, err := json.Marshal(s.values)
-	if err != nil {
-		return err
+	if err == nil {
+		err = s.sealer.WriteFile(s.path, data, secretsLabel)
 	}
-	return s.sealer.WriteFile(s.path, data, secretsLabel)
+	if err != nil {
+		if had {
+			s.values[name] = previous
+		} else {
+			delete(s.values, name)
+		}
+	}
+	return err
 }
 
 // RandomBytes returns n random bytes.

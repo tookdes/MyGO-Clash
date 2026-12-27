@@ -46,6 +46,14 @@ type Tailnet struct {
 // ApplyTailscale routes tailnet traffic and names. It returns notes for
 // the log, such as a proxy name the profile already used.
 func ApplyTailscale(cfg *yamlx.Map, t Tailnet) []LogEntry {
+	routes := []string{TailnetIPv4, TailnetIPv6}
+	if t.Mode == "embedded" {
+		routes = append(routes, t.Routes...)
+	}
+	return applyTailnet(cfg, t, routes)
+}
+
+func applyTailnet(cfg *yamlx.Map, t Tailnet, routes []string) []LogEntry {
 	var logs []LogEntry
 	target := "DIRECT"
 	if t.Mode == "embedded" {
@@ -70,22 +78,16 @@ func ApplyTailscale(cfg *yamlx.Map, t Tailnet) []LogEntry {
 	for _, s := range suffixes(t) {
 		rules = append(rules, "DOMAIN-SUFFIX,"+s+","+target)
 	}
-	rules = append(rules,
-		"IP-CIDR,"+TailnetIPv4+","+target+",no-resolve",
-		"IP-CIDR6,"+TailnetIPv6+","+target+",no-resolve",
-	)
-	if t.Mode == "embedded" {
-		for _, r := range t.Routes {
-			p, err := netip.ParsePrefix(r)
-			if err != nil || p.Bits() == 0 { // exit node routes are not subnets
-				continue
-			}
-			kind := "IP-CIDR"
-			if p.Addr().Is6() {
-				kind = "IP-CIDR6"
-			}
-			rules = append(rules, kind+","+p.String()+","+target+",no-resolve")
+	for _, r := range routes {
+		p, err := netip.ParsePrefix(r)
+		if err != nil || p.Bits() == 0 {
+			continue
 		}
+		kind := "IP-CIDR"
+		if p.Addr().Is6() {
+			kind = "IP-CIDR6"
+		}
+		rules = append(rules, kind+","+p.String()+","+target+",no-resolve")
 	}
 	ApplySeq(cfg, "rules", SeqPatch{Prepend: rules})
 
@@ -95,7 +97,9 @@ func ApplyTailscale(cfg *yamlx.Map, t Tailnet) []LogEntry {
 	if t.Mode == "system" {
 		if tun := cfg.Map("tun"); tun != nil {
 			if on, _ := tun.Bool("enable"); on {
-				addUnique(tun, "route-exclude-address", TailnetIPv4, TailnetIPv6)
+				for _, r := range routes {
+					addUnique(tun, "route-exclude-address", r)
+				}
 			}
 		}
 	}

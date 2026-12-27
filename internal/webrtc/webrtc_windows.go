@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+
+	"github.com/mygo-clash/mygo-clash/internal/secure"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -32,19 +35,44 @@ func installed(key string) bool {
 	return false
 }
 
+var policyMu sync.Mutex
+
+func readPolicyState(state string) (map[string]string, error) {
+	set := map[string]string{}
+	b, err := os.ReadFile(state)
+	if errors.Is(err, os.ErrNotExist) {
+		return set, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &set); err != nil {
+		return nil, err
+	}
+	if set == nil {
+		return nil, errors.New("invalid WebRTC policy state")
+	}
+	return set, nil
+}
+
 // Apply sets the policy of the installed browsers to h, or removes it for
 // Unset. A value it did not set, by the user or an administrator, stays:
 // state, a file, remembers what it set.
 func Apply(h Handling, state string) error {
-	set := map[string]string{}
-	if b, err := os.ReadFile(state); err == nil {
-		_ = json.Unmarshal(b, &set)
+	policyMu.Lock()
+	defer policyMu.Unlock()
+	set, err := readPolicyState(state)
+	if err != nil {
+		return fmt.Errorf("reading WebRTC policy state: %w", err)
+	}
+	if h == Unset && len(set) == 0 {
+		return nil
 	}
 	var errs []error
 	for _, b := range browsers {
 		id := b.policy + `\` + b.name
 		mine, ours := set[id]
-		if h != Unset && !installed(b.installed) && !ours {
+		if !ours && (h == Unset || !installed(b.installed)) {
 			continue // no keys for browsers that are not there
 		}
 		var k registry.Key
@@ -55,16 +83,18 @@ func Apply(h Handling, state string) error {
 			k, _, err = registry.CreateKey(registry.CURRENT_USER, b.policy, registry.QUERY_VALUE|registry.SET_VALUE)
 		}
 		if err != nil {
-			if h != Unset {
-				errs = append(errs, fmt.Errorf("%s: %w", b.policy, err))
-			} else {
+			if h == Unset && errors.Is(err, registry.ErrNotExist) {
 				delete(set, id)
+			} else {
+				errs = append(errs, fmt.Errorf("%s: %w", b.policy, err))
 			}
 			continue
 		}
 		cur, _, err := k.GetStringValue(b.name)
 		present := err == nil
 		switch {
+		case err != nil && !errors.Is(err, registry.ErrNotExist):
+			errs = append(errs, fmt.Errorf("%s: %w", b.policy, err))
 		case present && (!ours || cur != mine):
 			// Someone else's.
 			delete(set, id)
@@ -72,6 +102,7 @@ func Apply(h Handling, state string) error {
 			if present {
 				if err := k.DeleteValue(b.name); err != nil {
 					errs = append(errs, err)
+					break
 				}
 			}
 			delete(set, id)
@@ -85,7 +116,7 @@ func Apply(h Handling, state string) error {
 		k.Close()
 	}
 	data, _ := json.Marshal(set)
-	if err := os.WriteFile(state, data, 0o600); err != nil {
+	if err := secure.WriteFileAtomic(state, data, 0o600); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -190,11 +190,29 @@ func (a *App) selectProxy(ctx context.Context, group, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.SelectProxy(ctx, group, name); err != nil {
-		return err
+	st := a.settings.Get()
+	profile := a.snapshot().ProfileUID
+	temporary := false
+	for _, r := range st.ProxySequences {
+		if r.ProfileUID == profile && r.Group == group && r.Enabled {
+			if !slices.Contains(r.Order, name) {
+				return fmt.Errorf("%s", locales.SeqManual())
+			}
+			temporary = true
+			break
+		}
 	}
-	a.profiles.RecordSelection(group, name)
-	if a.settings.Get().AutoCloseConnections {
+	if temporary {
+		if err := c.SelectTemporary(ctx, group, name); err != nil {
+			return err
+		}
+	} else {
+		if err := c.SelectProxy(ctx, group, name); err != nil {
+			return err
+		}
+		a.profiles.RecordSelection(group, name)
+	}
+	if !temporary && st.AutoCloseConnections {
 		if snap, err := c.Connections(ctx); err == nil {
 			for _, cn := range snap.Connections {
 				if slices.Contains(cn.Chains, group) {
@@ -475,25 +493,19 @@ func (s Core) UpdateGeo(ctx context.Context) error {
 }
 
 // GeoFile is a geodata file of the core's home, with its size and age.
-type GeoFile struct {
-	Name    string `json:"name"`
-	Size    int64  `json:"size"`
-	Updated int64  `json:"updated"` // Unix seconds
-}
+type GeoFile = coreapi.GeoFile
 
-// GeoFiles lists the geo databases the core has, those that are there.
+// GeoFiles is queried in the running core. The GUI cannot reliably stat
+// another user's (in particular, the privileged service's) data directory.
 func (s Core) GeoFiles(ctx context.Context) ([]GeoFile, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return nil, err
 	}
-	names := []string{"geoip.metadb", "geoip.dat", "geosite.dat", "GeoLite2-ASN.mmdb", "country.mmdb"}
-	out := []GeoFile{}
-	for _, n := range names {
-		if st, err := os.Stat(filepath.Join(s.a.dirs.Core, n)); err == nil {
-			out = append(out, GeoFile{Name: n, Size: st.Size(), Updated: st.ModTime().Unix()})
-		}
+	c, err := s.a.core.Must()
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return c.GeoFiles(ctx)
 }
 
 // FlushFakeIP empties the fake-ip cache.

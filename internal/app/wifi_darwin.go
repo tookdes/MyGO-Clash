@@ -1,13 +1,14 @@
 package app
 
 import (
+	"context"
 	"os/exec"
 )
 
 // wifiSSID returns the name of the Wi-Fi network the computer is on, or ""
 // when it is on none, is on a wire, or the system cannot tell.
-func wifiSSID() (string, error) {
-	out, err := exec.Command("networksetup", "-listallhardwareports").Output()
+func wifiSSIDContext(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, "networksetup", "-listallhardwareports").Output()
 	if err != nil {
 		return "", err
 	}
@@ -15,7 +16,7 @@ func wifiSSID() (string, error) {
 	if dev == "" {
 		return "", nil // no Wi-Fi hardware
 	}
-	out, err = exec.Command("networksetup", "-getairportnetwork", dev).Output()
+	out, err = exec.CommandContext(ctx, "networksetup", "-getairportnetwork", dev).Output()
 	if err != nil {
 		return "", nil // not associated, or the tool refused
 	}

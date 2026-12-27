@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
@@ -104,6 +105,7 @@ func (a *App) onCoreState(s coremgr.State) {
 		st.Core = s
 		st.TunAvailable = s.Privileged || st.Service.Usable()
 		if s.Status != coremgr.StatusRunning {
+			st.Ready = false
 			st.Tun = false
 		}
 	})
@@ -123,14 +125,12 @@ func (a *App) onCoreState(s coremgr.State) {
 }
 
 func (a *App) onCoreReady(ctx context.Context, c *coreapi.Client) {
-	a.updateState(func(st *AppState) { st.Ready = true })
+	if a.core.Client() != c {
+		return
+	}
 	if err := a.applyConfig(ctx); err != nil {
 		a.notifyErr("profiles", tr(a, "applyFailed"), err)
 	}
-	a.restoreSelections(ctx)
-	a.applySystemProxy(a.settings.Get())
-	a.applyWebRTC(a.settings.Get())
-	a.ts.coreReady()
 }
 
 // inputs gathers what the runtime configuration depends on.
@@ -169,9 +169,7 @@ func (a *App) inputs(st config.Settings) profiles.Inputs {
 			ID: r.ID, URL: r.URL, Behavior: r.Behavior, Format: r.Format, Policy: r.Policy, Enabled: r.Enabled,
 		})
 	}
-	for _, ch := range st.ProxyChains {
-		base.ProxyChains = append(base.ProxyChains, enhance.ProxyChain{Match: ch.Match, Through: ch.Through, Enabled: ch.Enabled})
-	}
+	base.ProxyChains = chainRules(st.ProxyChains)
 	if c.LANAuth.Enabled && c.LANAuth.Username != "" && c.LANAuth.Password != "" {
 		base.LANAuth = []string{c.LANAuth.Username + ":" + c.LANAuth.Password}
 	}
@@ -181,7 +179,7 @@ func (a *App) inputs(st config.Settings) profiles.Inputs {
 		base.CORSOrigins = c.Controller.AllowOrigins
 		base.CORSPrivateNetwork = c.Controller.AllowPrivateNetwork
 	}
-	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st)}
+	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st), EasyTier: a.et.routes(st.EasyTier)}
 	cur, _ := a.profiles.Current()
 	if a.dnsOverride(st, cur.UID) {
 		if m, err := yamlx.Parse([]byte(st.DNS.Config)); err == nil {
@@ -189,6 +187,14 @@ func (a *App) inputs(st config.Settings) profiles.Inputs {
 		}
 	}
 	return in
+}
+
+func chainRules(rules []config.ProxyChain) []enhance.ProxyChain {
+	out := make([]enhance.ProxyChain, len(rules))
+	for i, r := range rules {
+		out[i] = enhance.ProxyChain{Match: r.Match, Through: r.Through, Enabled: r.Enabled, ProfileUID: r.ProfileUID, Replace: r.Replace}
+	}
+	return out
 }
 
 // dnsOverride reports whether the DNS override applies to a profile.
@@ -206,6 +212,9 @@ func (a *App) applyConfig(ctx context.Context) error {
 	st := a.settings.Get()
 	rt, err := a.profiles.Generate(ctx, a.inputs(st))
 	if err != nil {
+		if errors.Is(err, enhance.ErrMeshConflict) {
+			err = fmt.Errorf("%s: %w", locales.EtConflict(), err)
+		}
 		a.updateState(func(s *AppState) { s.ConfigError = err.Error() })
 		return err
 	}
@@ -213,8 +222,22 @@ func (a *App) applyConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req := coreapi.ApplyRequest{Config: string(data), Tailscale: a.ts.coreConfig(st)}
+	mesh, err := a.et.coreConfig(st.EasyTier)
+	if err != nil {
+		a.updateState(func(s *AppState) { s.ConfigError = err.Error() })
+		return err
+	}
+	req := coreapi.ApplyRequest{Config: string(data), Tailscale: a.ts.coreConfig(st), EasyTier: mesh}
+	for _, r := range st.ProxySequences {
+		if r.Enabled && r.ProfileUID == rt.ProfileUID {
+			req.Sequences = append(req.Sequences, r)
+		}
+	}
 	res, err := a.core.Apply(ctx, req)
+	if err == nil && a.core.State().Features >= coreapi.FeatureLevel && res.MixedPort != st.Clash.MixedPort {
+		err = fmt.Errorf("core mixed port %d is not listening (actual: %d)", st.Clash.MixedPort, res.MixedPort)
+		a.updateState(func(s *AppState) { s.Ready = false })
+	}
 	if err != nil {
 		if errors.Is(err, coremgr.ErrNotRunning) {
 			return nil // it applies when the core starts
@@ -230,11 +253,25 @@ func (a *App) applyConfig(ctx context.Context) error {
 		tunOn, _ = tun.Bool("enable")
 	}
 	now := time.Now()
+	first := !a.snapshot().Ready
 	a.updateState(func(s *AppState) {
+		s.Ready = true
 		s.ConfigError, s.AppliedAt = "", now
 		s.ProfileUID, s.ProfileName = rt.ProfileUID, rt.ProfileName
 		s.Mode, s.MixedPort, s.Tun = st.Clash.Mode, st.Clash.MixedPort, tunOn
 	})
+	if first {
+		a.restoreSelections(ctx)
+		a.ts.coreReady()
+	}
+	if first || st.SystemProxy.Enabled {
+		if proxyErr := a.applySystemProxy(st); proxyErr != nil {
+			a.notify(Notice{Level: "warning", Message: proxyErr.Error(), Page: "settings/network"})
+		}
+	}
+	if first {
+		a.applyWebRTC(st)
+	}
 	notes := map[string]int{}
 	for uid, l := range rt.Logs {
 		notes[uid] = len(l)
@@ -287,7 +324,16 @@ func (a *App) restoreSelections(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	ordered := map[string]bool{}
+	for _, r := range a.settings.Get().ProxySequences {
+		if r.Enabled && r.ProfileUID == cur.UID {
+			ordered[r.Group] = true
+		}
+	}
 	for _, s := range cur.Selected {
+		if ordered[s.Name] {
+			continue
+		}
 		g, ok := proxies[s.Name]
 		if !ok || g.Type != "Selector" || g.Now == s.Now || !slices.Contains(g.All, s.Now) {
 			continue
@@ -309,6 +355,7 @@ func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections
 	if err != nil {
 		return err
 	}
+	var last time.Time
 	prev := map[string][2]int64{}
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -317,11 +364,15 @@ func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections
 		if err != nil {
 			return err
 		}
+		now := time.Now()
+		seconds := max(now.Sub(last).Seconds(), 0.001)
+		last = now
 		next := make(map[string][2]int64, len(snap.Connections))
 		for i := range snap.Connections {
 			cn := &snap.Connections[i]
 			if p, ok := prev[cn.ID]; ok {
-				cn.UploadSpeed, cn.DownloadSpeed = max(0, cn.Upload-p[0]), max(0, cn.Download-p[1])
+				cn.UploadSpeed = int64(float64(max(0, cn.Upload-p[0])) / seconds)
+				cn.DownloadSpeed = int64(float64(max(0, cn.Download-p[1])) / seconds)
 			}
 			next[cn.ID] = [2]int64{cn.Upload, cn.Download}
 		}

@@ -5,15 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand/v2"
-	"slices"
-	"strconv"
-	"strings"
-
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
@@ -402,7 +402,7 @@ func (m *mainUI) numberIn(key string, cur any, lo, hi int, width float32, save f
 		}
 	}
 	in := ui.TextInput(text).OnSubmit(commit)
-	in.Key("num-" + key).Style(style.Width(width), style.FontFeatures("tnum"))
+	in.Key("num-"+key).Style(style.Width(width), style.FontFeatures("tnum"))
 	in.OnFocus(func(f bool) {
 		focused = f
 		if !f {
@@ -1624,7 +1624,11 @@ func (m *mainUI) clashTab() {
 		geoDescFn := func() string {
 			var files []string
 			for _, f := range s.geoSig.Get() {
-				files = append(files, f.Name+" · "+fmtBytes(f.Size))
+				desc := f.Name + " · " + fmtBytes(f.Size)
+				if f.Error != "" {
+					desc += " · " + f.Error
+				}
+				files = append(files, desc)
 			}
 			if len(files) > 0 {
 				return strings.Join(files, "  ·  ")
@@ -1632,6 +1636,15 @@ func (m *mainUI) clashTab() {
 			return locales.SettingsGeoNone()
 		}
 		m.setting("files", locales.SettingsGeoFiles, geoDescFn, func() {
+			m.button("geo-details", "", icCopy, "ghost").Tooltip(locales.CommonCopy).OnClick(func() {
+				var info []string
+				for _, f := range s.geoSig.Peek() {
+					info = append(info, fmt.Sprintf("[%s] %s (%d bytes, %s) %s", f.Mode, f.Path, f.Size, time.Unix(f.Updated, 0).Format(time.RFC3339), f.Error))
+				}
+				if len(info) > 0 {
+					mygo.Clipboard.WriteText(strings.Join(info, "\n"))
+				}
+			})
 			ui.Show(s.geoBusySig, func() {
 				ui.Spinner()
 			}, func() {
@@ -1649,7 +1662,11 @@ func (m *mainUI) clashTab() {
 			})
 		})
 	})
-	m.section("chain", locales.SettingsChain, func() { m.chainsEditor() })
+	m.section("chain", locales.SettingsChain, func() {
+		m.setting("overview", locales.ChainRoutes, locales.ChainReplaceHint, func() {
+			m.button("edit", locales.CommonEdit, icPencil, "").OnClick(func() { m.navigate("chains") })
+		})
+	})
 	m.section("dns", "DNS", func() {
 		m.setting("override", locales.SettingsDnsOverrideDefault, locales.SettingsDnsOverrideDesc, func() {
 			m.button("edit", locales.CommonEdit, nil, "").OnClick(func() {
@@ -2081,88 +2098,5 @@ func (m *mainUI) uwpDialog() {
 			}
 		})
 		return true
-	})
-}
-
-// chainsEditor lists the proxy chains, each with its switch, what it
-// matches and what it goes through, and the way to add one.
-func (m *mainUI) chainsEditor() {
-	save := func(next []config.ProxyChain) { m.set("proxyChains", next) }
-	chainCount := func() int { return len(m.settingsRead().ProxyChains) }
-	ui.DynamicOn(chainCount, func(n int) {
-		for i := range n {
-			i := i
-			chainFn := func() config.ProxyChain {
-				chs := m.settingsRead().ProxyChains
-				if i >= len(chs) {
-					return config.ProxyChain{}
-				}
-				return chs[i]
-			}
-			ui.Row().Key(i).Style(style.Padding(8, 14), style.Gap(8), style.Align(style.Center)).Children(func() {
-				sw := ui.NewSignal(ui.Untrack(func() bool { return chainFn().Enabled }))
-				ui.Watch(func() bool { return chainFn().Enabled }, setVal(sw))
-				ui.Switch(sw, "").Key("on").Label(locales.SettingsChain).OnChange(func() {
-					cur := m.settingsRead().ProxyChains
-					if i < len(cur) {
-						next := slices.Clone(cur)
-						next[i].Enabled = sw.Peek()
-						save(next)
-					}
-				})
-				match := ui.NewSignal(ui.Untrack(func() string { return chainFn().Match }))
-				through := ui.NewSignal(ui.Untrack(func() string { return chainFn().Through }))
-				foc1, foc2 := false, false
-				ui.Watch(func() string { return chainFn().Match }, func(v, _ string) {
-					if !foc1 {
-						match.Set(v)
-					}
-				})
-				ui.Watch(func() string { return chainFn().Through }, func(v, _ string) {
-					if !foc2 {
-						through.Set(v)
-					}
-				})
-				commit := func() {
-					cur := m.settingsRead().ProxyChains
-					if i >= len(cur) {
-						return
-					}
-					mv, tv := match.Peek(), through.Peek()
-					if mv != cur[i].Match || tv != cur[i].Through {
-						next := slices.Clone(cur)
-						next[i].Match, next[i].Through = mv, tv
-						save(next)
-					}
-				}
-				in1 := ui.TextInput(match).Placeholder(locales.SettingsChainMatch).OnSubmit(commit)
-				in2 := ui.TextInput(through).Placeholder(locales.SettingsChainThrough).OnSubmit(commit)
-				in1.Key("match").Style(style.Grow(1))
-				in2.Key("through").Style(style.Width(190))
-				in1.OnFocus(func(f bool) {
-					foc1 = f
-					if !foc1 && !foc2 {
-						commit()
-					}
-				})
-				in2.OnFocus(func(f bool) {
-					foc2 = f
-					if !foc1 && !foc2 {
-						commit()
-					}
-				})
-				m.iconButton("del", icTrash2, locales.CommonDelete).OnClick(func() {
-					cur := m.settingsRead().ProxyChains
-					if i < len(cur) {
-						save(slices.Delete(slices.Clone(cur), i, i+1))
-					}
-				})
-			})
-		}
-	})
-	m.setting("add", locales.SettingsChainDesc, "", func() {
-		m.button("add", locales.SettingsChainAdd, icPlus, "ghost").OnClick(func() {
-			save(append(slices.Clone(m.settingsRead().ProxyChains), config.ProxyChain{Enabled: true}))
-		})
 	})
 }

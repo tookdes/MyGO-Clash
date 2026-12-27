@@ -27,9 +27,15 @@ func newHub[T any](run func(ctx context.Context, emit func(T)) error) *hub[T] {
 // Subscribe returns a channel of the stream's values, starting with the
 // last one, and a function that ends the subscription.
 func (h *hub[T]) Subscribe() (<-chan T, func()) {
+	return h.subscribe(16)
+}
+
+// A single slot is a latest-only mailbox for UI snapshots. Event streams
+// and usage accounting retain their normal FIFO delivery.
+func (h *hub[T]) subscribe(size int) (<-chan T, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	ch := make(chan T, 16)
+	ch := make(chan T, size)
 	id := h.next
 	h.next++
 	h.subs[id] = ch
@@ -52,6 +58,8 @@ func (h *hub[T]) Subscribe() (<-chan T, func()) {
 		if len(h.subs) == 0 && h.cancel != nil {
 			h.cancel()
 			h.cancel = nil
+			var zero T
+			h.last, h.hasLast = zero, false
 		}
 	}
 }
@@ -67,14 +75,23 @@ func (h *hub[T]) loop(ctx context.Context) {
 	for ctx.Err() == nil {
 		_ = h.run(ctx, func(v T) {
 			h.mu.Lock()
+			defer h.mu.Unlock()
+			if ctx.Err() != nil {
+				return // a previous upstream finished after restart or unsubscribe
+			}
 			h.last, h.hasLast = v, true
 			for _, ch := range h.subs {
+				if cap(ch) == 1 {
+					select {
+					case <-ch:
+					default:
+					}
+				}
 				select {
 				case ch <- v:
 				default: // a slow subscriber skips a value
 				}
 			}
-			h.mu.Unlock()
 		})
 		select {
 		case <-ctx.Done():

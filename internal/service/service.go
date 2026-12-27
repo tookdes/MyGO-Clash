@@ -44,7 +44,9 @@ const (
 // app's own version may run ahead of it, which only leaves an older core
 // in the service until the user updates it. Raise it when that talk, or
 // what the service does for the app, changes.
-const Revision = 1
+// Revision 2 requires feature negotiation, verified Geo initialization and
+// fail-closed routing. A v1 service silently ignores ordered selections.
+const Revision = 2
 
 // Status describes the service.
 type Status struct {
@@ -79,7 +81,7 @@ func NewClient(slug string) *Client {
 		Addr: addr,
 		hc: &http.Client{
 			Timeout: 30 * time.Second,
-			Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			Transport: &http.Transport{IdleConnTimeout: 15 * time.Second, MaxIdleConns: 2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return coreapi.Dial(ctx, addr)
 			}},
 		},
@@ -116,6 +118,7 @@ func (c *Client) send(hc *http.Client, req *http.Request, out any) error {
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return nil
 }
 
@@ -146,7 +149,9 @@ var ErrNotInstalled = errors.New("the service is not installed")
 func Check(ctx context.Context, slug string) (Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	s, err := NewClient(slug).Status(ctx)
+	client := NewClient(slug)
+	defer client.hc.CloseIdleConnections()
+	s, err := client.Status(ctx)
 	if err != nil {
 		var ae *coreapi.APIError
 		if errors.As(err, &ae) && ae.Status == http.StatusForbidden {

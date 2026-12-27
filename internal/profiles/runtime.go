@@ -2,11 +2,14 @@ package profiles
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
+
+var ErrInvalidYAML = errors.New("invalid profile YAML")
 
 // Inputs are what the runtime configuration depends on besides profiles.
 type Inputs struct {
@@ -16,13 +19,17 @@ type Inputs struct {
 	// DNS is the DNS override to apply, or nil.
 	DNS *yamlx.Map
 	// Tailnet routes a tailnet, or nil.
-	Tailnet *enhance.Tailnet
+	Tailnet  *enhance.Tailnet
+	EasyTier *enhance.EasyTier
 }
 
 // Runtime is a generated configuration.
 type Runtime struct {
 	ProfileUID  string
 	ProfileName string
+	// Chain metadata is not exported into the YAML or copied into settings.
+	SubscriptionFronts map[string]string
+	Chains             enhance.ChainPlan
 	// Display is the configuration as the user sees and exports it.
 	Display *yamlx.Map
 	// Core is what the core runs: the same, with the tailnet's outbound as
@@ -57,9 +64,10 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 	}
 	cfg, err := yamlx.Parse(content)
 	if err != nil {
-		return nil, fmt.Errorf("%s is not valid YAML: %w", rt.ProfileName, err)
+		return nil, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
 	}
 	cfg = enhance.LowercaseKeys(cfg)
+	rt.SubscriptionFronts = enhance.Dialers(cfg)
 	if dns := cfg.Map("dns"); dns.Len() > 0 {
 		rt.OwnDNS = true
 	}
@@ -89,7 +97,6 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 	// The app's settings, which extensions cannot override.
 	enhance.ApplyBase(cfg, in.Base)
 	enhance.ApplyRuleSets(cfg, in.Base.RuleSets)
-	enhance.ApplyChains(cfg, in.Base.ProxyChains)
 	if in.Builtin {
 		enhance.ApplyBuiltins(cfg)
 	}
@@ -154,7 +161,16 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 	enhance.ApplyLANAuth(cfg, in.Base.LANAuth)
 	enhance.DefaultGeoX(cfg, in.Base.GeoMirror)
 
-	if in.Tailnet != nil {
+	// Take extensions into account without matching private mesh adapters
+	// injected below. Rebuild from the profile on every apply, including undo.
+	rt.Chains = enhance.ApplyProfileChains(cfg, rt.ProfileUID, in.Base.ProxyChains)
+	if in.EasyTier != nil {
+		entries, err := enhance.ApplyMesh(cfg, in.Tailnet, *in.EasyTier)
+		if err != nil {
+			return nil, err
+		}
+		logf("mesh", entries...)
+	} else if in.Tailnet != nil {
 		logf("tailscale", enhance.ApplyTailscale(cfg, *in.Tailnet)...)
 	}
 	if in.Base.Tun.Enable && in.Base.Tun.DNSMode == "native" {

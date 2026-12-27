@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -20,6 +21,27 @@ import (
 var pages = []string{"home", "proxies", "profiles", "connections", "stats", "rules", "logs", "tailscale", "connectivity", "settings"}
 
 const trafficLen = 120 // samples of the traffic kept, one a second
+
+// Each window owns its signals and callbacks. Background services keep only
+// this stable slot, never the previous window's view tree.
+type mainWindow struct{ atomic.Pointer[mainUI] }
+
+func (w *mainWindow) refresh()             { w.Load().refresh() }
+func (w *mainWindow) applied()             { w.Load().applied() }
+func (w *mainWindow) selected()            { w.Load().selected() }
+func (w *mainWindow) notice(n Notice)      { w.Load().notice(n) }
+func (w *mainWindow) window() *mygo.Window { return w.Load().window() }
+
+func (w *mainWindow) setUpd(st *UpdateState) {
+	if m := w.Load(); m != nil {
+		// A queued update may have crossed a window replacement.
+		if m.a.updates != nil {
+			current := m.a.updates.state()
+			st = &current
+		}
+		m.setUpd(st)
+	}
+}
 
 // mainUI is the main window drawn by MyGo: the navigation, and the page
 // it shows. Its fields below mu are the view's, read and changed on the
@@ -38,7 +60,7 @@ type mainUI struct {
 	pal    *palette
 	palSig *ui.Signal[*palette]
 
-	frame     uint64 // frames built, for the motion that spans them
+	frame uint64 // frames built, for the motion that spans them
 
 	st    config.Settings
 	stSig *ui.Signal[config.Settings]
@@ -82,23 +104,24 @@ type mainUI struct {
 	notices            []Notice
 	noticeVer          *ui.Signal[uint64]
 
-	home     homePage
-	proxies  proxiesPage
-	logs     logsPage
-	connPage connsPage
-	profs    profilesPage
-	rules    rulesPage
-	stats    statsPage
-	cty      connectivityPage
-	tsPage   tailscalePage
-	viz      vizState
-	settings settingsPage
-	syncPg   syncPage
-	dash     dashState
-	nav      navState
-	onb      onboarding
-	tour     tourInvite
-	connList []coreapi.Connection
+	home         homePage
+	proxies      proxiesPage
+	sequencePage sequencesPage
+	etPage       easyTierPage
+	logs         logsPage
+	connPage     connsPage
+	profs        profilesPage
+	rules        rulesPage
+	stats        statsPage
+	cty          connectivityPage
+	tsPage       tailscalePage
+	settings     settingsPage
+	syncPg       syncPage
+	dash         dashState
+	nav          navState
+	onb          onboarding
+	tour         tourInvite
+	connList     []coreapi.Connection
 	// The last trafficLen seconds of the core's memory and connections, and
 	// the last routeLen of what each route (a chain's last proxy) brings
 	// down, for the sheets' trails.
@@ -301,6 +324,22 @@ func (m *mainUI) window() *mygo.Window {
 	return nil
 }
 
+// detach runs on the UI thread. The discarded view is never reattached:
+// queued callbacks cannot mutate the replacement's signals or page state.
+func (m *mainUI) detach() {
+	m.mu.Lock()
+	cancel := m.cancel
+	m.win, m.cancel = nil, nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.logs.release()
+	m.connPage.release()
+	m.syncPg.release()
+	m.connList, m.routeHist = nil, nil
+}
+
 // attach makes win the window the view shows in, and follows the core's
 // streams for it until it is destroyed.
 func (m *mainUI) attach(win *mygo.Window) {
@@ -313,15 +352,22 @@ func (m *mainUI) attach(win *mygo.Window) {
 	m.win, m.cancel = win, cancel
 	m.mu.Unlock()
 	m.refresh()
+	post := func(fn func()) {
+		win.Update(func() {
+			if ctx.Err() == nil {
+				fn()
+			}
+		})
+	}
 	go func() {
 		info, _ := AppService{m.a}.Info(ctx)
-		win.Update(func() {
+		post(func() {
 			m.info = info
 			m.infoSig.Set(info)
 		})
 	}()
 	go follow(ctx, m.a.traffic, func(t coreapi.Traffic) {
-		win.Update(func() {
+		post(func() {
 			m.now, m.sampleAt = t, time.Now()
 			m.up = append(m.up[1:], t.Up)
 			m.down = append(m.down[1:], t.Down)
@@ -330,26 +376,35 @@ func (m *mainUI) attach(win *mygo.Window) {
 		})
 	})
 	go follow(ctx, m.a.memory, func(v coreapi.Memory) {
-		win.Update(func() {
+		post(func() {
 			m.memHist = keepLast(append(m.memHist, int64(v.Inuse)), trafficLen)
 			m.memory = int64(v.Inuse)
 			m.memorySig.Set(m.memory)
 		})
 	})
 	go follow(ctx, m.a.conns, func(v coreapi.Connections) {
-		win.Update(func() {
+		// Backpressure here lets the snapshot hub coalesce while the UI is busy.
+		done := make(chan struct{})
+		post(func() {
+			defer close(done)
 			m.connList = v.Connections
+			m.connPage.accept(v)
 			m.connHist = keepLast(append(m.connHist, len(v.Connections)), trafficLen)
 			m.noteRoutes(v.Connections)
 			m.conns = len(v.Connections)
 			m.connsSig.Set(m.conns)
 			m.connsVer.Update(func(n uint64) uint64 { return n + 1 })
 		})
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
 	})
 }
 
 // routeLen is how many seconds of each route's speed are kept.
 const routeLen = 40
+const maxRouteHist = 128
 
 // noteRoutes adds a second of what each route brings down, from the
 // connections now: every route seen keeps going, at nothing once idle,
@@ -365,12 +420,16 @@ func (m *mainUI) noteRoutes(conns []coreapi.Connection) {
 		m.routeHist = map[string][]int64{}
 	}
 	for r := range now {
-		if _, ok := m.routeHist[r]; !ok {
-			m.routeHist[r] = nil
+		if _, ok := m.routeHist[r]; !ok && len(m.routeHist) < maxRouteHist {
+			m.routeHist[r] = make([]int64, 0, routeLen)
 		}
 	}
 	for r, h := range m.routeHist {
-		h = keepLast(append(h, now[r]), routeLen)
+		if len(h) == routeLen {
+			copy(h, h[1:])
+			h = h[:routeLen-1]
+		}
+		h = append(h, now[r])
 		idle := true
 		for _, v := range h {
 			idle = idle && v == 0
@@ -396,14 +455,14 @@ func follow[T any](ctx context.Context, h *hub[T], fn func(T)) {
 	if h == nil {
 		return
 	}
-	ch, stop := h.Subscribe()
+	ch, stop := h.subscribe(1)
 	defer stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case v, ok := <-ch:
-			if !ok {
+			if !ok || ctx.Err() != nil {
 				return
 			}
 			fn(v)
@@ -541,7 +600,11 @@ func (m *mainUI) run(failure string, fn func() error, done func(err error)) {
 			m.notice(Notice{Level: "error", Message: failure, Detail: err.Error()})
 		}
 		if done != nil && win != nil {
-			win.Update(func() { done(err) })
+			win.Update(func() {
+				if m.window() == win {
+					done(err)
+				}
+			})
 		}
 	}()
 }
@@ -556,15 +619,6 @@ type themeChoice struct {
 func (m *mainUI) view() {
 	c := ui.Current()
 	m.ensure()
-
-	// The logs stream only while their page shows; it loads the recent
-	// ones again when it comes back.
-	ui.Watch(func() bool { return m.showing("logs") }, func(on, _ bool) {
-		if !on && m.logs.started {
-			m.logs.stop()
-			m.logs.started, m.logs.logs = false, nil
-		}
-	})
 
 	ui.Watch(func() themeChoice {
 		st := m.stSig.Get()
@@ -645,7 +699,7 @@ func (m *mainUI) view() {
 						m.homeView()
 					case "proxies":
 						m.tabbed("proxies", map[string]func(){
-							"groups": func() { m.proxiesView() }, "providers": func() { m.providersView() }, "chains": func() { m.chainsView() },
+							"groups": func() { m.proxiesView() }, "providers": func() { m.providersView() }, "chains": func() { m.chainsView() }, "sequences": m.sequencesView,
 						})
 					case "activity":
 						m.tabbed("activity", map[string]func(){
@@ -654,7 +708,7 @@ func (m *mainUI) view() {
 					case "connectivity":
 						m.connectivityView()
 					case "tailscale":
-						m.tailscaleView()
+						m.tabbed("tailscale", map[string]func(){"tailnet": m.tailscaleView, "easytier": m.easytierView})
 					case "profiles":
 						m.profilesView()
 					case "rules":
@@ -807,7 +861,12 @@ func (m *mainUI) sidebar() {
 		item := func(id string) {
 			active := func() bool { return m.navSelected() == id }
 			hot := ui.NewSignal(false)
-			labelFn := func() string { return m.T("nav." + id) }
+			labelFn := func() string {
+				if id == "tailscale" {
+					return m.T("nav.mesh")
+				}
+				return m.T("nav." + id)
+			}
 			b := ui.ButtonBase().Key(id).Style(
 				style.Direction(style.Horizontal),
 				style.Height(itemH),

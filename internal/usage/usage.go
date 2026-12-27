@@ -126,16 +126,17 @@ type Store struct {
 	dir  string
 	now  func() time.Time
 
-	mu     sync.Mutex
-	opts   Options
-	days   map[string]*Day // by local date
-	flows  map[string]*dayFlows
-	last   map[string]Entry
-	open   map[string]*coreapi.Connection
-	closed []Closed // newest last
-	total  Entry    // the core's counters at the last snapshot
-	seeded bool
-	dirty  bool
+	mu         sync.Mutex
+	opts       Options
+	days       map[string]*Day // by local date
+	flows      map[string]*dayFlows
+	last       map[string]Entry
+	open       map[string]*coreapi.Connection
+	closed     []Closed // circular buffer, oldest at closedHead
+	closedHead int
+	total      Entry // the core's counters at the last snapshot
+	seeded     bool
+	dirty      bool
 	// closedDirty is set when the closed connections changed.
 	closedDirty bool
 }
@@ -539,7 +540,7 @@ func (s *Store) Clear() error {
 	s.mu.Lock()
 	s.days = map[string]*Day{}
 	s.flows = map[string]*dayFlows{}
-	s.closed = nil
+	s.closed, s.closedHead = nil, 0
 	s.dirty, s.closedDirty = true, true
 	_ = os.RemoveAll(filepath.Join(s.dir, "flows"))
 	s.mu.Unlock()

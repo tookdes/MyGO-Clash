@@ -59,7 +59,9 @@ func (s Sidecar) Start(ctx context.Context, boot coreapi.Bootstrap) (Process, er
 		return nil, fmt.Errorf("start the core: %w", err)
 	}
 	if _, err := stdin.Write(append(line, '\n')); err != nil {
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return nil, fmt.Errorf("start the core: %w", err)
 	}
 	p := &sidecarProc{cmd: cmd, stdin: stdin, tail: tail, done: make(chan struct{})}

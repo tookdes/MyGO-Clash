@@ -38,7 +38,7 @@ func (p Proxy) Matches(sys Proxy) bool {
 		return true
 	}
 	if p.PAC != "" {
-		return sys.PAC == p.PAC
+		return sys.PAC == p.PAC && sys.Host == "" && sys.Port == 0
 	}
 	return sys.PAC == "" && strings.EqualFold(sys.Host, p.Host) && sys.Port == p.Port
 }
@@ -73,7 +73,6 @@ func Get() (Proxy, error) { return get() }
 // as when another app changed it.
 type Guard struct {
 	mu     sync.Mutex
-	want   Proxy
 	cancel context.CancelFunc
 	// OnFix is called after the guard set the proxy again; OnFail when it
 	// gave up after failing repeatedly.
@@ -83,10 +82,17 @@ type Guard struct {
 
 // Watch starts guarding want every interval; it replaces a previous watch.
 func (g *Guard) Watch(want Proxy, interval time.Duration) {
-	g.Stop()
+	if interval <= 0 {
+		g.Stop()
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	g.mu.Lock()
-	g.want, g.cancel = want, cancel
+	if g.cancel != nil {
+		g.cancel()
+	}
+	g.cancel = cancel
+	onFail, onFix := g.OnFail, g.OnFix
 	g.mu.Unlock()
 	go func() {
 		t := time.NewTicker(interval)
@@ -98,26 +104,40 @@ func (g *Guard) Watch(want Proxy, interval time.Duration) {
 				return
 			case <-t.C:
 			}
-			cur, err := Get()
-			if err == nil && want.Matches(cur) {
-				failures = 0
-				continue
+			changed, err := g.reconcile(ctx, want, Get, Set)
+			if ctx.Err() != nil {
+				return
 			}
-			if err := Set(want); err != nil {
+			if err != nil {
 				if failures++; failures >= 5 {
-					if g.OnFail != nil {
-						g.OnFail(err)
+					if onFail != nil {
+						onFail(err)
 					}
 					return
 				}
 				continue
 			}
 			failures = 0
-			if g.OnFix != nil {
-				g.OnFix()
+			if changed && onFix != nil {
+				onFix()
 			}
 		}
 	}()
+}
+
+// Stop can cancel a slow read, but waits for a write already in progress.
+func (g *Guard) reconcile(ctx context.Context, want Proxy, read func() (Proxy, error), write func(Proxy) error) (bool, error) {
+	cur, err := read()
+	if err != nil || want.Matches(cur) {
+		return false, err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	err = write(want)
+	return err == nil, err
 }
 
 // Stop stops guarding.
@@ -155,18 +175,32 @@ func (s *PACServer) Serve(script string) (string, error) {
 	}
 	s.srv = &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.mu.Lock()
-			script := s.script
-			s.mu.Unlock()
-			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
-			w.Header().Set("Cache-Control", "no-cache")
-			_, _ = fmt.Fprint(w, script)
-		}),
+		Handler:           http.HandlerFunc(s.servePAC),
 	}
 	s.url = fmt.Sprintf("http://%s/commands/pac", ln.Addr())
-	go func() { _ = s.srv.Serve(ln) }()
+	srv := s.srv
+	go func() { _ = srv.Serve(ln) }()
 	return s.url, nil
+}
+
+func (s *PACServer) servePAC(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/commands/pac" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	script := s.script
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodGet {
+		_, _ = fmt.Fprint(w, script)
+	}
 }
 
 // Close stops serving.
@@ -176,6 +210,7 @@ func (s *PACServer) Close() {
 	if s.srv != nil {
 		_ = s.srv.Close()
 		s.srv = nil
+		s.url, s.script = "", ""
 	}
 }
 

@@ -1,13 +1,14 @@
 package sysproxy
 
 import (
-	"errors"
+	"fmt"
+	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 // DefaultBypass is what skips the proxy on Windows.
@@ -19,30 +20,45 @@ var DefaultBypass = []string{
 }
 
 var (
-	wininet            = windows.NewLazySystemDLL("wininet.dll")
-	internetSetOptionW = wininet.NewProc("InternetSetOptionW")
+	wininet              = windows.NewLazySystemDLL("wininet.dll")
+	internetSetOptionW   = wininet.NewProc("InternetSetOptionW")
+	internetQueryOptionW = wininet.NewProc("InternetQueryOptionW")
+	globalFree           = windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalFree")
 )
 
 const (
-	optionRefresh            = 37
-	optionSettingsChanged    = 39
-	optionPerConnection      = 75
-	perConnFlags             = 1
-	perConnProxyServer       = 2
-	perConnProxyBypass       = 3
-	perConnAutoconfigURL     = 4
-	proxyTypeDirect          = 0x1
-	proxyTypeProxy           = 0x2
-	proxyTypeAutoProxyURL    = 0x4
-	internetSettingsRegistry = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	optionRefresh         = 37
+	optionSettingsChanged = 39
+	optionPerConnection   = 75
+	perConnFlags          = 1
+	perConnProxyServer    = 2
+	perConnProxyBypass    = 3
+	perConnAutoconfigURL  = 4
+	perConnFlagsUI        = 10
+	proxyTypeDirect       = 0x1
+	proxyTypeProxy        = 0x2
+	proxyTypeAutoProxyURL = 0x4
 )
 
-// perConnOption is INTERNET_PER_CONN_OPTIONW: a DWORD and a union of a
-// DWORD, a string pointer or a FILETIME, aligned to 8 bytes.
-type perConnOption struct {
+// The four INTERNET_PER_CONN_OPTIONW records are contiguous. Give the
+// union its actual type so the GC sees strings, never the flags as a pointer.
+type lanOptions struct {
 	option uint32
 	_      uint32
-	value  uintptr
+	flags  uint64
+	text   [3]struct {
+		option uint32
+		_      uint32
+		value  *uint16
+	}
+}
+
+func newLANOptions(flagOption uint32) *lanOptions {
+	o := &lanOptions{option: flagOption}
+	o.text[0].option = perConnProxyServer
+	o.text[1].option = perConnProxyBypass
+	o.text[2].option = perConnAutoconfigURL
+	return o
 }
 
 // perConnOptionList is INTERNET_PER_CONN_OPTION_LISTW.
@@ -51,25 +67,34 @@ type perConnOptionList struct {
 	connection  *uint16
 	optionCount uint32
 	optionError uint32
-	options     *perConnOption
+	options     *lanOptions
+}
+
+func encodeLAN(flags uint32, server, bypass, pac string) (*lanOptions, error) {
+	opts := newLANOptions(perConnFlags)
+	opts.flags = uint64(flags)
+	for i, s := range []string{server, bypass, pac} {
+		p, err := windows.UTF16PtrFromString(s)
+		if err != nil {
+			return nil, fmt.Errorf("proxy option %d: %w", opts.text[i].option, err)
+		}
+		opts.text[i].value = p // explicitly clear inactive fields, too
+	}
+	return opts, nil
 }
 
 // apply sets the options of the LAN connection and tells applications.
 func apply(flags uint32, server, bypass, pac string) error {
-	strPtr := func(s string) uintptr {
-		p, _ := windows.UTF16PtrFromString(s)
-		return uintptr(unsafe.Pointer(p))
-	}
-	opts := []perConnOption{
-		{option: perConnFlags, value: uintptr(flags)},
-		{option: perConnProxyServer, value: strPtr(server)},
-		{option: perConnProxyBypass, value: strPtr(bypass)},
-		{option: perConnAutoconfigURL, value: strPtr(pac)},
-	}
-	list := perConnOptionList{optionCount: uint32(len(opts)), options: &opts[0]}
-	list.size = uint32(unsafe.Sizeof(list))
-	if r, _, err := internetSetOptionW.Call(0, optionPerConnection, uintptr(unsafe.Pointer(&list)), uintptr(list.size)); r == 0 {
+	opts, err := encodeLAN(flags, server, bypass, pac)
+	if err != nil {
 		return err
+	}
+	list := perConnOptionList{optionCount: 4, options: opts}
+	list.size = uint32(unsafe.Sizeof(list))
+	r, _, err := internetSetOptionW.Call(0, optionPerConnection, uintptr(unsafe.Pointer(&list)), uintptr(list.size))
+	runtime.KeepAlive(opts)
+	if r == 0 {
+		return fmt.Errorf("setting LAN proxy option %d: %w", list.optionError, err)
 	}
 	internetSetOptionW.Call(0, optionSettingsChanged, 0, 0)
 	internetSetOptionW.Call(0, optionRefresh, 0, 0)
@@ -85,37 +110,55 @@ func setPAC(url string) error { return apply(proxyTypeDirect|proxyTypeAutoProxyU
 func setDirect() error { return apply(proxyTypeDirect, "", "", "") }
 
 func get() (Proxy, error) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsRegistry, registry.QUERY_VALUE)
+	p, err := queryLAN(perConnFlagsUI)
 	if err != nil {
-		return Proxy{}, err
+		return queryLAN(perConnFlags)
 	}
-	defer k.Close()
+	return p, nil
+}
+
+func queryLAN(flagOption uint32) (Proxy, error) {
+	opts := newLANOptions(flagOption)
+	list := perConnOptionList{optionCount: 4, options: opts}
+	list.size = uint32(unsafe.Sizeof(list))
+	size := list.size
+	r, _, err := internetQueryOptionW.Call(0, optionPerConnection, uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&size)))
+	for _, field := range opts.text {
+		if field.value != nil {
+			defer globalFree.Call(uintptr(unsafe.Pointer(field.value)))
+		}
+	}
+	if r == 0 {
+		return Proxy{}, fmt.Errorf("querying LAN proxy option %d: %w", list.optionError, err)
+	}
+	return lanProxy(uint32(opts.flags), windows.UTF16PtrToString(opts.text[0].value),
+		windows.UTF16PtrToString(opts.text[1].value), windows.UTF16PtrToString(opts.text[2].value)), nil
+}
+
+func lanProxy(flags uint32, server, bypass, pac string) Proxy {
 	var p Proxy
-	if pac, _, err := k.GetStringValue("AutoConfigURL"); err == nil && pac != "" {
+	if flags&proxyTypeAutoProxyURL != 0 && pac != "" {
 		p.Enabled, p.PAC = true, pac
-		return p, nil
 	}
-	enabled, _, err := k.GetIntegerValue("ProxyEnable")
-	if err != nil && !errors.Is(err, registry.ErrNotExist) {
-		return p, err
+	if flags&proxyTypeProxy == 0 {
+		return p
 	}
-	p.Enabled = enabled == 1
-	server, _, _ := k.GetStringValue("ProxyServer")
+	p.Enabled = true
 	// "host:port", or "http=host:port;https=...;socks=..."
 	if strings.Contains(server, "=") {
-		for _, part := range strings.Split(server, ";") {
-			if k, v, ok := strings.Cut(part, "="); ok && (k == "http" || k == "https") {
-				server = v
+		parts := strings.Split(server, ";")
+		server = ""
+		for _, part := range parts {
+			if k, v, ok := strings.Cut(strings.ToLower(strings.TrimSpace(part)), "="); ok && (k == "http" || k == "https") {
+				server = strings.TrimSpace(v)
 				break
 			}
 		}
 	}
-	if i := strings.LastIndexByte(server, ':'); i > 0 {
-		p.Host = server[:i]
-		p.Port, _ = strconv.Atoi(server[i+1:])
+	if host, port, err := net.SplitHostPort(server); err == nil {
+		p.Host = host
+		p.Port, _ = strconv.Atoi(port)
 	}
-	if b, _, err := k.GetStringValue("ProxyOverride"); err == nil {
-		p.Bypass = ParseBypass(b)
-	}
-	return p, nil
+	p.Bypass = ParseBypass(bypass)
+	return p
 }

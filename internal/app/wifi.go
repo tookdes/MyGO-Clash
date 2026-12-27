@@ -70,6 +70,20 @@ func parseNmcliWiFi(out string) string {
 	return ""
 }
 
+func wifiSSID() (string, error) {
+	return readWiFi(context.Background())
+}
+
+func readWiFi(parent context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
+	defer cancel()
+	ssid, err := wifiSSIDContext(ctx)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return ssid, err
+}
+
 // watchWiFi acts on the Wi-Fi networks the rules name: when the computer
 // joins one of them, the rule's actions run once. The watcher sleeps while
 // there are no rules, and the network is asked every few seconds while
@@ -78,13 +92,19 @@ func parseNmcliWiFi(out string) string {
 func (a *App) watchWiFi() {
 	go func() {
 		last := ""
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
 		for {
-			time.Sleep(5 * time.Second)
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-ticker.C:
+			}
 			rules := a.settings.Get().WiFiRules
 			if len(rules) == 0 {
 				continue
 			}
-			ssid, err := wifiSSID()
+			ssid, err := readWiFi(a.ctx)
 			if err != nil || ssid == "" || ssid == last {
 				continue
 			}
@@ -114,7 +134,10 @@ func matchWiFiRule(rules []config.WiFiRule, ssid string) *config.WiFiRule {
 // TUN go through the settings, whose paths apply them; a TUN the service
 // cannot carry is undone there, with its notice.
 func (a *App) applyWiFiRule(ssid string, r *config.WiFiRule) {
-	ctx := context.Background()
+	ctx := a.ctx
+	if ctx.Err() != nil {
+		return
+	}
 	var parts []string
 	if r.ProfileUID != "" {
 		if err := (Profiles{a}).Activate(ctx, r.ProfileUID); err == nil {

@@ -12,6 +12,10 @@ import (
 )
 
 var (
+	kernel32       = windows.NewLazySystemDLL("kernel32.dll")
+	getProcessHeap = kernel32.NewProc("GetProcessHeap")
+	heapFree       = kernel32.NewProc("HeapFree")
+
 	firewallAPI   = windows.NewLazySystemDLL("firewallapi.dll")
 	procEnum      = firewallAPI.NewProc("NetworkIsolationEnumAppContainers")
 	procFree      = firewallAPI.NewProc("NetworkIsolationFreeAppContainers")
@@ -96,6 +100,10 @@ func resolve(s string) string {
 
 // Exempted returns the SIDs exempted from the loopback restriction.
 func Exempted() ([]string, error) {
+	heap, _, err := getProcessHeap.Call()
+	if heap == 0 {
+		return nil, fmt.Errorf("getting the process heap: %w", err)
+	}
 	var n uint32
 	var arr *windows.SIDAndAttributes
 	if r, _, _ := procGetConfig.Call(uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&arr))); r != 0 {
@@ -104,6 +112,16 @@ func Exempted() ([]string, error) {
 	if arr == nil {
 		return nil, nil
 	}
+	// The API allocates both the array and each SID on the process heap.
+	// Free the nested allocations first, after copying their text into Go.
+	defer func() {
+		for _, s := range unsafe.Slice(arr, n) {
+			if s.Sid != nil {
+				heapFree.Call(heap, 0, uintptr(unsafe.Pointer(s.Sid)))
+			}
+		}
+		heapFree.Call(heap, 0, uintptr(unsafe.Pointer(arr)))
+	}()
 	var out []string
 	for _, s := range unsafe.Slice(arr, n) {
 		if s.Sid != nil {
@@ -123,11 +141,11 @@ func SetExempted(sids []string) error {
 		}
 		list = append(list, windows.SIDAndAttributes{Sid: sid})
 	}
-	var p uintptr
-	if len(list) > 0 {
-		p = uintptr(unsafe.Pointer(&list[0]))
+	var first *windows.SIDAndAttributes
+	if len(list) != 0 {
+		first = &list[0]
 	}
-	r, _, _ := procSetConfig.Call(uintptr(len(list)), p)
+	r, _, _ := procSetConfig.Call(uintptr(len(list)), uintptr(unsafe.Pointer(first)))
 	runtime.KeepAlive(list)
 	if r != 0 {
 		return fmt.Errorf("setting the loopback exemptions: %w", windows.Errno(r))

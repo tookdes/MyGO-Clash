@@ -48,6 +48,39 @@ type proxiesPage struct {
 	dial       *ui.Signal[string] // the group shown
 }
 
+const maxCachedDelays = 8192
+
+// Keep only delay overrides still represented in the current inventory.
+func (s *proxiesPage) pruneDelays() {
+	if len(s.delays) == 0 {
+		return
+	}
+	kept := make(map[string]map[string]int)
+	remaining := maxCachedDelays
+	keep := func(g *ProxyGroup) {
+		if g == nil || s.delays[g.Name] == nil {
+			return
+		}
+		for _, item := range g.All {
+			if remaining == 0 {
+				return
+			}
+			if d, ok := s.delays[g.Name][item.Name]; ok {
+				if kept[g.Name] == nil {
+					kept[g.Name] = make(map[string]int)
+				}
+				kept[g.Name][item.Name] = d
+				remaining--
+			}
+		}
+	}
+	keep(s.view.Global)
+	for i := range s.view.Groups {
+		keep(&s.view.Groups[i])
+	}
+	s.delays = kept
+}
+
 func (s *proxiesPage) ensure() {
 	if s.viewSig == nil {
 		s.viewSig = ui.NewSignalFunc(s.view, nil)
@@ -411,7 +444,7 @@ func (m *mainUI) proxiesReady(groupsMemo *ui.Memo[[]*ProxyGroup], selNameMemo *u
 							}
 							return nil
 						}
-						ui.ScrollView().Key("nodes").TrackScroll(m.keepScroll("nodes-" + selName)).Style(style.Grow(1), style.Gap(16), style.Padding(18, 20, 20)).Children(func() {
+						ui.ScrollView().Key("nodes").TrackScroll(m.keepScroll("nodes-"+selName)).Style(style.Grow(1), style.Gap(16), style.Padding(18, 20, 20)).Children(func() {
 							ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
 								ui.SearchField(s.search).Placeholder(locales.ProxiesSearch).Key("search").Style(style.Width(200))
 								dropdown(sortSel, sortLabelsFn).Style(style.Width(130)).OnChange(func() {
@@ -447,7 +480,7 @@ func (m *mainUI) proxiesReady(groupsMemo *ui.Memo[[]*ProxyGroup], selNameMemo *u
 								})
 							})
 							// The group's nodes come in anew as another group is shown.
-							ui.Column().Key("g-" + selName).Style(
+							ui.Column().Key("g-"+selName).Style(
 								style.Gap(14),
 								style.Enter(style.Opacity(0), style.Y(8)),
 								ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 260 * time.Millisecond, Ease: easeOut}}),
@@ -502,6 +535,7 @@ func (m *mainUI) loadProxies() func() {
 					return
 				}
 				s.view = v
+				s.pruneDelays()
 				s.viewSig.Set(v)
 				s.errSig.Set("")
 				s.has = true
@@ -562,16 +596,6 @@ func (m *mainUI) providersView() {
 			default:
 				m.providersPanel(reload)
 			}
-		})
-	})
-}
-
-// chainsView is the proxy chains, a tab of the proxies.
-func (m *mainUI) chainsView() {
-	m.header(func() string { return m.T("settings.chain") }, nil)
-	ui.ScrollView().Key("chains").TrackScroll(m.keepScroll("chains")).Style(style.Grow(1), style.Padding(0, 22, 22)).Children(func() {
-		formColumn().Children(func() {
-			m.section("chain", locales.SettingsChain, func() { m.chainsEditor() })
 		})
 	})
 }
@@ -739,6 +763,10 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		return
 	}
 	groupName := initG.Name
+	ordered := func() bool {
+		return m.sequenceFor(m.stateRead().ProfileUID, groupName).Enabled
+	}
+	status := m.sequenceStatus(groupName, ordered)
 
 	delayOf := func(it *ProxyItem) int {
 		_ = s.delaysVer.Get()
@@ -751,6 +779,9 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		g := gFn()
 		if g == nil {
 			return ""
+		}
+		if ordered() {
+			return status().Current
 		}
 		_ = s.pendingVer.Get()
 		if v := s.pending[g.Name]; v != "" {
@@ -847,6 +878,7 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 						all[it.Name] = res[it.Name]
 					}
 					s.delays[group] = all
+					s.pruneDelays()
 					m.bumpMap(s.delaysVer)
 				}
 				reload()
@@ -883,6 +915,7 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 						s.delays[group] = map[string]int{}
 					}
 					s.delays[group][name] = d
+					s.pruneDelays()
 					m.bumpMap(s.delaysVer)
 				}
 			})
@@ -900,7 +933,7 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		})
 	}
 
-	ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+	ui.Row().Style(style.Gap(10), style.Align(style.Center), style.Wrap(true)).Children(func() {
 		ui.Text(groupName).Style(style.FontSize(22), style.FontWeight(680), style.SingleLine(true), style.Shrink(1))
 		m.badge(func() string {
 			g := gFn()
@@ -931,6 +964,20 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 				m.run(locales.CommonFailed(), func() error { return Proxies{a}.Unfix(context.Background(), groupName) }, func(error) { reload() })
 			})
 		})
+		ui.Show(func() bool {
+			g := gFn()
+			return g != nil && g.Type == "Selector"
+		}, func() {
+			ui.DynamicOn(ordered, func(on bool) {
+				label, variant := "seq.title", "ghost"
+				if on {
+					label, variant = "seq.active", "primary"
+				}
+				m.button("sequence", func() string { return m.T(label) }, icList, variant).OnClick(func() {
+					m.editSequence(groupName)
+				})
+			})
+		})
 		layouts := []string{"card", "list"}
 		m.segmentedIcons("layout", func() int {
 			return max(0, slices.Index(layouts, m.settingsRead().UI.ProxyLayout))
@@ -944,12 +991,17 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 			return s.testing[groupName]
 		}
 		m.bigChip("test", locales.ProxiesTestGroup, icZap, false, groupTestingFn).OnClick(func() {
-			if !ui.Untrack(groupTestingFn) {
+			if ui.Untrack(ordered) {
+				m.run(locales.ProxiesTestFailed(), m.probeSequence(groupName), nil)
+			} else if !ui.Untrack(groupTestingFn) {
 				testAll()
 			}
 		})
 	})
 
+	ui.Show(ordered, func() {
+		m.banner("info", func() string { return m.sequenceSummary(status()) }, nil)
+	})
 	ui.DynamicOn(func() string {
 		if len(itemsMemo.Get()) == 0 {
 			return "empty"
@@ -1001,10 +1053,16 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 				}
 				tile.Style(style.Grow(1))
 				test.OnClick(func() {
+					if ui.Untrack(ordered) && !slices.Contains(m.sequenceFor(m.stateRead().ProfileUID, groupName).Order, itemName) {
+						m.editSequence(groupName)
+						return
+					}
 					testOne(ui.Untrack(itFn))
 				})
 				tile.OnClick(func() {
-					if ui.Untrack(selectableFn) && !ui.Untrack(activeFn) {
+					if ui.Untrack(ordered) && !slices.Contains(m.sequenceFor(m.stateRead().ProfileUID, groupName).Order, itemName) {
+						m.editSequence(groupName)
+					} else if ui.Untrack(selectableFn) && !ui.Untrack(activeFn) {
 						choose(ui.Untrack(itFn))
 					}
 				})

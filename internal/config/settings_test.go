@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -65,7 +66,9 @@ func TestPatchMergesAndValidates(t *testing.T) {
 	if reloaded.Get().Clash.MixedPort != 7890 {
 		t.Fatal("not saved")
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("settings: %v, %v", fi, err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // Windows DACL tested in secure
 		t.Fatalf("mode %v", fi.Mode().Perm())
 	}
 	data, _ := os.ReadFile(path)

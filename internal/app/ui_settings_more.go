@@ -24,6 +24,9 @@ type syncPage struct {
 	backups    []cloudsync.BackupInfo
 	backupsErr string
 	loadedFor  string
+	mounted    bool
+	loadID     uint64
+	cancelLoad context.CancelFunc
 	busy       string
 	from       string // the device whose backups show
 	scope      int    // the activity of all devices, or of this one
@@ -50,34 +53,34 @@ type syncPage struct {
 	askPass  bool
 	askDo    func(string)
 
-	dataVer      *ui.Signal[uint64]
-	busySig      *ui.Signal[string]
-	fromSig      *ui.Signal[string]
-	scopeSig     *ui.Signal[int]
-	whoSig       *ui.Signal[string]
-	moreSig      *ui.Signal[bool]
-	setupSig     *ui.Signal[bool]
-	stepSig      *ui.Signal[int]
-	suURLSig     *ui.Signal[string]
-	suUserSig    *ui.Signal[string]
-	suPassSig    *ui.Signal[string]
-	suDirSig     *ui.Signal[string]
-	suSecretSig  *ui.Signal[string]
-	pass2Sig     *ui.Signal[string]
-	suInsecure   *ui.Signal[bool]
-	suPlainSig   *ui.Signal[bool]
-	suPinSig     *ui.Signal[bool]
-	probeSig     *ui.Signal[*SyncProbe]
-	suBusySig    *ui.Signal[bool]
-	removedSig   *ui.Signal[[]DeviceInfo]
-	revokeSig    *ui.Signal[bool]
-	rmPassSig    *ui.Signal[string]
-	rmPass2Sig   *ui.Signal[string]
-	askingSig    *ui.Signal[bool]
-	askTitleSig  *ui.Signal[string]
-	askLabelSig  *ui.Signal[string]
-	askTextSig   *ui.Signal[string]
-	askPassSig   *ui.Signal[bool]
+	dataVer     *ui.Signal[uint64]
+	busySig     *ui.Signal[string]
+	fromSig     *ui.Signal[string]
+	scopeSig    *ui.Signal[int]
+	whoSig      *ui.Signal[string]
+	moreSig     *ui.Signal[bool]
+	setupSig    *ui.Signal[bool]
+	stepSig     *ui.Signal[int]
+	suURLSig    *ui.Signal[string]
+	suUserSig   *ui.Signal[string]
+	suPassSig   *ui.Signal[string]
+	suDirSig    *ui.Signal[string]
+	suSecretSig *ui.Signal[string]
+	pass2Sig    *ui.Signal[string]
+	suInsecure  *ui.Signal[bool]
+	suPlainSig  *ui.Signal[bool]
+	suPinSig    *ui.Signal[bool]
+	probeSig    *ui.Signal[*SyncProbe]
+	suBusySig   *ui.Signal[bool]
+	removedSig  *ui.Signal[[]DeviceInfo]
+	revokeSig   *ui.Signal[bool]
+	rmPassSig   *ui.Signal[string]
+	rmPass2Sig  *ui.Signal[string]
+	askingSig   *ui.Signal[bool]
+	askTitleSig *ui.Signal[string]
+	askLabelSig *ui.Signal[string]
+	askTextSig  *ui.Signal[string]
+	askPassSig  *ui.Signal[bool]
 }
 
 func (s *syncPage) ensure() *syncPage {
@@ -195,9 +198,19 @@ func strength(p string) int {
 	return min(4, score)
 }
 
+func (s *syncPage) release() {
+	if s.cancelLoad != nil {
+		s.cancelLoad()
+	}
+	s.cancelLoad, s.mounted, s.loadedFor = nil, false, ""
+	s.devices, s.acts, s.hist, s.backups = nil, nil, nil, nil
+	s.loadID++
+}
+
 func (m *mainUI) loadSync() {
 	s, a := m.syncPg.ensure(), m.a
-	if a == nil {
+	win := m.window()
+	if a == nil || !s.mounted || win == nil {
 		return
 	}
 	sy := m.sy
@@ -209,9 +222,15 @@ func (m *mainUI) loadSync() {
 		return
 	}
 	s.loadedFor = key
-	win, configured := m.window(), sy.Configured
+	if s.cancelLoad != nil {
+		s.cancelLoad()
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	s.cancelLoad = cancel
+	s.loadID++
+	id, configured := s.loadID, sy.Configured
 	go func() {
-		ctx := context.Background()
+		defer cancel()
 		var devices []DeviceInfo
 		var acts []SyncActivity
 		if configured {
@@ -221,6 +240,9 @@ func (m *mainUI) loadSync() {
 		hist, _ := (Sync{a}).History(ctx)
 		backups, err := (Sync{a}).Backups(ctx)
 		win.Update(func() {
+			if s.loadID != id || !s.mounted || m.window() != win {
+				return
+			}
 			s.devices, s.acts, s.hist, s.backups = devices, acts, hist, backups
 			s.backupsErr = ""
 			if err != nil {
@@ -234,6 +256,8 @@ func (m *mainUI) loadSync() {
 func (m *mainUI) syncTab() {
 	c := ui.Current()
 	s, a := m.syncPg.ensure(), m.a
+	s.mounted = true
+	ui.OnCleanup(s.release)
 	c.Post(func() { m.loadSync() })
 	ui.Watch(func() string {
 		sy := m.syRead()
@@ -1529,7 +1553,9 @@ func (m *mainUI) advancedTab() {
 	a, info := m.a, m.info
 	m.section("core", locales.AdvCore, func() {
 		selRow(m, "mode", locales.AdvCoreMode, locales.AdvCoreModeDesc, func() string { return m.settingsRead().CoreMode }, []string{"auto", "sidecar", "service"},
-			func() []string { return []string{locales.AdvCoreAuto(), locales.AdvCoreSidecar(), locales.AdvCoreService()} }, "coreMode", 190)
+			func() []string {
+				return []string{locales.AdvCoreAuto(), locales.AdvCoreSidecar(), locales.AdvCoreService()}
+			}, "coreMode", 190)
 		descFn := func() string {
 			state := m.stateRead()
 			pid := "—"

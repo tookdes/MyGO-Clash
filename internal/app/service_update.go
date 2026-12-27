@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -24,7 +25,7 @@ import (
 // When it fails, the service stays as it is, and the settings still offer
 // to update it with an administrator.
 func (a *App) updateServiceQuietly(svc ServiceState) {
-	if mygo.IsDev() || !svc.Installed || svc.Error != "" || !(svc.Behind || svc.Outdated) {
+	if mygo.IsDev() || strings.Contains(Version, "-test.") || !svc.Installed || svc.Error != "" || !(svc.Behind || svc.Outdated) {
 		return
 	}
 	if !a.serviceUpdate.CompareAndSwap(false, true) {

@@ -1,6 +1,7 @@
 package paths
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -28,11 +29,15 @@ func ControlSocket(data, slug string) (string, error) {
 	if len(p) <= maxSocketPath {
 		return p, nil
 	}
-	dir, err := runtimeDir(slug)
+	dir, err := controlDir(data, slug)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "control.sock"), nil
+	p = filepath.Join(dir, "control.sock")
+	if len(p) > maxSocketPath {
+		return "", fmt.Errorf("%s is too long for a socket", p)
+	}
+	return p, nil
 }
 
 // ControlToken returns the file of the control socket's token.

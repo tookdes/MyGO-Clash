@@ -22,8 +22,9 @@ var footPlaces = []string{"rules", "settings"}
 
 // placeTabs are the tabs of the places that have them, left to right.
 var placeTabs = map[string][]string{
-	"proxies":  {"groups", "providers", "chains"},
-	"activity": {"connections", "stats", "logs"},
+	"proxies":   {"groups", "providers", "chains", "sequences"},
+	"tailscale": {"tailnet", "easytier"},
+	"activity":  {"connections", "stats", "logs"},
 }
 
 var placeIcons = map[string]*ui.SVG{
@@ -149,7 +150,7 @@ func (m *mainUI) navPlaces() (main, foot []string) {
 // pages the layout keeps.
 func (m *mainUI) tabsOf(place string) []string {
 	tabs := placeTabs[place]
-	if place == "proxies" {
+	if place == "proxies" || place == "tailscale" {
 		return tabs
 	}
 	nav := m.navPages()
@@ -299,7 +300,7 @@ func (m *mainUI) tabbed(place string, views map[string]func()) {
 	c := ui.Current()
 	n := &m.nav
 	n.ensure()
-	host := ui.Box().Key("tabs-" + place).Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.MinWidth(0))
+	host := ui.Box().Key("tabs-"+place).Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.MinWidth(0))
 	host.ChildExit(style.Dynamic(func() style.Attr {
 		dx := 14 * n.tabDir
 		if c.Direction() == ui.RightToLeft {
@@ -371,6 +372,12 @@ func (m *mainUI) tabLabel(tab string) string {
 		return m.T("proxies.groups")
 	case "providers":
 		return m.T("proxies.providers")
+	case "sequences":
+		return m.T("seq.title")
+	case "tailnet":
+		return "Tailscale"
+	case "easytier":
+		return "EasyTier"
 	case "chains":
 		return m.T("settings.chain")
 	}
