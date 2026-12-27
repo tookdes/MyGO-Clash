@@ -54,7 +54,11 @@ func main() {
 		case "version": // asked by the service of the update it takes
 			fmt.Println(version)
 		case "service":
-			err = service.Main(os.Args[2:])
+			if len(os.Args) < 3 {
+				err = errors.New("usage: service run|install|uninstall --name NAME --owner USER")
+			} else {
+				err = service.Main(os.Args[2:])
+			}
 		case "ctl": // the command line of the running app
 			stdout, stderr := agent.Stdout()
 			os.Exit(agent.RunCLI(os.Args[2:], stdout, stderr, filepath.Base(os.Args[0])))
