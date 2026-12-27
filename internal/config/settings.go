@@ -1081,9 +1081,18 @@ func (s Settings) Clone() Settings {
 
 // Store keeps the settings and saves them.
 type Store struct {
-	mu   sync.Mutex
-	path string
-	cur  Settings
+	mu     sync.Mutex
+	path   string
+	cur    Settings
+	sealer *secure.Sealer
+}
+
+// Only diskSettings holds encrypted profile contents. Keeping them alongside
+// the metadata makes a profile edit, deletion or migration one atomic rename.
+// The in-memory/API representation continues to use the original TOML.
+type diskSettings struct {
+	Settings
+	EasyTierConfigs map[string][]byte `json:"easyTierConfigs,omitempty"`
 }
 
 // TourInviteLaunches is how many launches the sidebar's mark invites on.
@@ -1098,7 +1107,13 @@ func (u UI) InvitesToTour() bool {
 // Load reads the settings in path; a missing file gives the defaults.
 // Fields the file does not have keep their defaults.
 func Load(path string) (*Store, error) {
-	s := &Store{path: path, cur: Defaults()}
+	return LoadWithSealer(path, nil)
+}
+
+// LoadWithSealer migrates old plaintext EasyTier profiles before exposing
+// them. Never replace a file whose protected profiles cannot be opened.
+func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
+	s := &Store{path: path, cur: Defaults(), sealer: sealer}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		_ = s.cur.Normalize()
@@ -1107,15 +1122,41 @@ func Load(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	cur := Defaults()
+	disk := diskSettings{Settings: Defaults()}
 	// A file from before the first-run guide has no word of it: its user
 	// is no newcomer, so the guide waits for Settings to replay it.
-	cur.UI.OnboardingSeen = true
-	if err := json.Unmarshal(data, &cur); err != nil {
+	disk.UI.OnboardingSeen = true
+	if err := json.Unmarshal(data, &disk); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	_ = cur.Normalize() // keep what a newer or hand-edited file has; fix the rest
-	s.cur = cur
+	migrate := false
+	for i := range disk.EasyTier.Profiles {
+		p := &disk.EasyTier.Profiles[i]
+		sealed, ok := disk.EasyTierConfigs[p.ID]
+		if !ok {
+			migrate = migrate || p.ConfigTOML != ""
+			continue
+		}
+		if sealer == nil || p.ConfigTOML != "" {
+			return nil, errors.New("cannot load sealed EasyTier profile: missing key or conflicting plaintext")
+		}
+		plain, err := sealer.Unseal(sealed, "easytier/config/"+p.ID)
+		if err != nil {
+			return nil, fmt.Errorf("open EasyTier profile: %w", err)
+		}
+		p.ConfigTOML = string(plain)
+		delete(disk.EasyTierConfigs, p.ID)
+	}
+	if len(disk.EasyTierConfigs) != 0 {
+		return nil, errors.New("sealed EasyTier profile without matching ID")
+	}
+	if migrate {
+		if err := s.save(disk.Settings); err != nil {
+			return nil, fmt.Errorf("protect EasyTier profiles: %w", err)
+		}
+	}
+	_ = disk.Normalize() // keep what a newer or hand-edited file has; fix the rest
+	s.cur = disk.Settings
 	return s, nil
 }
 
@@ -1178,7 +1219,23 @@ func (s *Store) Replace(next Settings) (old, cur Settings, err error) {
 }
 
 func (s *Store) save(st Settings) error {
-	data, err := json.MarshalIndent(st, "", "  ")
+	disk := diskSettings{Settings: st, EasyTierConfigs: make(map[string][]byte)}
+	disk.EasyTier.Profiles = slices.Clone(st.EasyTier.Profiles)
+	for i := range disk.EasyTier.Profiles {
+		p := &disk.EasyTier.Profiles[i]
+		if p.ConfigTOML == "" {
+			continue
+		}
+		if s.sealer == nil {
+			return errors.New("cannot store EasyTier configuration without a sealer")
+		}
+		if p.ID == "" || disk.EasyTierConfigs[p.ID] != nil {
+			return errors.New("invalid or duplicate EasyTier profile ID")
+		}
+		disk.EasyTierConfigs[p.ID] = s.sealer.Seal([]byte(p.ConfigTOML), "easytier/config/"+p.ID)
+		p.ConfigTOML = ""
+	}
+	data, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {
 		return err
 	}

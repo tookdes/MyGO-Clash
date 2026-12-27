@@ -36,7 +36,7 @@ func TestParseCLIStatus(t *testing.T) {
 		byName[p.Hostname] = p
 	}
 	a := byName["peer-a"]
-	if a.IPv4 != "10.126.126.3" || !a.Direct || a.LatencyMS != 12 || a.RxBytes != 1500000 || a.TxBytes != 768 || !slices.Equal(a.Routes, []string{"192.168.9.0/24"}) {
+	if a.IPv4 != "10.126.126.3" || !a.Direct || a.LatencyMS != 18 || a.RxBytes != 1500000 || a.TxBytes != 768 || !slices.Equal(a.Routes, []string{"192.168.9.0/24"}) {
 		t.Fatalf("peer-a: %+v", a)
 	}
 	b := byName["peer-b"]
@@ -55,17 +55,17 @@ func TestParseCLIStatus(t *testing.T) {
 
 func TestHasDirectTunnel(t *testing.T) {
 	for proto, want := range map[string]bool{
-		"tcp":        true,
-		"udp6":       true,
-		"txt-tcp6":   true,
-		"quic":       true,
-		"wg":         true,
-		"tcp,wss":    true,
-		"wss":        false,
-		"ws":         false,
-		"faketcp":    false,
-		"":           false,
-		"-":          false,
+		"tcp":      true,
+		"udp6":     true,
+		"txt-tcp6": true,
+		"quic":     true,
+		"wg":       true,
+		"tcp,wss":  true,
+		"wss":      false,
+		"ws":       false,
+		"faketcp":  false,
+		"":         false,
+		"-":        false,
 	} {
 		if got := hasDirectTunnel(proto); got != want {
 			t.Fatalf("hasDirectTunnel(%q) = %v, want %v", proto, got, want)
@@ -75,7 +75,7 @@ func TestHasDirectTunnel(t *testing.T) {
 
 func TestParseHumanSize(t *testing.T) {
 	for in, want := range map[string]uint64{
-		"768 B":  768,
+		"768 B":   768,
 		"1.50 MB": 1500000,
 		"3.2 KB":  3200,
 		"2 GB":    2000000000,

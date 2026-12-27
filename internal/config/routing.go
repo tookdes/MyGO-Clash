@@ -10,8 +10,8 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 )
 
-// EasyTier profiles are device-local. The two kinds of credentials are
-// separate entries in the sealed store, never properties of this object.
+// EasyTier profiles are device-local. The settings store seals imported
+// TOML on disk and restores it only in memory.
 type EasyTier struct {
 	Mode      string            `json:"mode"`
 	Active    string            `json:"active,omitempty"`
@@ -23,28 +23,28 @@ type EasyTier struct {
 }
 
 type EasyTierProfile struct {
-	ID            string                    `json:"id"`
-	Name          string                    `json:"name"`
-	ProxyName     string                    `json:"proxyName"`
-	Hostname      string                    `json:"hostname,omitempty"`
-	NetworkName   string                    `json:"networkName,omitempty"`
-	IPv4          string                    `json:"ipv4,omitempty"`
-	ControlVia    string                    `json:"controlVia,omitempty"`
-	TLDDNSZone    string                    `json:"tldDNSZone,omitempty"`
-	DHCP          bool                      `json:"dhcp"`
-	NativeTUN     bool                      `json:"nativeTun,omitempty"`
-	LatencyFirst  bool                      `json:"latencyFirst"`
-	EnableKCP     bool                      `json:"enableKCP"`
-	EnableQUIC    bool                      `json:"enableQUIC"`
-	Encryption    *bool                     `json:"encryption,omitempty"`
-	PrivateMode   *bool                     `json:"privateMode,omitempty"`
-	MTU           int                       `json:"mtu,omitempty"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	ProxyName    string `json:"proxyName"`
+	Hostname     string `json:"hostname,omitempty"`
+	NetworkName  string `json:"networkName,omitempty"`
+	IPv4         string `json:"ipv4,omitempty"`
+	ControlVia   string `json:"controlVia,omitempty"`
+	TLDDNSZone   string `json:"tldDNSZone,omitempty"`
+	DHCP         bool   `json:"dhcp"`
+	NativeTUN    bool   `json:"nativeTun,omitempty"`
+	LatencyFirst bool   `json:"latencyFirst"`
+	EnableKCP    bool   `json:"enableKCP"`
+	EnableQUIC   bool   `json:"enableQUIC"`
+	Encryption   *bool  `json:"encryption,omitempty"`
+	PrivateMode  *bool  `json:"privateMode,omitempty"`
+	MTU          int    `json:"mtu,omitempty"`
 	// ConfigTOML is the official easytier-core configuration kept verbatim
 	// for the external-core mode.
 	ConfigTOML string `json:"configToml,omitempty"`
 	// RPCPortal overrides the core's RPC portal; empty is the default.
-	RPCPortal    string                    `json:"rpcPortal,omitempty"`
-	JoinSelector bool                      `json:"joinSelector"`
+	RPCPortal     string                    `json:"rpcPortal,omitempty"`
+	JoinSelector  bool                      `json:"joinSelector"`
 	Web           bool                      `json:"web"`
 	Peers         []string                  `json:"peers,omitempty"`
 	ProxyNetworks []string                  `json:"proxyNetworks,omitempty"`
@@ -158,8 +158,12 @@ func (s *Settings) normalizeRouting() error {
 		if !ids[e.Active] {
 			return errors.New("select an EasyTier network profile")
 		}
-		if strings.TrimSpace(e.ActiveProfile().ConfigTOML) == "" {
+		p := e.ActiveProfile()
+		if strings.TrimSpace(p.ConfigTOML) == "" {
 			return errors.New("external EasyTier profile needs a config.toml")
+		}
+		if _, err := coreapi.EasyTierRPC(p.RPCPortal); err != nil {
+			return err
 		}
 	}
 	if e.Mode != "off" && !e.Coexist && (s.Tailscale.Mode == "system" || s.Tailscale.Mode == "embedded") {

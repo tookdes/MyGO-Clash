@@ -199,16 +199,12 @@ func (s AppService) Diagnostics(ctx context.Context) (string, error) {
 		return "", err
 	}
 	info, _ := s.Info(ctx)
-	st := s.a.settings.Get()
-	st.Clash.Controller.Secret = redact(st.Clash.Controller.Secret)
-	st.Sync.URL, st.Sync.Username = redact(st.Sync.URL), redact(st.Sync.Username)
-	st.Tailscale.ControlURL = redact(st.Tailscale.ControlURL)
-	settings, _ := json.MarshalIndent(st, "", "  ")
+	settings, _ := json.MarshalIndent(maskSettings(s.a.settings.Get()), "", "  ")
 	state, _ := json.MarshalIndent(s.a.snapshot(), "", "  ")
 	logs := s.a.logs.recent()
 	var lines []string
 	for _, l := range logs[max(0, len(logs)-60):] {
-		lines = append(lines, fmt.Sprintf("%s [%s] %s", l.Time.Format("15:04:05"), l.Type, l.Payload))
+		lines = append(lines, fmt.Sprintf("%s [%s] %s", l.Time.Format("15:04:05"), l.Type, maskLogPayload(l.Payload)))
 	}
 	report := fmt.Sprintf("# MyGO-Clash diagnostics\n\nVersion: %s (mihomo %s, MyGo %s)\nOS: %s/%s\nKeyring: %s (secure: %v)\n\n## State\n%s\n\n## Settings\n%s\n\n## Recent core logs\n%s\n",
 		info.Version, info.CoreVersion, info.MyGoVersion, info.OS, info.Arch, info.Keyring, info.KeyringSecure, state, settings, strings.Join(lines, "\n"))

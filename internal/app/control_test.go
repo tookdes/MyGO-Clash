@@ -100,6 +100,42 @@ func TestMaskSettings(t *testing.T) {
 	}
 }
 
+func TestMaskSettingsMeshProfiles(t *testing.T) {
+	st := config.Defaults()
+	st.EasyTier.Active = "home"
+	st.EasyTier.Profiles = []config.EasyTierProfile{
+		{ID: "home", ConfigTOML: "[network_identity]\nnetwork_secret = 'home-marker'"},
+		{ID: "other", ConfigTOML: "config_server = 'wss://example.invalid/other-marker'"},
+		{ID: "empty"},
+	}
+	st.Tailscale.Profiles = []config.TailscaleProfile{{Control: "https://example.invalid/control-marker"}}
+	original := st.Clone()
+	masked := maskSettings(st)
+	b, err := json.Marshal(masked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"home-marker", "other-marker", "control-marker"} {
+		if strings.Contains(string(b), marker) {
+			t.Errorf("mesh profile was not redacted: %s", marker)
+		}
+	}
+	for i, p := range masked.EasyTier.Profiles {
+		if p.ConfigTOML != redact(original.EasyTier.Profiles[i].ConfigTOML) || p.ID != original.EasyTier.Profiles[i].ID {
+			t.Errorf("unexpected redaction for profile %d", i)
+		}
+		if st.EasyTier.Profiles[i].ConfigTOML != original.EasyTier.Profiles[i].ConfigTOML {
+			t.Errorf("masking changed the input profile %d", i)
+		}
+	}
+	if st.Tailscale.Profiles[0].Control != original.Tailscale.Profiles[0].Control {
+		t.Error("masking changed the input Tailscale profile")
+	}
+	if strings.Contains(maskLogPayload("[EasyTier] network_secret = 'home-marker'"), "home-marker") {
+		t.Error("EasyTier config dump exposed in exported logs")
+	}
+}
+
 func TestPatchChecks(t *testing.T) {
 	data, _ := json.Marshal(config.Defaults())
 	var doc any

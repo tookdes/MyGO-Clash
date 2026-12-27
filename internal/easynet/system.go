@@ -3,6 +3,8 @@ package easynet
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os/exec"
@@ -30,19 +32,23 @@ func SystemStatus(ctx context.Context, iface string) coreapi.EasyTierStatus {
 	iface = strings.TrimSpace(iface)
 	var local cliRow
 	if path, err := exec.LookPath("easytier-cli"); err == nil {
-		query := func(command string) []byte {
+		query := func(command string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, path, "-o", "json", command)
 			hideCLI(cmd)
+			cmd.WaitDelay = time.Second
 			data, err := cmd.Output()
 			if err != nil {
-				return nil
+				return nil, fmt.Errorf("easytier-cli %s: %w", command, err)
 			}
-			return data
+			return data, nil
 		}
-		_ = json.Unmarshal(query("node"), &local)
-		if local.ip() != "" {
+		node, err := query("node")
+		if err == nil && json.Unmarshal(node, &local) == nil && local.ip() != "" {
 			st.IPv4, st.Hostname = local.ip(), local.Hostname
-			readPeers(&st, query("peer"), query("route"))
+			peers, routes, peerErr, routeErr := queryPeerRoutes(query)
+			if err := errors.Join(peerErr, routeErr, readPeers(&st, peers, routes)); err != nil {
+				st.Error = err.Error()
+			}
 		}
 	}
 	devices, _ := net.Interfaces()
@@ -72,62 +78,6 @@ func SystemStatus(ctx context.Context, iface string) coreapi.EasyTierStatus {
 	st.Error = "no active interface matches EasyTier; check easytier-cli or specify the exact interface name"
 	st.Peers, st.Routes = nil, nil
 	return st
-}
-
-type cliRow struct {
-	ID         uint32   `json:"peer_id"`
-	Hostname   string   `json:"hostname"`
-	Address    string   `json:"ipv4_addr"`
-	IPv4       string   `json:"ipv4"`
-	ProxyCIDRs []string `json:"proxy_cidrs"`
-	Cost       int      `json:"cost"`
-	Latency    int      `json:"path_latency"`
-	Route      *cliRow  `json:"route"`
-}
-
-func (r cliRow) ip() string {
-	for _, value := range []string{r.Address, r.IPv4} {
-		if ip, err := mesh.ParseNodeIPv4(value); err == nil && IsOverlayIPv4(ip) {
-			return ip.String()
-		}
-	}
-	return ""
-}
-
-func readPeers(st *coreapi.EasyTierStatus, data ...[]byte) {
-	seen := map[netip.Addr]int{}
-	for _, b := range data {
-		var rows []cliRow
-		if json.Unmarshal(b, &rows) != nil {
-			var wrapped struct {
-				Routes []cliRow `json:"routes"`
-				Peers  []cliRow `json:"peers"`
-			}
-			if json.Unmarshal(b, &wrapped) != nil {
-				continue
-			}
-			rows = append(wrapped.Routes, wrapped.Peers...)
-		}
-		for _, row := range rows {
-			if row.Route != nil {
-				row = *row.Route
-			}
-			ip, err := netip.ParseAddr(row.ip())
-			if err != nil || ip.String() == st.IPv4 {
-				continue
-			}
-			idx, exists := seen[ip]
-			if !exists {
-				idx = len(st.Peers)
-				seen[ip] = idx
-				st.Peers = append(st.Peers, coreapi.EasyTierPeer{ID: row.ID, Hostname: row.Hostname, IPv4: ip.String(), Direct: row.Cost == 1, LatencyMS: row.Latency})
-			}
-			p := &st.Peers[idx]
-			p.Routes = validRoutes(append(p.Routes, row.ProxyCIDRs...))
-			st.Routes = append(st.Routes, p.Routes...)
-		}
-	}
-	st.Routes = validRoutes(st.Routes)
 }
 
 // validRoutes keeps only the valid IPv4 CIDRs, sorted and deduplicated.

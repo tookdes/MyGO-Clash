@@ -52,7 +52,9 @@ const (
 // Revision 4 fixes the EasyTier status parsing (direct-vs-relay from the
 // CLI's tunnel_proto and p2p cost) that runs inside the core; a v3 service
 // still reports every peer as relayed.
-const Revision = 4
+// Revision 5 scopes status to the managed EasyTier instance, fixes shutdown
+// and removes plaintext runtime configs. An older service cannot do this.
+const Revision = 5
 
 // Status describes the service.
 type Status struct {

@@ -571,15 +571,22 @@ func ctlDeleteProfile(ctx context.Context, a *App, raw json.RawMessage) (any, er
 
 // --- settings and switches
 
-// maskSettings hides the secrets of the settings, as the diagnostics do.
+// maskSettings returns a redacted snapshot for diagnostics and agent responses.
+// Clone the profile slices before editing so a caller can still use its original.
 func maskSettings(st config.Settings) config.Settings {
 	st.Clash.Controller.Secret = redact(st.Clash.Controller.Secret)
 	st.Clash.LANAuth.Password = redact(st.Clash.LANAuth.Password)
 	st.Sync.URL, st.Sync.Username = redact(st.Sync.URL), redact(st.Sync.Username)
 	st.Sync.PinnedKey = redact(st.Sync.PinnedKey)
 	st.Tailscale.ControlURL = redact(st.Tailscale.ControlURL)
+	st.Tailscale.Profiles = slices.Clone(st.Tailscale.Profiles)
 	for i := range st.Tailscale.Profiles {
 		st.Tailscale.Profiles[i].Control = redact(st.Tailscale.Profiles[i].Control)
+	}
+	// Imported TOML may contain credentials anywhere, even on inactive profiles.
+	st.EasyTier.Profiles = slices.Clone(st.EasyTier.Profiles)
+	for i := range st.EasyTier.Profiles {
+		st.EasyTier.Profiles[i].ConfigTOML = redact(st.EasyTier.Profiles[i].ConfigTOML)
 	}
 	return st
 }
@@ -772,11 +779,20 @@ func ctlLogs(ctx context.Context, a *App, raw json.RawMessage) (any, error) {
 	return tailLogs(a.logs.recent(), args.Lines, min), nil
 }
 
+// Older services can forward arbitrary lines from EasyTier's configuration
+// dump. Do not include those lines in reports or agent responses.
+func maskLogPayload(payload string) string {
+	if strings.Contains(payload, "[EasyTier]") {
+		return "[EasyTier] " + agent.Redacted
+	}
+	return agent.ScrubURLs(payload)
+}
+
 func tailLogs(all []coreapi.LogEvent, n, min int) []coreapi.LogEvent {
 	out := []coreapi.LogEvent{}
 	for _, l := range all {
 		if slices.Index(agentLogLevels, l.Type) >= min {
-			l.Payload = agent.ScrubURLs(l.Payload)
+			l.Payload = maskLogPayload(l.Payload)
 			out = append(out, l)
 		}
 	}

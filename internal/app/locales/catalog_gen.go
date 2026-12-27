@@ -13,7 +13,7 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hant"
 )
 
-//go:embed *.json
+//go:embed [a-z]*.json
 var files embed.FS
 
 // Catalog holds the messages in en, the source language, and ar, de, es,

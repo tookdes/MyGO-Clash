@@ -1,0 +1,146 @@
+package easynet
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+)
+
+func fakeExternal(t *testing.T, core, cli string) (*External, *coreapi.EasyTierConfig) {
+	t.Helper()
+	home := t.TempDir()
+	bin := filepath.Join(home, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{"core": core, "cli": cli} {
+		if err := os.WriteFile(filepath.Join(bin, "easytier-"+name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	e := NewExternal(home)
+	t.Cleanup(e.Close)
+	return e, &coreapi.EasyTierConfig{Enabled: true, External: true, RPCPortal: addr, ConfigTOML: "hostname = 'lab'\n"}
+}
+
+func awaitExternal(t *testing.T, e *External, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: %+v", e.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestExternalCleanExitRetries(t *testing.T) {
+	e, cfg := fakeExternal(t, "exit 0", "exit 1")
+	if err := e.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	awaitExternal(t, e, func() bool { return e.Status().BackendState == "Retrying" })
+	if !strings.Contains(e.Status().Error, "normally") {
+		t.Fatalf("clean exit: %+v", e.Status())
+	}
+	if _, err := os.Stat(filepath.Join(e.home, runtimeConfig)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("runtime config retained after exit")
+	}
+}
+
+func TestExternalPortConflictDoesNotPoll(t *testing.T) {
+	e, cfg := fakeExternal(t, "exit 1", `touch "$(dirname "$0")/queried"`)
+	ln, err := net.Listen("tcp4", cfg.RPCPortal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := e.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	awaitExternal(t, e, func() bool { return e.Status().BackendState == "Retrying" })
+	if !strings.Contains(e.Status().Error, cfg.RPCPortal) {
+		t.Fatalf("no port conflict: %+v", e.Status())
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "bin", "queried")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("queried someone else's RPC server")
+	}
+}
+
+func TestExternalFailedPeerStillUsesRoutes(t *testing.T) {
+	e, cfg := fakeExternal(t, `exit 1`, `
+case "$7" in
+node) echo '{"hostname":"lab","ipv4_addr":"10.0.0.1/24"}';;
+peer) exit 1;;
+route) echo '[{"ipv4":"10.0.0.2/24","path_len":1,"next_hop_ipv4":"DIRECT"}]';;
+esac`)
+	st, err := readCLIStatus(t.Context(), filepath.Join(e.home, "bin", "easytier-cli"), cfg.RPCPortal, "test")
+	if err != nil || !strings.Contains(st.Error, "peer") || len(st.Peers) != 1 || !st.Peers[0].Direct {
+		t.Fatalf("route lost when peer query failed: %+v, %v", st, err)
+	}
+}
+
+func TestExternalReplaceRunningInstance(t *testing.T) {
+	e, cfg := fakeExternal(t, `exec /bin/sleep 30`, `
+case "$7" in
+node) echo "{\"hostname\":\"$4\",\"ipv4_addr\":\"10.0.0.1/24\"}";;
+*) echo '[]';;
+esac`)
+	start := func() string {
+		if err := e.Configure(cfg); err != nil {
+			t.Fatal(err)
+		}
+		awaitExternal(t, e, func() bool { return e.Status().BackendState == "Running" })
+		if _, err := os.Stat(filepath.Join(e.home, runtimeConfig)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("runtime config retained after successful startup")
+		}
+		return e.Status().Hostname
+	}
+	first := start()
+	if first == "" || first != start() {
+		t.Fatal("unchanged configuration restarted the process")
+	}
+	cfg.ConfigTOML = "hostname = 'changed'\n"
+	if first == start() {
+		t.Fatal("new generation reused the old instance")
+	}
+}
+
+func TestExternalCloseJoinsPendingCLI(t *testing.T) {
+	e, cfg := fakeExternal(t, `exec /bin/sleep 30`, `
+[ "$3" = -n ] && [ -n "$4" ] || exit 1
+case "$7" in
+node) echo '{"hostname":"old","ipv4_addr":"10.0.0.1/24"}';;
+peer) /bin/sleep 0.25 & touch "$(dirname "$0")/entered"; wait; echo '[]';;
+route) echo '[]';;
+esac`)
+	if err := e.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	awaitExternal(t, e, func() bool {
+		_, err := os.Stat(filepath.Join(e.home, "bin", "entered"))
+		return err == nil
+	})
+	if err := e.Configure(nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	if st := e.Status(); st.BackendState != "Stopped" || st.Hostname != "" {
+		t.Fatalf("old poll overwrote shutdown: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(e.home, runtimeConfig)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("plaintext left behind after shutdown")
+	}
+}

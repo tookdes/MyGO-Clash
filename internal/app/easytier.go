@@ -270,10 +270,8 @@ func (a *App) saveEasyTier(ctx context.Context, next config.EasyTier, secret str
 	a.et.save.Lock()
 	defer a.et.save.Unlock()
 	old := a.settings.Get().EasyTier
-	// The external core carries its own credentials inside ConfigTOML; the
-	// sealed store is no longer used for EasyTier, but profiles left over
-	// from the removed embedded node may still hold a secret, which the
-	// deletion loop below clears.
+	// The settings store seals the entire external TOML. Legacy embedded
+	// credentials live separately in secrets.bin until the profile is deleted.
 	_ = secret
 	_, cur, err := a.settings.Update(func(s *config.Settings) { s.EasyTier = next })
 	if err != nil {

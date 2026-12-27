@@ -270,7 +270,7 @@ func (a *App) init() error {
 	if a.secrets, err = secure.OpenSecrets(filepath.Join(data, "secrets.bin"), a.sealer); err != nil {
 		return err
 	}
-	if a.settings, err = config.Load(filepath.Join(data, "settings.json")); err != nil {
+	if a.settings, err = config.LoadWithSealer(filepath.Join(data, "settings.json"), a.sealer); err != nil {
 		return err
 	}
 	st := a.settings.Get()

@@ -388,11 +388,19 @@ func (m *mainUI) etConnection() {
 			for _, peer := range st.Peers {
 				ui.Column().Style(style.Gap(4)).Children(func() {
 					via := locales.TsRelay()
-					if peer.Direct {
+					if peer.LinkUnknown {
+						via = "—"
+					} else if peer.Direct {
 						via = locales.TsDirect()
 					}
+					latency := "—"
+					if peer.LatencySubMS {
+						latency = "<1 ms"
+					} else if peer.LatencyMS > 0 {
+						latency = fmt.Sprintf("%d ms", peer.LatencyMS)
+					}
 					ui.Text(cmp.Or(peer.Hostname, fmt.Sprint(peer.ID)) + " · " + peer.IPv4).Style(style.FontWeight(550))
-					ui.Textf("%s · %d ms · ↓%s ↑%s  %s", via, peer.LatencyMS, fmtBytes(int64(peer.RxBytes)), fmtBytes(int64(peer.TxBytes)), strings.Join(peer.Routes, ", ")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+					ui.Textf("%s · %s · ↓%s ↑%s  %s", via, latency, fmtBytes(int64(peer.RxBytes)), fmtBytes(int64(peer.TxBytes)), strings.Join(peer.Routes, ", ")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
 				})
 			}
 		})
