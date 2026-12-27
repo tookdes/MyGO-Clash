@@ -12,8 +12,8 @@ func TestParseCLIStatus(t *testing.T) {
 	nodeData := []byte(`{"peer_id":3955193355,"ipv4_addr":"10.126.126.2/24","hostname":"testnode"}`)
 	peerData := []byte(`[
 	  {"cidr":"10.126.126.2/24","ipv4":"10.126.126.2","hostname":"testnode","cost":"Local","lat_ms":"-"},
-	  {"cidr":"10.126.126.3/32","ipv4":"10.126.126.3","hostname":"peer-a","cost":"Direct","lat_ms":"18","rx_bytes":"123","tx_bytes":"456"},
-	  {"cidr":"10.126.126.4/32","ipv4":"10.126.126.4","hostname":"peer-b","cost":"Relay","lat_ms":"42"}
+	  {"cidr":"10.126.126.3/32","ipv4":"10.126.126.3","hostname":"peer-a","cost":"p2p","lat_ms":"18.00","rx_bytes":"1.50 MB","tx_bytes":"768 B"},
+	  {"cidr":"10.126.126.4/32","ipv4":"10.126.126.4","hostname":"peer-b","cost":"relay(2)","lat_ms":"42.00"}
 	]`)
 	routeData := []byte(`[
 	  {"ipv4":"10.126.126.2/24","hostname":"testnode","proxy_cidrs":"","path_latency":0},
@@ -35,7 +35,7 @@ func TestParseCLIStatus(t *testing.T) {
 		byName[p.Hostname] = p
 	}
 	a := byName["peer-a"]
-	if a.IPv4 != "10.126.126.3" || !a.Direct || a.LatencyMS != 12 || a.RxBytes != 123 || !slices.Equal(a.Routes, []string{"192.168.9.0/24"}) {
+	if a.IPv4 != "10.126.126.3" || !a.Direct || a.LatencyMS != 12 || a.RxBytes != 1500000 || a.TxBytes != 768 || !slices.Equal(a.Routes, []string{"192.168.9.0/24"}) {
 		t.Fatalf("peer-a: %+v", a)
 	}
 	b := byName["peer-b"]
@@ -44,6 +44,21 @@ func TestParseCLIStatus(t *testing.T) {
 	}
 	if !slices.Equal(st.Routes, []string{"10.0.0.0/24", "10.1.0.0/24", "192.168.9.0/24"}) {
 		t.Fatalf("routes: %v", st.Routes)
+	}
+}
+
+func TestParseHumanSize(t *testing.T) {
+	for in, want := range map[string]uint64{
+		"768 B":  768,
+		"1.50 MB": 1500000,
+		"3.2 KB":  3200,
+		"2 GB":    2000000000,
+		"-":       0,
+		"":        0,
+	} {
+		if got := parseHumanSize(in); got != want {
+			t.Fatalf("parseHumanSize(%q) = %d, want %d", in, got, want)
+		}
 	}
 }
 

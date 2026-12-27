@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -216,7 +217,8 @@ func parseCLIStatus(nodeData, peerData, routeData []byte) (coreapi.EasyTierStatu
 		st.BackendState = "Waiting"
 		st.Error = "EasyTier core has no virtual IPv4 yet"
 	}
-	// Peers first, for their hostname and traffic.
+	// Peers first, for their hostname and traffic. The CLI's `cost` column
+	// says "p2p" for a direct connection and "relay(N)" through a relay.
 	if len(peerData) > 0 {
 		var peers []etPeer
 		if json.Unmarshal(peerData, &peers) == nil {
@@ -226,8 +228,8 @@ func parseCLIStatus(nodeData, peerData, routeData []byte) (coreapi.EasyTierStatu
 					continue
 				}
 				st.Peers = append(st.Peers, coreapi.EasyTierPeer{
-					Hostname: p.Hostname, IPv4: ip, Direct: p.Cost == "Direct" || p.Cost == "Local",
-					LatencyMS: atoiLoose(p.LatMS), RxBytes: atoi64Loose(p.RxBytes), TxBytes: atoi64Loose(p.TxBytes),
+					Hostname: p.Hostname, IPv4: ip, Direct: p.Cost == "p2p",
+					LatencyMS: atoiLoose(p.LatMS), RxBytes: parseHumanSize(p.RxBytes), TxBytes: parseHumanSize(p.TxBytes),
 				})
 			}
 		}
@@ -342,6 +344,44 @@ func atoi64Loose(s string) uint64 {
 		n = n*10 + uint64(r-'0')
 	}
 	return n
+}
+
+// parseHumanSize decodes the humanized byte counts the CLI prints, such as
+// "1.50 MB", "3.2 KB" or "768 B" (SI, 1000-based, as humansize DECIMAL).
+func parseHumanSize(s string) uint64 {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "-" {
+		return 0
+	}
+	// Split the trailing unit from the leading number.
+	i := 0
+	for i < len(s) && (s[i] == '.' || s[i] >= '0' && s[i] <= '9') {
+		i++
+	}
+	numPart := strings.TrimSpace(s[:i])
+	unit := strings.ToUpper(strings.TrimSpace(s[i:]))
+	val, err := strconv.ParseFloat(numPart, 64)
+	if err != nil {
+		return 0
+	}
+	var mul float64 = 1
+	switch unit {
+	case "KB":
+		mul = 1e3
+	case "MB":
+		mul = 1e6
+	case "GB":
+		mul = 1e9
+	case "TB":
+		mul = 1e12
+	case "PB":
+		mul = 1e15
+	case "B", "":
+		mul = 1
+	default:
+		return 0
+	}
+	return uint64(val * mul)
 }
 
 func splitCSV(s string) []string {
