@@ -48,7 +48,7 @@ func SystemStatus(ctx context.Context, iface string) coreapi.EasyTierStatus {
 		}
 		for _, addr := range addrs {
 			ip, err := mesh.ParseNodeIPv4(addr.String())
-			if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+			if err != nil || !IsOverlayIPv4(ip) {
 				continue
 			}
 			if st.IPv4 == "" && iface == "" || st.IPv4 != "" && st.IPv4 != ip.String() {
@@ -79,7 +79,7 @@ type cliRow struct {
 
 func (r cliRow) ip() string {
 	for _, value := range []string{r.Address, r.IPv4} {
-		if ip, err := mesh.ParseNodeIPv4(value); err == nil && ip.Is4() && ip.IsGlobalUnicast() {
+		if ip, err := mesh.ParseNodeIPv4(value); err == nil && IsOverlayIPv4(ip) {
 			return ip.String()
 		}
 	}

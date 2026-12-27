@@ -17,7 +17,16 @@ type EasyTierConfig struct {
 	LatencyFirst  bool              `json:"latencyFirst"`
 	EnableKCP     bool              `json:"enableKCP"`
 	EnableQUIC    bool              `json:"enableQUIC"`
-	Peers         []string          `json:"peers,omitempty"`
+	Encryption    *bool             `json:"encryption,omitempty"`
+	PrivateMode   *bool             `json:"privateMode,omitempty"`
+	MTU           int               `json:"mtu,omitempty"`
+	// ConfigTOML carries the official easytier-core configuration, verbatim,
+	// for the external-core mode; it is written to disk and passed to the
+	// easytier-core process, so no field is lost or re-interpreted.
+	ConfigTOML string `json:"configToml,omitempty"`
+	// RPCPortal overrides the core's RPC portal; empty uses 127.0.0.1:15888.
+	RPCPortal  string            `json:"rpcPortal,omitempty"`
+	Peers      []string          `json:"peers,omitempty"`
 	ProxyNetworks []string          `json:"proxyNetworks,omitempty"`
 	ExitNodes     []string          `json:"exitNodes,omitempty"`
 	Forwards      []EasyTierForward `json:"forwards,omitempty"`

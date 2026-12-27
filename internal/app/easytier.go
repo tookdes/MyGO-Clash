@@ -46,14 +46,23 @@ func (m *easyTierManager) status() coreapi.EasyTierStatus {
 }
 
 func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig, error) {
-	if e.Mode != "embedded" {
-		return nil, nil
-	}
 	p := e.ActiveProfile()
 	if p.ID == "" {
 		return nil, errors.New("no active EasyTier network")
 	}
-	c := &coreapi.EasyTierConfig{Enabled: true, ID: p.ID, ProxyName: p.ProxyName, Hostname: p.Hostname, ControlVia: p.ControlVia, TLDDNSZone: p.TLDDNSZone, Forwards: p.Forwards}
+	switch e.Mode {
+	case "external":
+		// The official config.toml goes through verbatim; the external core
+		// runs it and creates its own TUN.
+		return &coreapi.EasyTierConfig{
+			Enabled: true, ID: p.ID, Hostname: p.Hostname,
+			ConfigTOML: p.ConfigTOML, RPCPortal: p.RPCPortal,
+		}, nil
+	case "embedded":
+	default:
+		return nil, nil
+	}
+	c := &coreapi.EasyTierConfig{Enabled: true, ID: p.ID, ProxyName: p.ProxyName, Hostname: p.Hostname, ControlVia: p.ControlVia, TLDDNSZone: p.TLDDNSZone, Forwards: p.Forwards, Encryption: p.Encryption, PrivateMode: p.PrivateMode, MTU: p.MTU}
 	if c.Hostname == "" {
 		c.Hostname = defaultHostname()
 	}
@@ -76,12 +85,15 @@ func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig
 // A remote peer advertising 0/0 or an arbitrary LAN does not grant itself
 // permission to redirect traffic. The user can opt in via Routes.
 func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
-	if e.Mode != "embedded" && e.Mode != "system" {
+	if e.Mode != "embedded" && e.Mode != "system" && e.Mode != "external" {
 		return nil
 	}
 	out := &enhance.EasyTier{Mode: e.Mode, Priority: e.Priority, MagicDNS: e.MagicDNS, Zone: "et.net"}
-	if e.Mode == "system" {
-		if st.Source != "system" || st.BackendState != "Running" {
+	// System and external both route through a real OS TUN made by the
+	// EasyTier client itself, so their traffic goes DIRECT and their subnets
+	// are excluded from the core's TUN.
+	if e.Mode == "system" || e.Mode == "external" {
+		if st.Source != e.Mode || st.BackendState != "Running" {
 			return nil
 		}
 		out.Routes = slices.Clone(st.Routes)
@@ -101,7 +113,7 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 	}
 	if st.Source == e.Mode {
 		for _, p := range st.Peers {
-			if ip, err := netip.ParseAddr(p.IPv4); err == nil && ip.Is4() && ip.IsGlobalUnicast() {
+			if ip, err := netip.ParseAddr(p.IPv4); err == nil && easynet.IsOverlayIPv4(ip) {
 				out.Routes = append(out.Routes, ip.String()+"/32")
 			}
 		}
@@ -132,13 +144,13 @@ func (m *easyTierManager) watch(ctx context.Context) {
 		switch e.Mode {
 		case "system":
 			st = easynet.SystemStatus(ctx, e.Interface)
-		case "embedded":
-			st = coreapi.EasyTierStatus{Source: "embedded", BackendState: "Starting"}
+		case "embedded", "external":
+			st = coreapi.EasyTierStatus{Source: e.Mode, BackendState: "Starting"}
 			if c := m.a.core.Client(); c != nil && m.a.core.State().Features >= coreapi.FeatureLevel {
 				job, cancel := context.WithTimeout(ctx, 3*time.Second)
 				got, err := c.EasyTierStatus(job)
 				cancel()
-				if err == nil && got.Source == "embedded" {
+				if err == nil && got.Source == e.Mode {
 					st = got
 				}
 			}

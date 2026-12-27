@@ -19,7 +19,11 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/easynet"
 )
+
+// etModes are the EasyTier page's modes, in the order of their segments.
+var etModes = []string{"off", "embedded", "system", "external"}
 
 // Edits stay local until Save. The password input is never populated from
 // storage, and never follows a change of profile or credential type.
@@ -29,6 +33,10 @@ type easyTierPage struct {
 	version *ui.Signal[int]
 	invalid *ui.Signal[int]
 	busy    bool
+
+	importOpen *ui.Signal[bool]
+	importText *ui.Signal[string]
+	importErr  *ui.Signal[string]
 }
 
 func (s *easyTierPage) loadDraft(st config.EasyTier) {
@@ -76,9 +84,64 @@ func (s *easyTierPage) remove() {
 	}
 }
 
+// importFrom adds the parsed profile as the active one and carries its
+// credential in the secret input, so that Save persists it.
+func (s *easyTierPage) importFrom(imp config.EasyTierImport) {
+	p := imp.Profile
+	p.ID = rand.Text()
+	if p.Name == "" {
+		p.Name = p.Hostname
+	}
+	if p.Name == "" {
+		p.Name = fmt.Sprintf("EasyTier %d", len(s.draft.Profiles)+1)
+	}
+	if p.ProxyName == "" {
+		p.ProxyName = "EasyTier"
+	}
+	s.draft.Profiles = append(s.draft.Profiles, p)
+	s.draft.Active = p.ID
+	s.secret.Set(imp.Secret)
+}
+
+// importExternal adds a profile carrying the official config.toml verbatim,
+// for the external-core mode. The text is never re-interpreted.
+func (s *easyTierPage) importExternal(toml string) {
+	p := config.EasyTierProfile{ID: rand.Text(), ConfigTOML: toml}
+	if host := extractTOMLValue(toml, "hostname"); host != "" {
+		p.Name = host
+		p.Hostname = host
+	}
+	if p.Name == "" {
+		p.Name = fmt.Sprintf("EasyTier %d", len(s.draft.Profiles)+1)
+	}
+	s.draft.Profiles = append(s.draft.Profiles, p)
+	s.draft.Active = p.ID
+}
+
+// extractTOMLValue returns the value of a top-level `key = "value"` line.
+func extractTOMLValue(toml, key string) string {
+	for _, line := range strings.Split(toml, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != key {
+			continue
+		}
+		return strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	return ""
+}
+
 func (m *mainUI) easytierView() {
 	m.ensure()
 	s := &m.etPage
+	if s.importOpen == nil {
+		s.importOpen = ui.NewSignal(false)
+		s.importText = ui.NewSignal("")
+		s.importErr = ui.NewSignal("")
+	}
 	if !s.busy {
 		s.loadDraft(ui.Untrack(m.settingsRead).EasyTier)
 	}
@@ -138,6 +201,7 @@ func (m *mainUI) easytierView() {
 			})
 		})
 	})
+	m.etImportDialog()
 }
 
 func (m *mainUI) etEditor() {
@@ -160,11 +224,11 @@ func (m *mainUI) etEditor() {
 			apply()
 		}
 	}
-	m.segmentedFill("mode", slices.Index(tsModes, d.Mode), func(i int) {
-		if i >= 0 && i < len(tsModes) && d.Mode != tsModes[i] {
-			change(func() { d.Mode = tsModes[i] })
+	m.segmentedFill("mode", slices.Index(etModes, d.Mode), func(i int) {
+		if i >= 0 && i < len(etModes) && d.Mode != etModes[i] {
+			change(func() { d.Mode = etModes[i] })
 		}
-	}, locales.TsModeOff, locales.TsModeEmbedded, locales.TsModeSystem)
+	}, locales.TsModeOff, locales.TsModeEmbedded, locales.TsModeSystem, m.T("et.modeExternal"))
 	m.etConnection()
 	switch d.Mode {
 	case "system":
@@ -175,9 +239,61 @@ func (m *mainUI) etEditor() {
 			})
 		})
 		m.etRoutingOptions()
+	case "external":
+		p := s.active()
+		m.card("profile", m.T("et.profile"), icWaypoints, func() {
+			m.iconButton("import", icFileUp, m.T("et.import")).OnClick(func() {
+				s.importText.Set("")
+				s.importErr.Set("")
+				s.importOpen.Set(true)
+			})
+			m.iconButton("add", icPlus, locales.CommonAdd).OnClick(func() { change(s.add) })
+			if p != nil {
+				m.iconButton("remove", icTrash2, locales.CommonDelete).OnClick(func() {
+					m.confirm(locales.CommonDelete(), p.Name, locales.CommonDelete(), func() {
+						s.secret.Set("")
+						s.invalid.Set(0)
+						s.remove()
+						s.version.Update(incInt)
+					})
+				})
+			}
+		}, func() {
+			if p == nil {
+				ui.Text(m.T("et.empty"))
+				return
+			}
+			names := make([]string, len(d.Profiles))
+			var cur string
+			for i, profile := range d.Profiles {
+				names[i] = fmt.Sprintf("%d · %s", i+1, profile.Name)
+				if profile.ID == p.ID {
+					cur = names[i]
+				}
+			}
+			selected := ui.NewSignal(cur)
+			dropdown(selected, names).OnChange(func() {
+				if i := slices.Index(names, selected.Peek()); i >= 0 && d.Profiles[i].ID != p.ID {
+					selected.Set(cur)
+					change(func() { d.Active = d.Profiles[i].ID })
+				}
+			})
+			m.etText(m.T("et.name"), &p.Name)
+			toml := ui.NewSignal(p.ConfigTOML)
+			m.field(m.T("et.configToml"), m.T("et.configTomlHint"), "", func() {
+				ui.TextArea(toml).Key("configToml").Style(style.Font("ui-monospace"), style.Height(180)).OnChange(func() { p.ConfigTOML = toml.Peek() })
+			})
+			m.etText(m.T("et.rpcPortal"), &p.RPCPortal)
+		})
+		m.etRoutingOptions()
 	case "embedded":
 		p := s.active()
 		m.card("profile", m.T("et.profile"), icWaypoints, func() {
+			m.iconButton("import", icFileUp, m.T("et.import")).OnClick(func() {
+				s.importText.Set("")
+				s.importErr.Set("")
+				s.importOpen.Set(true)
+			})
 			m.iconButton("add", icPlus, locales.CommonAdd).OnClick(func() { change(s.add) })
 			if p != nil {
 				m.iconButton("remove", icTrash2, locales.CommonDelete).OnClick(func() {
@@ -356,7 +472,7 @@ func etParseForwards(text string) ([]coreapi.EasyTierForward, int) {
 		rule := coreapi.EasyTierForward{Inbound: f[0] == "in", Protocol: f[1], ListenPort: uint16(port)}
 		target, err := netip.ParseAddrPort(f[3])
 		if seen[rule] || err != nil || !target.Addr().Is4() || target.Port() == 0 ||
-			(rule.Inbound && !target.Addr().IsLoopback()) || (!rule.Inbound && !target.Addr().IsGlobalUnicast()) {
+			(rule.Inbound && !target.Addr().IsLoopback()) || (!rule.Inbound && !easynet.IsOverlayIPv4(target.Addr())) {
 			return nil, i + 1
 		}
 		seen[rule] = true
@@ -364,6 +480,51 @@ func etParseForwards(text string) ([]coreapi.EasyTierForward, int) {
 		rules = append(rules, rule)
 	}
 	return rules, 0
+}
+
+// etImportDialog pastes an EasyTier config.toml and turns it into an
+// embedded profile, so an existing configuration imports without
+// re-entering every field by hand.
+func (m *mainUI) etImportDialog() {
+	s := &m.etPage
+	c := ui.Current()
+	m.modal("et-import", s.importOpen, func() {
+		ui.Column().Style(style.Width(620), style.Gap(14)).Children(func() {
+			ui.Text(m.T("et.importTitle")).Style(style.FontSize(15), style.FontWeight(650))
+			ui.Text(m.T("et.importHint")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+			m.field("", m.T("et.importLabel"), func() string { return s.importErr.Get() }, func() {
+				ui.TextArea(s.importText).Key("toml").Style(style.Font("ui-monospace"), style.Height(220))
+			})
+			ui.Row().Style(style.Gap(8), style.Justify(style.End)).Children(func() {
+				m.button("cancel", locales.CommonCancel, nil, "").OnClick(func() { s.importOpen.Set(false) })
+				m.button("import", m.T("et.importAction"), nil, "primary").OnClick(func() {
+					text := s.importText.Peek()
+					// External core mode keeps the config verbatim: it is the
+					// official easytier-core format, no translation needed.
+					if s.draft.Mode == "external" {
+						s.importExternal(strings.TrimSpace(text))
+						s.importOpen.Set(false)
+						s.importText.Set("")
+						s.importErr.Set("")
+						s.version.Update(incInt)
+						c.Toast(m.T("et.imported"))
+						return
+					}
+					imp, err := config.ParseEasyTierTOML([]byte(text))
+					if err != nil {
+						s.importErr.Set(err.Error())
+						return
+					}
+					s.importFrom(imp)
+					s.importOpen.Set(false)
+					s.importText.Set("")
+					s.importErr.Set("")
+					s.version.Update(incInt)
+					c.Toast(m.T("et.imported"))
+				})
+			})
+		})
+	})
 }
 
 func (m *mainUI) etConnection() {
@@ -390,13 +551,22 @@ func (m *mainUI) etConnection() {
 			return
 		}
 		m.card("status", m.T("et.status"), icWaypoints, func() {
+			connected := st.BackendState == "Running" && len(st.Peers) > 0
 			tone := "warning"
-			if st.BackendState == "Running" {
+			if connected {
 				tone = "success"
 			}
 			state := st.BackendState
 			switch state {
-			case "Running", "Stopped", "Starting":
+			case "Running":
+				// The local node is up, but "connected" is a claim about
+				// peers: never say it while none are joined.
+				if connected {
+					state = m.T("ts.state.Running")
+				} else {
+					state = m.T("et.nodeUp")
+				}
+			case "Stopped", "Starting":
 				state = m.T("ts.state." + state)
 			case "NoState":
 				state = m.T("et.missing")
@@ -412,6 +582,9 @@ func (m *mainUI) etConnection() {
 			ui.Text(strings.TrimSpace(strings.Join([]string{st.Hostname, st.Interface, st.IPv4}, " "))).Style(style.FontWeight(600))
 			if st.Error != "" {
 				ui.Text(st.Error).Style(style.TextColor(style.Palette.Danger))
+			}
+			if st.BackendState == "Running" && len(st.Peers) == 0 {
+				ui.Text(m.T("et.noPeers")).Style(style.FontSize(12), style.TextColor(style.Palette.Warning))
 			}
 			if len(st.Routes) != 0 {
 				ui.Text(strings.Join(st.Routes, ", ")).Style(style.TextColor(style.Palette.TextMuted))

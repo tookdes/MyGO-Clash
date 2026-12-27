@@ -24,8 +24,8 @@ func validateForward(f coreapi.EasyTierForward) error {
 	if err != nil || !dst.Addr().Is4() || dst.Port() == 0 || f.ListenPort == 0 || (f.Protocol != "tcp" && f.Protocol != "udp") {
 		return errors.New("EasyTier forwarding requires TCP or UDP, a listen port and an IPv4:port target")
 	}
-	if f.Inbound && !dst.Addr().IsLoopback() || !f.Inbound && !dst.Addr().IsGlobalUnicast() {
-		return errors.New("EasyTier inbound targets must be loopback; outbound targets must be unicast overlay addresses")
+	if f.Inbound && !dst.Addr().IsLoopback() || !f.Inbound && !IsOverlayIPv4(dst.Addr()) {
+		return errors.New("EasyTier inbound targets must be loopback; outbound targets must be overlay addresses")
 	}
 	return nil
 }

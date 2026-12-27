@@ -20,6 +20,7 @@ import (
 	"github.com/gofrs/uuid/v5"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	mesh "github.com/metacubex/mihomo/component/easytier"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
@@ -144,6 +145,13 @@ func publicError(err error, c coreapi.EasyTierConfig) string {
 
 var errNativeSetup = errors.New("EasyTier TUN unavailable: check the service, network adapter and subnet conflicts")
 
+// IsOverlayIPv4 reports whether addr is a usable EasyTier overlay address.
+// Overlay addresses are private (RFC1918, e.g. 10.x or 192.168.x) or CGNAT,
+// never public unicast, so netip's IsGlobalUnicast must not gate them.
+func IsOverlayIPv4(addr netip.Addr) bool {
+	return addr.Is4() && !addr.IsUnspecified() && !addr.IsLoopback() && !addr.IsMulticast()
+}
+
 func render(c coreapi.EasyTierConfig) (string, error) {
 	if c.NativeTUN {
 		if c.DHCP || c.ConfigServer != "" || len(c.Forwards)+len(c.ExitNodes)+len(c.ProxyNetworks) != 0 {
@@ -184,7 +192,7 @@ func render(c coreapi.EasyTierConfig) (string, error) {
 		return "", nil
 	}
 	if c.IPv4 != "" {
-		if ip, err := mesh.ParseNodeIPv4(c.IPv4); err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+		if ip, err := mesh.ParseNodeIPv4(c.IPv4); err != nil || !IsOverlayIPv4(ip) {
 			return "", errors.New("invalid EasyTier IPv4 address")
 		}
 	}
@@ -204,8 +212,9 @@ func render(c coreapi.EasyTierConfig) (string, error) {
 		IPv4: c.IPv4, DHCP: c.DHCP, Peers: c.Peers, ProxyNetworks: c.ProxyNetworks,
 		ExitNodes: c.ExitNodes, TLDDNSZone: c.TLDDNSZone, AcceptDNS: &acceptDNS,
 		LatencyFirst: &c.LatencyFirst, EnableKCPProxy: &c.EnableKCP, EnableQUICProxy: &c.EnableQUIC,
+		EnableEncryption: c.Encryption, PrivateMode: c.PrivateMode, MTU: c.MTU,
 	}
-	if c.NativeTUN {
+	if c.NativeTUN && cfg.MTU == 0 {
 		cfg.MTU = nativeMTU
 	}
 	doc, err := cfg.RenderTOML()
@@ -266,7 +275,7 @@ func (n *Node) Status() coreapi.EasyTierStatus {
 
 func (n *Node) run(ctx context.Context, c coreapi.EasyTierConfig, id, doc string) error {
 	opts := outbound.BasicOption{DialerProxy: c.ControlVia, TunnelForAPI: tunnel.Tunnel}
-	h, err := et.New(ctx, et.Options{Platform: mesh.Services(opts.NewDialer(nil))})
+	h, err := et.New(ctx, et.Options{Platform: mesh.Services(opts.NewDialer(nil)), LogWriter: &guestLog{}})
 	if err != nil {
 		return errors.New("could not initialize EasyTier host")
 	}
@@ -312,6 +321,7 @@ func (n *Node) run(ctx context.Context, c coreapi.EasyTierConfig, id, doc string
 					}
 				} else {
 					go drain(life, active)
+					go drainEvents(life, active)
 					stop, err = forwardAll(life, active, c.Forwards)
 					if err != nil {
 						return err
@@ -352,6 +362,56 @@ func drain(ctx context.Context, i *et.Instance) {
 	for {
 		if _, err := i.ReceivePacket(ctx); err != nil {
 			return
+		}
+	}
+}
+
+// drainEvents forwards the instance's best-effort events (peer added or
+// removed, connection state) to the core log, so a network that never
+// joins is diagnosable from the app's log page.
+func drainEvents(ctx context.Context, i *et.Instance) {
+	events := i.Events()
+	if events == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-events:
+			if !ok {
+				return
+			}
+			if event.Kind == "peer_added" || event.Kind == "peer_removed" {
+				log.Infoln("[EasyTier] %s: %s", event.Kind, event.Message)
+			} else {
+				log.Debugln("[EasyTier] %s: %s", event.Kind, event.Message)
+			}
+		}
+	}
+}
+
+// guestLog forwards the EasyTier core's stdout lines to the mihomo log,
+// splitting on newlines and dropping the empty ones.
+type guestLog struct {
+	mu   sync.Mutex
+	rest string
+}
+
+func (g *guestLog) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	data := g.rest + string(p)
+	for {
+		idx := strings.IndexByte(data, '\n')
+		if idx < 0 {
+			g.rest = data
+			return len(p), nil
+		}
+		line := strings.TrimSpace(data[:idx])
+		data = data[idx+1:]
+		if line != "" {
+			log.Infoln("[EasyTier] %s", line)
 		}
 	}
 }

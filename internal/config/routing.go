@@ -36,7 +36,15 @@ type EasyTierProfile struct {
 	LatencyFirst  bool                      `json:"latencyFirst"`
 	EnableKCP     bool                      `json:"enableKCP"`
 	EnableQUIC    bool                      `json:"enableQUIC"`
-	JoinSelector  bool                      `json:"joinSelector"`
+	Encryption    *bool                     `json:"encryption,omitempty"`
+	PrivateMode   *bool                     `json:"privateMode,omitempty"`
+	MTU           int                       `json:"mtu,omitempty"`
+	// ConfigTOML is the official easytier-core configuration kept verbatim
+	// for the external-core mode.
+	ConfigTOML string `json:"configToml,omitempty"`
+	// RPCPortal overrides the core's RPC portal; empty is the default.
+	RPCPortal    string                    `json:"rpcPortal,omitempty"`
+	JoinSelector bool                      `json:"joinSelector"`
 	Web           bool                      `json:"web"`
 	Peers         []string                  `json:"peers,omitempty"`
 	ProxyNetworks []string                  `json:"proxyNetworks,omitempty"`
@@ -96,7 +104,7 @@ func (s *Settings) normalizeRouting() error {
 	switch e.Mode {
 	case "":
 		e.Mode = "off"
-	case "off", "embedded", "system":
+	case "off", "embedded", "system", "external":
 	default:
 		return errors.New("invalid EasyTier mode")
 	}
@@ -159,6 +167,14 @@ func (s *Settings) normalizeRouting() error {
 		}
 		if !p.Web && strings.TrimSpace(p.NetworkName) == "" {
 			return errors.New("missing EasyTier network name")
+		}
+	}
+	if e.Mode == "external" {
+		if !ids[e.Active] {
+			return errors.New("select an EasyTier network profile")
+		}
+		if strings.TrimSpace(e.ActiveProfile().ConfigTOML) == "" {
+			return errors.New("external EasyTier profile needs a config.toml")
 		}
 	}
 	if e.Mode != "off" && !e.Coexist && (s.Tailscale.Mode == "system" || s.Tailscale.Mode == "embedded") {

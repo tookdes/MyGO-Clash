@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -88,6 +89,8 @@ type host struct {
 	applyMu   sync.Mutex
 	geo       geoStore
 	et        *easynet.Node
+	etExt     *easynet.External
+	etMode    string // "embedded", "external" or "" for off
 	unregET   func()
 	sequences atomic.Pointer[sequenceManager]
 	stateMu   sync.RWMutex // never held during parsing, downloads or network operations
@@ -149,6 +152,7 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		started: time.Now(),
 		node:    tailnet.NewNode(boot.Home),
 		et:      easynet.NewNode(boot.Home),
+		etExt:   easynet.NewExternal(boot.Home),
 		stop:    make(chan struct{}),
 	}
 	maintenance, cancel := context.WithCancel(context.Background())
@@ -204,6 +208,7 @@ func (h *host) cleanup() {
 		h.trust.release()
 		executor.Shutdown() // removes TUN routes and firewall rules
 		h.et.Close()
+		h.etExt.Close()
 		h.node.Close()
 		close(done)
 	}()
@@ -260,7 +265,7 @@ func (h *host) routes(r chi.Router) {
 		writeJSON(w, http.StatusOK, files)
 	})
 	r.Get(coreapi.PathEasyTier, func(w mhttp.ResponseWriter, r *mhttp.Request) {
-		writeJSON(w, http.StatusOK, h.et.Status())
+		writeJSON(w, http.StatusOK, h.easyTierStatus())
 	})
 	r.Get(coreapi.PathSequences, func(w mhttp.ResponseWriter, r *mhttp.Request) {
 		out := []coreapi.SequenceStatus{}
@@ -501,6 +506,17 @@ func (h *host) bindTailscale(cfg *config.Config, ts *coreapi.TailscaleConfig) {
 }
 
 func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) error {
+	// External mode: run the official easytier-core binary. It makes its own
+	// TUN device, so it needs no mihomo outbound, adapter or DNS hook.
+	if et != nil && et.Enabled && strings.TrimSpace(et.ConfigTOML) != "" {
+		_ = h.et.Configure(nil)
+		if h.unregET != nil {
+			h.unregET()
+			h.unregET = nil
+		}
+		h.etMode = "external"
+		return h.etExt.Configure(et)
+	}
 	var proxy *adapter.Proxy
 	if et != nil && et.Enabled {
 		if et.NativeTUN && (runtime.GOOS != "windows" || h.boot.Mode != "service" || !isPrivileged()) {
@@ -511,6 +527,7 @@ func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) erro
 			return errors.New("missing EasyTier placeholder")
 		}
 	}
+	_ = h.etExt.Configure(nil)
 	if err := h.et.Configure(et); err != nil {
 		return err
 	}
@@ -518,12 +535,23 @@ func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) erro
 		h.unregET()
 		h.unregET = nil
 	}
+	h.etMode = "embedded"
 	if proxy != nil {
 		_ = proxy.ProxyAdapter.Close()
 		proxy.ProxyAdapter = easynet.NewAdapter(h.et, et.ProxyName)
 		h.unregET = dns.RegisterEasyTierDnsClient(et.ProxyName, easynet.DNSClient{Name: et.ProxyName, Node: h.et})
+	} else {
+		h.etMode = ""
 	}
 	return nil
+}
+
+// easyTierStatus returns the status of whichever EasyTier backend is active.
+func (h *host) easyTierStatus() coreapi.EasyTierStatus {
+	if h.etMode == "external" {
+		return h.etExt.Status()
+	}
+	return h.et.Status()
 }
 
 func closeCandidate(cfg *config.Config) {

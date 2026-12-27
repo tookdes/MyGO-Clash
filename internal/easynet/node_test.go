@@ -76,6 +76,24 @@ func TestConfigAndIdentity(t *testing.T) {
 	}
 }
 
+func TestRenderPrivateOverlayIPv4(t *testing.T) {
+	enc, pm := true, true
+	c := coreapi.EasyTierConfig{
+		NetworkName: "n", NetworkSecret: "s", IPv4: "192.168.192.2/24",
+		Peers: []string{"tcp://192.0.2.10:11010", "wss://relay.example:11443/"},
+		Encryption: &enc, PrivateMode: &pm, MTU: 1380,
+	}
+	doc, err := render(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`ipv4 = "192.168.192.2/24"`, "enable_encryption = true", "private_mode = true", "mtu = 1380", `uri = "wss://relay.example:11443/"`} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("missing %q:\n%s", want, doc)
+		}
+	}
+}
+
 func TestForwardValidation(t *testing.T) {
 	f := coreapi.EasyTierForward{Protocol: "udp", Inbound: true, ListenPort: 5353, Target: "127.0.0.1:53"}
 	if err := validateForward(f); err != nil {
