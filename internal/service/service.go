@@ -46,7 +46,10 @@ const (
 // what the service does for the app, changes.
 // Revision 2 requires feature negotiation, verified Geo initialization and
 // fail-closed routing. A v1 service silently ignores ordered selections.
-const Revision = 2
+// Revision 3 runs the external EasyTier core (the easytier-core subprocess)
+// and forwards its logs; a v2 service has no such backend and treats an
+// external request as the embedded one, failing with a placeholder error.
+const Revision = 3
 
 // Status describes the service.
 type Status struct {
