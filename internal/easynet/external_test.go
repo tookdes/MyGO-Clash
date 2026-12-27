@@ -12,8 +12,9 @@ func TestParseCLIStatus(t *testing.T) {
 	nodeData := []byte(`{"peer_id":3955193355,"ipv4_addr":"10.126.126.2/24","hostname":"testnode"}`)
 	peerData := []byte(`[
 	  {"cidr":"10.126.126.2/24","ipv4":"10.126.126.2","hostname":"testnode","cost":"Local","lat_ms":"-"},
-	  {"cidr":"10.126.126.3/32","ipv4":"10.126.126.3","hostname":"peer-a","cost":"p2p","lat_ms":"18.00","rx_bytes":"1.50 MB","tx_bytes":"768 B"},
-	  {"cidr":"10.126.126.4/32","ipv4":"10.126.126.4","hostname":"peer-b","cost":"relay(2)","lat_ms":"42.00"}
+	  {"cidr":"10.126.126.3/32","ipv4":"10.126.126.3","hostname":"peer-a","cost":"p2p","lat_ms":"18.00","rx_bytes":"1.50 MB","tx_bytes":"768 B","tunnel_proto":"tcp,udp"},
+	  {"cidr":"10.126.126.4/32","ipv4":"10.126.126.4","hostname":"peer-b","cost":"relay(2)","lat_ms":"42.00","tunnel_proto":"wss"},
+	  {"cidr":"10.126.126.5/32","ipv4":"10.126.126.5","hostname":"peer-c","cost":"relay(2)","lat_ms":"30.00","tunnel_proto":"tcp,wss"}
 	]`)
 	routeData := []byte(`[
 	  {"ipv4":"10.126.126.2/24","hostname":"testnode","proxy_cidrs":"","path_latency":0},
@@ -27,7 +28,7 @@ func TestParseCLIStatus(t *testing.T) {
 	if st.Source != "external" || st.BackendState != "Running" || st.Hostname != "testnode" || st.IPv4 != "10.126.126.2" {
 		t.Fatalf("node: %+v", st)
 	}
-	if len(st.Peers) != 2 {
+	if len(st.Peers) != 3 {
 		t.Fatalf("peers: %+v", st.Peers)
 	}
 	byName := map[string]coreapi.EasyTierPeer{}
@@ -42,8 +43,33 @@ func TestParseCLIStatus(t *testing.T) {
 	if b.Direct || !slices.Equal(b.Routes, []string{"10.0.0.0/24", "10.1.0.0/24"}) {
 		t.Fatalf("peer-b: %+v", b)
 	}
+	// A relay route cost with a live tcp tunnel is still a direct peer.
+	c := byName["peer-c"]
+	if !c.Direct {
+		t.Fatalf("peer-c should be direct via tcp tunnel: %+v", c)
+	}
 	if !slices.Equal(st.Routes, []string{"10.0.0.0/24", "10.1.0.0/24", "192.168.9.0/24"}) {
 		t.Fatalf("routes: %v", st.Routes)
+	}
+}
+
+func TestHasDirectTunnel(t *testing.T) {
+	for proto, want := range map[string]bool{
+		"tcp":        true,
+		"udp6":       true,
+		"txt-tcp6":   true,
+		"quic":       true,
+		"wg":         true,
+		"tcp,wss":    true,
+		"wss":        false,
+		"ws":         false,
+		"faketcp":    false,
+		"":           false,
+		"-":          false,
+	} {
+		if got := hasDirectTunnel(proto); got != want {
+			t.Fatalf("hasDirectTunnel(%q) = %v, want %v", proto, got, want)
+		}
 	}
 }
 

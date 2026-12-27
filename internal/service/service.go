@@ -49,7 +49,10 @@ const (
 // Revision 3 runs the external EasyTier core (the easytier-core subprocess)
 // and forwards its logs; a v2 service has no such backend and treats an
 // external request as the embedded one, failing with a placeholder error.
-const Revision = 3
+// Revision 4 fixes the EasyTier status parsing (direct-vs-relay from the
+// CLI's tunnel_proto and p2p cost) that runs inside the core; a v3 service
+// still reports every peer as relayed.
+const Revision = 4
 
 // Status describes the service.
 type Status struct {

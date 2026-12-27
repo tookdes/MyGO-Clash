@@ -88,7 +88,6 @@ type host struct {
 	applyMu   sync.Mutex
 	geo       geoStore
 	etExt     *easynet.External
-	etMode    string // "external" or "" for off
 	sequences atomic.Pointer[sequenceManager]
 	stateMu   sync.RWMutex // never held during parsing, downloads or network operations
 	stage     string
@@ -501,12 +500,9 @@ func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) erro
 	// EasyTier runs the official easytier-core binary. It makes its own TUN
 	// device, so it needs no mihomo outbound, adapter or DNS hook.
 	if et != nil && et.Enabled && et.External {
-		h.etMode = "external"
 		return h.etExt.Configure(et)
 	}
-	_ = h.etExt.Configure(nil)
-	h.etMode = ""
-	return nil
+	return h.etExt.Configure(nil)
 }
 
 // easyTierStatus returns the external EasyTier core's status.

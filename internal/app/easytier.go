@@ -37,9 +37,6 @@ func etSecret(id string, web bool) string {
 	return "easytier/key/" + id
 }
 
-func (m *easyTierManager) hasSecret(id string, web bool) bool {
-	return m != nil && m.a.secrets != nil && m.a.secrets.Has(etSecret(id, web))
-}
 func (m *easyTierManager) status() coreapi.EasyTierStatus {
 	if m == nil {
 		return coreapi.EasyTierStatus{Source: "off", BackendState: "Stopped"}
@@ -183,31 +180,38 @@ func resolvePeerAddrs(toml string) []string {
 	return out
 }
 
-// directResolver resolves names over public DNS, bypassing the core's TUN
-// and its fake-ip or DNS hijack, so peer addresses come back as their real
-// public IPs.
-var directResolver = &net.Resolver{
-	PreferGo: true,
-	Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-		d := net.Dialer{Timeout: 3 * time.Second}
-		return d.DialContext(ctx, "udp", "223.5.5.5:53")
-	},
-}
+// directLookup resolves names over public DNS, bypassing the core's TUN and
+// its fake-ip or DNS hijack, so peer addresses come back as their real
+// public IPs. It tries several public resolvers in case one is blocked.
+var directDNS = []string{"223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53", "1.1.1.1:53"}
 
 func directLookup(host string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	ips, err := directResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, ip := range ips {
-		if ip4 := ip.IP.To4(); ip4 != nil {
-			out = append(out, ip4.String())
+	for _, server := range directDNS {
+		server := server
+		r := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 2 * time.Second}
+				return d.DialContext(ctx, "udp", server)
+			},
+		}
+		ips, err := r.LookupIPAddr(ctx, host)
+		if err != nil {
+			continue
+		}
+		var out []string
+		for _, ip := range ips {
+			if ip4 := ip.IP.To4(); ip4 != nil {
+				out = append(out, ip4.String())
+			}
+		}
+		if len(out) > 0 {
+			return out
 		}
 	}
-	return out
+	return nil
 }
 
 func (m *easyTierManager) routes(e config.EasyTier) *enhance.EasyTier {
@@ -231,7 +235,7 @@ func (m *easyTierManager) watch(ctx context.Context) {
 		switch e.Mode {
 		case "system":
 			st = easynet.SystemStatus(ctx, e.Interface)
-		case "embedded", "external":
+		case "external":
 			st = coreapi.EasyTierStatus{Source: e.Mode, BackendState: "Starting"}
 			if c := m.a.core.Client(); c != nil && m.a.core.State().Features >= coreapi.FeatureLevel {
 				job, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -266,26 +270,16 @@ func (a *App) saveEasyTier(ctx context.Context, next config.EasyTier, secret str
 	a.et.save.Lock()
 	defer a.et.save.Unlock()
 	old := a.settings.Get().EasyTier
-	p := next.ActiveProfile()
-	key := etSecret(p.ID, p.Web)
-	previous := a.secrets.Get(key)
-	change := secret != "" && p.ID != "" && next.Mode == "embedded"
-	if change {
-		if err := a.secrets.Set(key, secret); err != nil {
-			return err
-		}
-	}
+	// The external core carries its own credentials inside ConfigTOML; the
+	// sealed store is no longer used for EasyTier, but profiles left over
+	// from the removed embedded node may still hold a secret, which the
+	// deletion loop below clears.
+	_ = secret
 	_, cur, err := a.settings.Update(func(s *config.Settings) { s.EasyTier = next })
 	if err != nil {
-		if change {
-			_ = a.secrets.Set(key, previous)
-		}
 		return err
 	}
 	if err = a.applyConfig(ctx); err != nil {
-		if change {
-			_ = a.secrets.Set(key, previous)
-		}
 		_, _, undo := a.settings.Update(func(s *config.Settings) {
 			if reflect.DeepEqual(s.EasyTier, cur.EasyTier) {
 				s.EasyTier = old

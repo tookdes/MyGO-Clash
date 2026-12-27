@@ -41,8 +41,6 @@ type External struct {
 	status   coreapi.EasyTierStatus
 	cancel   context.CancelFunc
 	done     chan struct{}
-	corePath string
-	cliPath  string
 	rpc      string
 }
 
@@ -156,16 +154,13 @@ func (e *External) runOnce(ctx context.Context, corePath, configPath string) err
 }
 
 // poll reads the core's status through easytier-cli every two seconds.
+// Failures are ignored: while the core is starting its RPC portal is not up
+// yet, and while it is down the run loop already reports the error, so a
+// transient CLI failure must not scribble a bogus error over the status.
 func (e *External) poll(ctx context.Context, cliPath string) {
 	for ctx.Err() == nil {
 		if st, err := readCLIStatus(ctx, cliPath, e.rpc); err == nil {
 			e.setStatus(st)
-		} else {
-			e.mu.Lock()
-			if e.status.Source == "external" && e.status.BackendState == "Starting" {
-				e.status.Error = err.Error()
-			}
-			e.mu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
@@ -228,7 +223,13 @@ func parseCLIStatus(nodeData, peerData, routeData []byte) (coreapi.EasyTierStatu
 					continue
 				}
 				st.Peers = append(st.Peers, coreapi.EasyTierPeer{
-					Hostname: p.Hostname, IPv4: ip, Direct: p.Cost == "p2p",
+					Hostname: p.Hostname, IPv4: ip,
+					// A peer is direct when the routing cost is 1 ("p2p") or it
+					// has a point-to-point connection (tcp/udp/quic/wg). The
+					// cost can still read "relay(N)" while a direct tunnel is
+					// up (e.g. latency_first picked the relay), so the actual
+					// connection protocol is the truth for the label.
+					Direct:    p.Cost == "p2p" || hasDirectTunnel(p.TunnelProto),
 					LatencyMS: atoiLoose(p.LatMS), RxBytes: parseHumanSize(p.RxBytes), TxBytes: parseHumanSize(p.TxBytes),
 				})
 			}
@@ -243,7 +244,7 @@ func parseCLIStatus(nodeData, peerData, routeData []byte) (coreapi.EasyTierStatu
 				byIP[st.Peers[i].IPv4] = i
 			}
 			for _, r := range routes {
-				if r.IPv4 == "" || r.Hostname == "Local" {
+				if r.IPv4 == "" {
 					continue
 				}
 				ip, err := parseOverlayAddr(r.IPv4)
@@ -285,12 +286,13 @@ type etNode struct {
 }
 
 type etPeer struct {
-	IPv4     string `json:"ipv4"`
-	Hostname string `json:"hostname"`
-	Cost     string `json:"cost"`
-	LatMS    string `json:"lat_ms"`
-	RxBytes  string `json:"rx_bytes"`
-	TxBytes  string `json:"tx_bytes"`
+	IPv4        string `json:"ipv4"`
+	Hostname    string `json:"hostname"`
+	Cost        string `json:"cost"`
+	LatMS       string `json:"lat_ms"`
+	RxBytes     string `json:"rx_bytes"`
+	TxBytes     string `json:"tx_bytes"`
+	TunnelProto string `json:"tunnel_proto"`
 }
 
 type etRoute struct {
@@ -331,19 +333,20 @@ func atoiLoose(s string) int {
 	return n
 }
 
-func atoi64Loose(s string) uint64 {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "-" {
-		return 0
-	}
-	var n uint64
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			break
+// hasDirectTunnel reports whether the CLI's tunnel_proto list (a
+// comma-joined set such as "tcp,wss" or "udp6") contains a point-to-point
+// transport, which is what makes a peer direct rather than relayed.
+func hasDirectTunnel(protos string) bool {
+	for _, p := range strings.Split(protos, ",") {
+		p = strings.TrimSpace(p)
+		p = strings.TrimPrefix(p, "txt-")
+		p = strings.TrimSuffix(p, "6")
+		switch p {
+		case "tcp", "udp", "wg", "quic":
+			return true
 		}
-		n = n*10 + uint64(r-'0')
 	}
-	return n
+	return false
 }
 
 // parseHumanSize decodes the humanized byte counts the CLI prints, such as
