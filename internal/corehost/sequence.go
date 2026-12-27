@@ -2,9 +2,12 @@ package corehost
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"sync"
 	"time"
 
@@ -14,15 +17,66 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
 // bind and start bracket ApplyConfig: providers need not be populated until
 // ApplyConfig returns. Never leave a worker polling a superseded provider.
 type sequenceManager struct {
-	mu     sync.Mutex
-	groups []*sequenceGroup
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	mu        sync.Mutex
+	groups    []*sequenceGroup
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	outbounds [32]byte
+}
+
+type sequenceHealth struct {
+	status  coreapi.SequenceNodeStatus
+	kind    C.AdapterType
+	addr    string
+	info    C.ProxyInfo
+	current bool
+}
+
+// Bind before ApplyConfig makes the new groups visible. Never copy an old
+// adapter or worker into the new configuration. A change to the actual
+// outbound definitions (including credentials) requires fresh checks;
+// changes to DNS, mesh routes and listeners do not.
+func (m *sequenceManager) inherit(old *sequenceManager, raw string) {
+	if len(m.groups) == 0 {
+		return
+	}
+	cfg, err := yamlx.Parse([]byte(raw))
+	if err != nil {
+		return
+	}
+	data, err := json.Marshal([]any{cfg.Slice("proxies"), cfg.Map("proxy-providers"), cfg.Slice("proxy-groups")})
+	if err != nil {
+		return
+	}
+	m.outbounds = sha256.Sum256(data)
+	if old == nil || old.outbounds != m.outbounds {
+		return
+	}
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	for _, g := range m.groups {
+		for _, prev := range old.groups {
+			if !reflect.DeepEqual(g.rule, prev.rule) {
+				continue
+			}
+			prev.mu.Lock()
+			prev.refresh(false)
+			g.resume = make(map[string]sequenceHealth)
+			for _, n := range prev.nodes {
+				if p := n.proxy; p != nil && n.Present {
+					g.resume[n.Name] = sequenceHealth{n.SequenceNodeStatus, p.Type(), p.Addr(), p.ProxyInfo(), n == prev.current}
+				}
+			}
+			prev.unlock()
+			break
+		}
+	}
 }
 
 func (m *sequenceManager) bind(cfg *config.Config, rules []coreapi.Sequence) error {
@@ -73,6 +127,7 @@ func (m *sequenceManager) bind(cfg *config.Config, rules []coreapi.Sequence) err
 				g.byName[name] = n
 			}
 		}
+		// A legacy empty rule still has to claim and reject its traffic.
 		groups = append(groups, g)
 	}
 	m.mu.Lock()
@@ -189,6 +244,7 @@ func (g *sequenceGroup) check(ctx context.Context) {
 	}
 	g.mu.Lock()
 	g.refresh(false)
+	g.resume = nil // never reuse old health on subsequent provider updates
 	var batch []trial
 	for _, n := range g.nodes {
 		if n.Present {

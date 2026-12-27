@@ -336,7 +336,7 @@ func (t *trayUI) view() *ProxiesView {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	v, err := Proxies{t.a}.View(ctx)
+	v, err := Proxies{t.a}.choiceView(ctx)
 	if err != nil {
 		return nil
 	}

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/common/callback"
+	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
@@ -33,6 +35,7 @@ type sequenceGroup struct {
 	current *sequenceNode
 	reason  string
 	retired []sequenceRoute
+	resume  map[string]sequenceHealth // consumed only on initial provider population
 }
 
 type sequenceRoute struct {
@@ -66,6 +69,15 @@ func (g *sequenceGroup) refresh(touch bool) {
 			n.proxy = p
 			n.epoch++
 			n.SequenceNodeStatus = coreapi.SequenceNodeStatus{Name: n.Name, Present: p != nil}
+			if h, ok := g.resume[n.Name]; ok && p != nil {
+				delete(g.resume, n.Name)
+				if h.kind == p.Type() && h.addr == p.Addr() && h.info == p.ProxyInfo() {
+					n.SequenceNodeStatus = h.status
+					if h.current && n.Healthy {
+						g.current, g.reason = n, "reload"
+					}
+				}
+			}
 		}
 	}
 	g.choose("provider")
@@ -227,6 +239,15 @@ func (g *sequenceGroup) DialContext(ctx context.Context, md *C.Metadata) (C.Conn
 		return nil, err
 	}
 	c.AppendToChains(g)
+	if N.NeedHandshake(c) {
+		// The dial context may already be canceled when the first write
+		// performs the real handshake. Count it once; never replay payloads.
+		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+			if err != nil && !errors.Is(err, context.Canceled) {
+				g.dialFailure(context.WithoutCancel(ctx), p)
+			}
+		})
+	}
 	return c, nil
 }
 

@@ -61,6 +61,13 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 	// prerequisites before updating tray expectations or spawning work so an
 	// impossible switch never flickers.
 	needRestart := old.CoreMode != cur.CoreMode
+	if !reflect.DeepEqual(old.EasyTier, cur.EasyTier) {
+		if a.moveEasyTierToService(cur) {
+			needRestart = true
+		} else if _, blocked := a.effectiveEasyTier(cur); blocked != nil && !needRestart {
+			a.notify(*blocked)
+		}
+	}
 	if cur.Tun.Enabled && !old.Tun.Enabled && (a.core == nil || !a.core.State().Privileged) {
 		svc := a.snapshot().Service
 		if !svc.Usable() {
@@ -385,9 +392,14 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	if st.Tailscale.Mode == "system" && st.Tailscale.Coexist {
 		want.Bypass = append(want.Bypass, "*.ts.net", "100.64.0.0/10")
 	}
-	if mesh := a.et.routes(st.EasyTier); mesh != nil && mesh.Mode == "system" && a.ts != nil {
-		if _, routes, err := enhance.MeshPrefixes(a.ts.tailnet(st), *mesh); err == nil {
-			want.Bypass = append(want.Bypass, routes...)
+	et, _ := a.effectiveEasyTier(st)
+	if mesh := a.et.routes(et); mesh != nil {
+		var tailnet *enhance.Tailnet
+		if a.ts != nil {
+			tailnet = a.ts.tailnet(st)
+		}
+		if _, routes, err := enhance.MeshPrefixes(tailnet, *mesh); err == nil {
+			want.Bypass = append(want.Bypass, sysproxy.NetworkBypass(routes)...)
 			if mesh.MagicDNS {
 				want.Bypass = append(want.Bypass, "*."+mesh.Zone)
 			}

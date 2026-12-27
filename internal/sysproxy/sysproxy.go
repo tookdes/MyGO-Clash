@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +43,37 @@ func (p Proxy) Matches(sys Proxy) bool {
 		return sys.PAC == p.PAC && sys.Host == "" && sys.Port == 0
 	}
 	return sys.PAC == "" && strings.EqualFold(sys.Host, p.Host) && sys.Port == p.Port
+}
+
+// NetworkBypass translates validated mesh prefixes for the native proxy.
+// WinINet accepts host wildcards rather than CIDR. Split on the next octet
+// boundary, never widening e.g. a /23 to the containing /16.
+func NetworkBypass(prefixes []string) []string {
+	if runtime.GOOS != "windows" {
+		return prefixes
+	}
+	return windowsNetworks(prefixes)
+}
+
+func windowsNetworks(prefixes []string) []string {
+	var out []string
+	for _, raw := range prefixes {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !p.Addr().Is4() || p.Bits() == 0 {
+			continue
+		}
+		octets := (p.Bits() + 7) / 8
+		addr := p.Masked().Addr().As4()
+		for range 1 << (8*octets - p.Bits()) {
+			host := netip.AddrFrom4(addr).String()
+			if octets < 4 {
+				host = strings.TrimSuffix(host, strings.Repeat(".0", 4-octets)) + ".*"
+			}
+			out = append(out, host)
+			addr[octets-1]++
+		}
+	}
+	return out
 }
 
 // ParseBypass splits a list of hosts written with commas, semicolons or

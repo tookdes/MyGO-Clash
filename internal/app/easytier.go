@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/easynet"
@@ -46,6 +47,53 @@ func (m *easyTierManager) status() coreapi.EasyTierStatus {
 	return m.snapshot
 }
 
+// effectiveEasyTier isolates a blocked mesh from the normal proxy. A saved
+// profile may be restored or opened with a different privilege level.
+func (a *App) effectiveEasyTier(st config.Settings) (config.EasyTier, *Notice) {
+	e := st.EasyTier
+	blocked := func(message, action, page string) (config.EasyTier, *Notice) {
+		return config.EasyTier{Mode: "off"}, &Notice{Level: "warning", Message: "EasyTier: " + message, Action: action, Page: page}
+	}
+	if e.Mode != "off" && !e.Coexist && (st.Tailscale.Mode == "system" || st.Tailscale.Mode == "embedded") {
+		return blocked("enable coexistence before using both networks", "", "easytier")
+	}
+	if e.Mode != "external" {
+		return e, nil
+	}
+	p := e.ActiveProfile()
+	info, err := easynet.InspectConfig(p.ConfigTOML)
+	if err != nil || strings.TrimSpace(p.ConfigTOML) == "" {
+		return blocked("invalid config.toml", "", "easytier")
+	}
+	if _, err := coreapi.EasyTierRPC(p.RPCPortal); err != nil {
+		return blocked(err.Error(), "", "easytier")
+	}
+	if !info.NeedsTUN() || (a.core != nil && a.core.State().Privileged) {
+		return e, nil
+	}
+	if st.CoreMode == "sidecar" {
+		return blocked(locales.AdvCoreMode()+" → "+locales.AdvCoreAuto()+" / "+locales.AdvCoreService(), "open-advanced", "settings/advanced")
+	}
+	svc := a.snapshot().Service
+	if svc.Outdated {
+		return blocked(tr(a, "serviceOutdated"), "repair-service", "settings/network")
+	}
+	if svc.Installed {
+		return blocked(locales.ServiceCoreInSidecar(), "repair-service", "settings/network")
+	}
+	return blocked(tr(a, "tunNeedsService"), "install-service", "settings/network")
+}
+
+// A service can become available while the sidecar is running. Never turn
+// on Clash TUN or override a deliberate sidecar-only setting for EasyTier.
+func (a *App) moveEasyTierToService(st config.Settings) bool {
+	if st.EasyTier.Mode != "external" || st.CoreMode == "sidecar" || a.core == nil || a.core.State().Privileged || !a.snapshot().Service.Usable() {
+		return false
+	}
+	info, err := easynet.InspectConfig(st.EasyTier.ActiveProfile().ConfigTOML)
+	return err == nil && info.NeedsTUN()
+}
+
 func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig, error) {
 	if e.Mode != "external" {
 		return nil, nil
@@ -60,14 +108,13 @@ func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig
 	// The official config.toml goes through verbatim; the external core
 	// runs it and creates its own TUN.
 	return &coreapi.EasyTierConfig{
-		Enabled: true, External: true, ID: p.ID, Hostname: p.Hostname,
+		Enabled: true, External: true, ID: p.ID,
 		ConfigTOML: p.ConfigTOML, RPCPortal: p.RPCPortal,
 	}, nil
 }
 
-// Only explicit network routes and individual peer addresses are accepted.
-// A remote peer advertising 0/0 or an arbitrary LAN does not grant itself
-// permission to redirect traffic. The user can opt in via Routes.
+// Keep the native subnet separate from remote advertisements. Peers in
+// that subnet do not change the routing configuration as they come and go.
 func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 	if e.Mode != "system" && e.Mode != "external" {
 		return nil
@@ -81,6 +128,14 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 		// fall back to a relay.
 		p := e.ActiveProfile()
 		out.Routes = append(out.Routes, peerPublicAddrs(p.ConfigTOML)...)
+		if info, err := easynet.InspectConfig(p.ConfigTOML); err == nil && info.Flags.NoTUN {
+			// No OS route to the virtual network exists in this mode.
+			if len(out.Routes) == 0 {
+				return nil
+			}
+			out.MagicDNS = false
+			return out
+		}
 	}
 	if st.Source != e.Mode || st.BackendState != "Running" {
 		slices.Sort(out.Routes)
@@ -90,15 +145,26 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 		}
 		return nil
 	}
-	// Keep only real, non-default IPv4 subnets: a peer advertising 0/0 or an
-	// arbitrary LAN does not grant itself permission to redirect traffic.
+	// Reject invalid observations individually; never hand a bad prefix to
+	// MeshPrefixes, whose strict rejection is appropriate for explicit rules.
+	var native netip.Prefix
+	if p, valid := easynet.MeshRoute(st.NativePrefix); valid && p.Bits() < 32 {
+		ip, err := netip.ParseAddr(st.IPv4)
+		if err == nil && p.Contains(ip) {
+			native, out.NativePrefix = p, p.String()
+			out.Routes = append(out.Routes, out.NativePrefix)
+		}
+	}
+	var covered []netip.Prefix
 	for _, raw := range st.Routes {
-		if p, err := netip.ParsePrefix(raw); err == nil && p.Addr().Is4() && p.Bits() > 0 && p.Bits() < 32 && !p.Addr().IsUnspecified() {
-			out.Routes = append(out.Routes, p.Masked().String())
+		if p, valid := easynet.MeshRoute(raw); valid && p.Bits() < 32 && !(native.Contains(p.Addr()) && p.Bits() >= native.Bits()) {
+			out.Routes = append(out.Routes, p.String())
+			covered = append(covered, p)
 		}
 	}
 	for _, p := range st.Peers {
-		if ip, err := netip.ParseAddr(p.IPv4); err == nil && easynet.IsOverlayIPv4(ip) {
+		ip, err := netip.ParseAddr(p.IPv4)
+		if err == nil && easynet.IsOverlayIPv4(ip) && !native.Contains(ip) && !slices.ContainsFunc(covered, func(r netip.Prefix) bool { return r.Contains(ip) }) {
 			out.Routes = append(out.Routes, ip.String()+"/32")
 		}
 	}
@@ -143,41 +209,31 @@ func peerPublicAddrs(toml string) []string {
 
 func resolvePeerAddrs(toml string) []string {
 	var out []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(toml, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "uri") {
+	info, err := easynet.InspectConfig(toml)
+	if err != nil {
+		return nil
+	}
+	add := func(ip netip.Addr) {
+		if easynet.IsOverlayIPv4(ip) {
+			out = append(out, ip.String()+"/32")
+		}
+	}
+	for _, peer := range append(info.Peer, info.Peers...) {
+		u, err := url.Parse(peer.URI)
+		if err != nil || u.Hostname() == "" || strings.EqualFold(u.Hostname(), "localhost") {
 			continue
 		}
-		_, v, ok := strings.Cut(line, "=")
-		if !ok {
+		if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+			add(ip)
 			continue
 		}
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
-		u, err := url.Parse(v)
-		if err != nil {
-			continue
-		}
-		host := u.Hostname()
-		if host == "" {
-			continue
-		}
-		add := func(cidr string) {
-			if !seen[cidr] {
-				seen[cidr] = true
-				out = append(out, cidr)
-			}
-		}
-		if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
-			add(ip.String() + "/32")
-			continue
-		}
-		for _, ip := range directLookup(host) {
-			add(ip + "/32")
+		for _, raw := range directLookup(u.Hostname()) {
+			ip, _ := netip.ParseAddr(raw)
+			add(ip)
 		}
 	}
 	slices.Sort(out)
-	return out
+	return slices.Compact(out)
 }
 
 // directLookup resolves names over public DNS, bypassing the core's TUN and
@@ -219,19 +275,24 @@ func (m *easyTierManager) routes(e config.EasyTier) *enhance.EasyTier {
 		return nil
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	st := m.snapshot
 	if m.profile != e.Active || m.iface != e.Interface {
-		return meshInput(e, coreapi.EasyTierStatus{})
+		st = coreapi.EasyTierStatus{}
 	}
-	return meshInput(e, m.snapshot)
+	m.mu.RUnlock()
+	return meshInput(e, st)
 }
 
 func (m *easyTierManager) watch(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		e := m.a.settings.Get().EasyTier
+		settings := m.a.settings.Get()
+		e, blocked := m.a.effectiveEasyTier(settings)
 		st := coreapi.EasyTierStatus{Source: "off", BackendState: "Stopped"}
+		if blocked != nil {
+			st.Source, st.Error = settings.EasyTier.Mode, blocked.Message
+		}
 		switch e.Mode {
 		case "system":
 			st = easynet.SystemStatus(ctx, e.Interface)
@@ -249,7 +310,7 @@ func (m *easyTierManager) watch(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if reflect.DeepEqual(e, m.a.settings.Get().EasyTier) {
+		if reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) {
 			before := m.routes(e)
 			m.mu.Lock()
 			m.profile, m.iface, m.snapshot = e.Active, e.Interface, st
@@ -266,18 +327,22 @@ func (m *easyTierManager) watch(ctx context.Context) {
 	}
 }
 
-func (a *App) saveEasyTier(ctx context.Context, next config.EasyTier, secret string) error {
+func (a *App) saveEasyTier(ctx context.Context, next config.EasyTier) error {
 	a.et.save.Lock()
 	defer a.et.save.Unlock()
 	old := a.settings.Get().EasyTier
-	// The settings store seals the entire external TOML. Legacy embedded
-	// credentials live separately in secrets.bin until the profile is deleted.
-	_ = secret
+	if next.Mode == "external" {
+		if _, err := easynet.InspectConfig(next.ActiveProfile().ConfigTOML); err != nil {
+			return err
+		}
+	}
 	_, cur, err := a.settings.Update(func(s *config.Settings) { s.EasyTier = next })
 	if err != nil {
 		return err
 	}
-	if err = a.applyConfig(ctx); err != nil {
+	if a.moveEasyTierToService(cur) {
+		a.startCore(ctx) // OnReady applies the saved configuration.
+	} else if err = a.applyConfig(ctx); err != nil {
 		_, _, undo := a.settings.Update(func(s *config.Settings) {
 			if reflect.DeepEqual(s.EasyTier, cur.EasyTier) {
 				s.EasyTier = old
@@ -286,6 +351,10 @@ func (a *App) saveEasyTier(ctx context.Context, next config.EasyTier, secret str
 		a.main.refresh()
 		return errors.Join(err, undo)
 	}
+	if _, blocked := a.effectiveEasyTier(cur); blocked != nil {
+		a.notify(*blocked)
+	}
+	// Remove old embedded credentials only when their profile is deleted.
 	for _, removed := range old.Profiles {
 		if !slices.ContainsFunc(cur.EasyTier.Profiles, func(v config.EasyTierProfile) bool { return v.ID == removed.ID }) {
 			for _, web := range []bool{false, true} {

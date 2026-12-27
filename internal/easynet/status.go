@@ -76,6 +76,14 @@ func (r *cliRow) ip() string {
 	return ""
 }
 
+func (r *cliRow) subnet() string {
+	ip := r.ip()
+	if prefix := nativeSubnet(r.Address, ip); prefix != "" {
+		return prefix
+	}
+	return nativeSubnet(r.IPv4, ip)
+}
+
 func cliText(raw json.RawMessage) string {
 	if len(raw) > 0 && raw[0] == '"' {
 		var s string
@@ -128,7 +136,7 @@ func parseCLIStatus(nodeData, peerData, routeData []byte) (coreapi.EasyTierStatu
 	if err := json.Unmarshal(nodeData, &node); err != nil {
 		return coreapi.EasyTierStatus{}, fmt.Errorf("easytier-cli node: %w", err)
 	}
-	st := coreapi.EasyTierStatus{Source: "external", BackendState: "Running", Hostname: node.Hostname, IPv4: node.ip()}
+	st := coreapi.EasyTierStatus{Source: "external", BackendState: "Running", Hostname: node.Hostname, IPv4: node.ip(), NativePrefix: node.subnet()}
 	if st.IPv4 == "" {
 		st.BackendState = "Waiting"
 		st.Error = "EasyTier core has no virtual IPv4 yet"

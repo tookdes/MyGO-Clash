@@ -180,6 +180,64 @@ func (s Proxies) View(ctx context.Context) (ProxiesView, error) {
 	return v, nil
 }
 
+// choiceView is for direct selection surfaces. The full View remains
+// available to the sequence editor, including unchecked candidates.
+func (s Proxies) choiceView(ctx context.Context) (ProxiesView, error) {
+	v, err := s.View(ctx)
+	if err != nil {
+		return v, err
+	}
+	rules := s.a.settings.Get().ProxySequences
+	uid := s.a.snapshot().ProfileUID
+	for _, rule := range rules {
+		if rule.Enabled && rule.ProfileUID == uid {
+			var status []coreapi.SequenceStatus
+			if c := s.a.core.Client(); c != nil {
+				status, _ = c.Sequences(ctx)
+			}
+			v.restrictChoices(uid, rules, status)
+			break
+		}
+	}
+	return v, nil
+}
+
+func (v *ProxiesView) restrictChoices(uid string, rules []coreapi.Sequence, status []coreapi.SequenceStatus) {
+	groups := make(map[string]*ProxyGroup, len(v.Groups)+1)
+	for i := range v.Groups {
+		groups[v.Groups[i].Name] = &v.Groups[i]
+	}
+	if v.Global != nil {
+		groups[v.Global.Name] = v.Global
+	}
+	for _, rule := range rules {
+		g := groups[rule.Group]
+		if !rule.Enabled || rule.ProfileUID != uid || g == nil {
+			continue
+		}
+		healthy := make(map[string]bool)
+		for _, st := range status {
+			if st.Group == g.Name {
+				for _, n := range st.Nodes {
+					healthy[n.Name] = n.Present && n.Healthy
+				}
+			}
+		}
+		byName := make(map[string]ProxyItem, len(g.All))
+		for _, item := range g.All {
+			if healthy[item.Name] && sequenceLeaf(item) {
+				byName[item.Name] = item
+			}
+		}
+		g.All = nil
+		for _, name := range rule.Order {
+			if item, ok := byName[name]; ok {
+				g.All = append(g.All, item)
+			}
+		}
+	}
+}
+
 // Select selects a member of a selector group.
 func (s Proxies) Select(ctx context.Context, group, name string) error {
 	return s.a.selectProxy(ctx, group, name)

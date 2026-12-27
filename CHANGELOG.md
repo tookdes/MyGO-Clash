@@ -4,6 +4,11 @@ The section of each version is what the app's update window shows.
 
 ## 1.2.5-test.2
 
+- EasyTier 现支持读取系统客户端状态，或导入官方 config.toml 运行独立核心；已移除内置 WASM 节点及其端口转发界面。/ EasyTier now monitors the system client or runs the official standalone core from an imported config.toml. The embedded WASM node and its port-forwarding editor have been removed.
+- 修复 Windows 运行库缺失，补齐 Linux 下载，校验下载包并在宿主退出时回收核心。使用特权服务请手动更新至协议 6。/ Restores Windows runtime libraries, adds Linux downloads, verifies archives and stops the core when its host exits. Privileged service users should update manually to revision 6.
+- 修复 EasyTier 直连和延迟显示、子网绕过及异常路由导致的配置加载失败。导入的配置在本机加密保存。/ Fixes EasyTier link and latency reporting, subnet bypass and configuration failures from invalid routes. Imported configurations are encrypted on the device.
+- 顺序选择在无关配置重载时保留已验证节点，首包握手失败计入切换条件。/ Priority order keeps verified nodes across unrelated reloads and counts first-write handshake failures toward failover.
+- 本地备份和密码导出新增 EasyTier、顺序选择和按订阅的链式代理规则；这些设备专属数据不上传 WebDAV。/ Local backups and password exports now include EasyTier, priority order and per-profile proxy chains. These device-only settings stay out of WebDAV.
 - 链式代理自动展示订阅和代理集合中的前置关系，按策略组当前选项解析多跳路径，标记动态选择和循环风险。/ Proxy chains now show subscription and provider dialers, resolve hops using current group selections, and flag dynamic choices and potential loops.
 - 新增按订阅保存的本地规则、匹配预览和覆盖保护；只有明确允许时才替换已有前置，关闭规则即可恢复。/ Adds per-profile rules, match previews and override protection. Existing dialers are only replaced with explicit consent; disabling a rule restores the underlying configuration.
 

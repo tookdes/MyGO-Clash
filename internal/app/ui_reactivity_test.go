@@ -62,7 +62,7 @@ func TestViewsHaveCleanReactivity(t *testing.T) {
 			m.proxies.view.Groups = []ProxyGroup{{Name: "g", Type: "Selector", All: []ProxyItem{{Name: "node", Type: "Vless"}, {Name: "other", Type: "Trojan"}}}}
 		}, func(m *mainUI) { m.sequencesView() }},
 		{"easytier", func(m *mainUI) {
-			m.st.EasyTier = config.EasyTier{Mode: "embedded", Active: "test", Profiles: []config.EasyTierProfile{{ID: "test", Name: "test", DHCP: true}}}
+			m.st.EasyTier = config.EasyTier{Mode: "external", Active: "test", Profiles: []config.EasyTierProfile{{ID: "test", Name: "test", ConfigTOML: "hostname = 'lab'"}}}
 		}, func(m *mainUI) { m.easytierView() }},
 		{"profiles", nil, func(m *mainUI) { m.profilesView() }},
 		{"rules", nil, func(m *mainUI) { m.rulesView() }},

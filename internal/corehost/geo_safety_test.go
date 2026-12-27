@@ -59,6 +59,16 @@ sub-rules:
   nested:
     - AND,((SRC-IP-ASN,123),(OR,((GEOIP,CN),(GEOSITE,private)))),DIRECT
 `, map[string]bool{"geoip": true, "asn": true, "geosite": true}},
+		{"domain and ip lists cannot require ASN", `
+rule-providers:
+  sites: {type: http, behavior: domain}
+  nets: {type: file, behavior: ipcidr}
+  simple: {type: inline, behavior: classical, payload: ['DOMAIN,example.org']}
+`, nil},
+		{"opaque provider may need ASN", `
+rule-providers:
+  external: {type: file, behavior: classical}
+`, map[string]bool{"asn": false, "mmdb": false, "geosite": false}},
 		{"classical preseed does not downgrade required files", `
 rules:
   - IP-ASN,123,DIRECT

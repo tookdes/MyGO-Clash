@@ -31,10 +31,10 @@ func TestEasyTierDraftIsolation(t *testing.T) {
 	original := config.EasyTier{Mode: "external", Active: "home", Profiles: []config.EasyTierProfile{
 		{ID: "home", Name: "Home", ConfigTOML: "hostname = \"x\"\n"},
 	}}
-	s := easyTierPage{secret: ui.NewSignal("pending"), version: ui.NewSignal(0), invalid: ui.NewSignal(1)}
+	s := easyTierPage{version: ui.NewSignal(0)}
 	s.reset(original)
-	if s.secret.Peek() != "" || s.invalid.Peek() != 0 {
-		t.Fatal("reset retained transient form data")
+	if s.version.Peek() != 1 {
+		t.Fatal("reset did not refresh the editor")
 	}
 	s.active().Name = "Edited"
 	s.add()

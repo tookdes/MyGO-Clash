@@ -15,18 +15,16 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
+	"github.com/mygo-clash/mygo-clash/internal/easynet"
 )
 
 // etModes are the EasyTier page's modes, in the order of their segments.
 var etModes = []string{"off", "system", "external"}
 
-// Edits stay local until Save. The password input is never populated from
-// storage, and never follows a change of profile or credential type.
+// Edits stay local until Save. Credentials are part of the imported TOML.
 type easyTierPage struct {
 	draft   config.EasyTier
-	secret  *ui.Signal[string]
 	version *ui.Signal[int]
-	invalid *ui.Signal[int]
 	busy    bool
 
 	importOpen *ui.Signal[bool]
@@ -46,8 +44,6 @@ func (s *easyTierPage) loadDraft(st config.EasyTier) {
 
 func (s *easyTierPage) reset(st config.EasyTier) {
 	s.loadDraft(st)
-	s.invalid.Set(0)
-	s.secret.Set("")
 	s.version.Update(incInt)
 }
 
@@ -80,34 +76,17 @@ func (s *easyTierPage) remove() {
 }
 
 // importExternal adds a profile carrying the official config.toml verbatim,
-// for the external-core mode. The text is never re-interpreted.
+// for the external-core mode. Only read the display name; keep the original TOML.
 func (s *easyTierPage) importExternal(toml string) {
 	p := config.EasyTierProfile{ID: rand.Text(), ConfigTOML: toml}
-	if host := extractTOMLValue(toml, "hostname"); host != "" {
-		p.Name = host
-		p.Hostname = host
+	if info, err := easynet.InspectConfig(toml); err == nil {
+		p.Name = info.Hostname
 	}
 	if p.Name == "" {
 		p.Name = fmt.Sprintf("EasyTier %d", len(s.draft.Profiles)+1)
 	}
 	s.draft.Profiles = append(s.draft.Profiles, p)
 	s.draft.Active = p.ID
-}
-
-// extractTOMLValue returns the value of a top-level `key = "value"` line.
-func extractTOMLValue(toml, key string) string {
-	for _, line := range strings.Split(toml, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) != key {
-			continue
-		}
-		return strings.Trim(strings.TrimSpace(v), `"'`)
-	}
-	return ""
 }
 
 func (m *mainUI) easytierView() {
@@ -122,22 +101,19 @@ func (m *mainUI) easytierView() {
 		s.loadDraft(ui.Untrack(m.settingsRead).EasyTier)
 	}
 	s.version = ui.NewSignal(0)
-	s.secret = ui.NewSignal("")
-	s.invalid = ui.NewSignal(0)
-	secretInput := s.secret
-	ui.OnCleanup(func() { secretInput.Set("") })
+	ui.OnCleanup(func() { s.importText.Set("") })
 	c := ui.Current()
 	reload := func() { s.reset(ui.Untrack(m.settingsRead).EasyTier) }
 	save := func() {
-		if s.busy || s.invalid.Peek() != 0 || (s.draft.Mode == "external" && s.active() == nil) {
+		if s.busy || (s.draft.Mode == "external" && s.active() == nil) {
 			return
 		}
-		next, secret := s.draft, s.secret.Peek()
+		next := s.draft
 		next.Profiles = slices.Clone(next.Profiles)
 		s.busy = true
 		s.version.Update(incInt)
 		m.run(locales.CommonFailed(), func() error {
-			return m.a.saveEasyTier(context.Background(), next, secret)
+			return m.a.saveEasyTier(context.Background(), next)
 		}, func(err error) {
 			s.busy = false
 			if err != nil {
@@ -156,7 +132,7 @@ func (m *mainUI) easytierView() {
 			}
 			m.button("cancel", locales.CommonCancel, nil, "").OnClick(reload)
 			m.button("save", locales.CommonSave, nil, "primary").Disabled(func() bool {
-				return s.invalid.Get() != 0 || (s.draft.Mode == "external" && s.active() == nil)
+				return s.draft.Mode == "external" && s.active() == nil
 			}).OnClick(save)
 		})
 	})
@@ -174,23 +150,10 @@ func (m *mainUI) easytierView() {
 
 func (m *mainUI) etEditor() {
 	s := &m.etPage
-	c := ui.Current()
 	d := &s.draft
 	change := func(fn func()) {
-		if line := s.invalid.Peek(); line > 0 {
-			c.Toast(fmt.Sprintf("%s %d", m.T("et.forwardError"), line))
-			return
-		}
-		apply := func() {
-			s.secret.Set("")
-			fn()
-			s.version.Update(incInt)
-		}
-		if s.secret.Peek() != "" {
-			m.confirm("EasyTier", m.T("et.discard"), locales.CommonDelete(), apply)
-		} else {
-			apply()
-		}
+		fn()
+		s.version.Update(incInt)
 	}
 	m.segmentedFill("mode", slices.Index(etModes, d.Mode), func(i int) {
 		if i >= 0 && i < len(etModes) && d.Mode != etModes[i] {
@@ -219,10 +182,7 @@ func (m *mainUI) etEditor() {
 			if p != nil {
 				m.iconButton("remove", icTrash2, locales.CommonDelete).OnClick(func() {
 					m.confirm(locales.CommonDelete(), p.Name, locales.CommonDelete(), func() {
-						s.secret.Set("")
-						s.invalid.Set(0)
-						s.remove()
-						s.version.Update(incInt)
+						change(s.remove)
 					})
 				})
 			}
@@ -309,9 +269,17 @@ func (m *mainUI) etImportDialog() {
 				ui.TextArea(s.importText).Key("toml").Style(style.Font("ui-monospace"), style.Height(220))
 			})
 			ui.Row().Style(style.Gap(8), style.Justify(style.End)).Children(func() {
-				m.button("cancel", locales.CommonCancel, nil, "").OnClick(func() { s.importOpen.Set(false) })
+				m.button("cancel", locales.CommonCancel, nil, "").OnClick(func() {
+					s.importOpen.Set(false)
+					s.importText.Set("")
+				})
 				m.button("import", m.T("et.importAction"), nil, "primary").OnClick(func() {
-					s.importExternal(strings.TrimSpace(s.importText.Peek()))
+					raw := strings.TrimSpace(s.importText.Peek())
+					if _, err := easynet.InspectConfig(raw); err != nil || raw == "" {
+						s.importErr.Set(locales.ProfilesImportFailed() + ": config.toml")
+						return
+					}
+					s.importExternal(raw)
 					s.importOpen.Set(false)
 					s.importText.Set("")
 					s.importErr.Set("")

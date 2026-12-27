@@ -416,7 +416,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		return
 	}
 	h.setStage("networks")
-	if err := h.bindEasyTier(cfg, req.EasyTier); err != nil {
+	if err := validateEasyTier(req.EasyTier); err != nil {
 		closeCandidate(cfg)
 		writeError(w, http.StatusUnprocessableEntity, err)
 		return
@@ -426,6 +426,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		warnings = append(warnings, "tailscale: "+err.Error())
 	}
 	h.bindTailscale(cfg, req.Tailscale)
+	next.inherit(h.sequences.Load(), req.Config)
 	h.setStage("listeners")
 	// force makes mihomo (re)create the listeners of ports; it leaves those
 	// whose address did not change alone.
@@ -435,6 +436,12 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		old.close()
 	}
 	next.start()
+	// Wait for the actual mixed listener (including auto-assigned ports)
+	// and its proxy groups before attempting a first-run download.
+	h.etExt.SetMixedPort(mixed)
+	if err := h.bindEasyTier(req.EasyTier); err != nil {
+		warnings = append(warnings, "EasyTier: "+err.Error())
+	}
 	h.geo.commit(plan)
 	go h.trust.sync()
 
@@ -496,9 +503,22 @@ func (h *host) bindTailscale(cfg *config.Config, ts *coreapi.TailscaleConfig) {
 	}
 }
 
-func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) error {
-	// EasyTier runs the official easytier-core binary. It makes its own TUN
-	// device, so it needs no mihomo outbound, adapter or DNS hook.
+func validateEasyTier(et *coreapi.EasyTierConfig) error {
+	if et == nil || !et.Enabled || !et.External {
+		return nil
+	}
+	info, err := easynet.InspectConfig(et.ConfigTOML)
+	if err != nil {
+		return err
+	}
+	if info.NeedsTUN() && !isPrivileged() {
+		return errors.New("EasyTier TUN requires the privileged service")
+	}
+	_, err = coreapi.EasyTierRPC(et.RPCPortal)
+	return err
+}
+
+func (h *host) bindEasyTier(et *coreapi.EasyTierConfig) error {
 	if et != nil && et.Enabled && et.External {
 		return h.etExt.Configure(et)
 	}

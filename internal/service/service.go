@@ -54,7 +54,9 @@ const (
 // still reports every peer as relayed.
 // Revision 5 scopes status to the managed EasyTier instance, fixes shutdown
 // and removes plaintext runtime configs. An older service cannot do this.
-const Revision = 5
+// Revision 6 supervises EasyTier across host crashes, reports the native
+// subnet and preserves sequence routing on reload.
+const Revision = 6
 
 // Status describes the service.
 type Status struct {

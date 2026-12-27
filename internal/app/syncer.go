@@ -21,6 +21,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/cloudsync"
 	"github.com/mygo-clash/mygo-clash/internal/config"
+	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/webdav"
@@ -590,6 +591,10 @@ func (s appSource) snapshot(cats map[string]bool) (map[string]cloudsync.Item, er
 }
 
 func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
+	return s.apply(ctx, changes, nil)
+}
+
+func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *backupRouting) error {
 	s.a.syncer.mu.Lock()
 	s.a.syncer.applying = true
 	s.a.syncer.mu.Unlock()
@@ -607,6 +612,14 @@ func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
 			if err := json.Unmarshal(data, &m); err != nil {
 				errs = append(errs, err)
 				continue
+			}
+			// Never let a legacy or foreign vault overwrite device secrets or
+			// masquerade as a local backup. encoding/json folds field names.
+			for key := range m {
+				if strings.EqualFold(key, "easyTier") || strings.EqualFold(key, "proxySequences") ||
+					(key != "proxyChains" && strings.EqualFold(key, "proxyChains")) {
+					delete(m, key)
+				}
 			}
 			if raw, exists := m["proxyChains"]; exists {
 				b, _ := json.Marshal(raw)
@@ -683,6 +696,9 @@ func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
 				errs = append(errs, s.a.profiles.Reorder(order))
 			}
 		}
+	}
+	if local != nil {
+		local.patch(settingsPatch)
 	}
 	if len(settingsPatch) > 0 {
 		data, _ := json.Marshal(settingsPatch)
@@ -774,8 +790,38 @@ func (s appSource) KeepBoth(ctx context.Context, path string, remote []byte, dev
 
 // ---- Backups ----
 
-// snapshotAll is a full backup of the app's data.
+// Only sealed local backups and explicit password exports contain this
+// record. Its absence means an older backup: keep the device's local rules.
+const pathLocalRouting = "local/routing-v1"
+
+type backupRouting struct {
+	EasyTier  config.EasyTier     `json:"easyTier"`
+	Sequences []coreapi.Sequence  `json:"proxySequences"`
+	Chains    []config.ProxyChain `json:"proxyChains"`
+}
+
+func (b backupRouting) patch(dst map[string]any) {
+	// Patch is a merge, not a replacement. Explicitly clear omitted fields
+	// (including an empty list of profiles) instead of keeping stale secrets.
+	e := b.EasyTier
+	dst["easyTier"] = map[string]any{
+		"mode": e.Mode, "active": e.Active, "interface": e.Interface, "profiles": e.Profiles,
+		"priority": e.Priority, "coexist": e.Coexist, "magicDNS": e.MagicDNS,
+	}
+	dst["proxySequences"], dst["proxyChains"] = b.Sequences, b.Chains
+}
+
 func (a *App) snapshotAll() (cloudsync.Snapshot, error) {
+	snap, err := a.remoteSnapshot()
+	if err != nil {
+		return cloudsync.Snapshot{}, err
+	}
+	st := a.settings.Get()
+	snap.Files[pathLocalRouting] = canonical(backupRouting{EasyTier: st.EasyTier, Sequences: st.ProxySequences, Chains: st.ProxyChains})
+	return snap, nil
+}
+
+func (a *App) remoteSnapshot() (cloudsync.Snapshot, error) {
 	files, err := appSource{a: a}.snapshot(map[string]bool{"settings": true, "dns": true, "tailscale": true, "profiles": true})
 	if err != nil {
 		return cloudsync.Snapshot{}, err
@@ -789,6 +835,18 @@ func (a *App) snapshotAll() (cloudsync.Snapshot, error) {
 
 // restoreSnapshot replaces the app's data with a backup's.
 func (a *App) restoreSnapshot(ctx context.Context, snap cloudsync.Snapshot) error {
+	var local *backupRouting
+	if raw, ok := snap.Files[pathLocalRouting]; ok {
+		// Reject a damaged record before deleting or replacing profiles.
+		if err := json.Unmarshal(raw, &local); err != nil || local == nil || local.EasyTier.Mode == "" {
+			return errors.New("invalid local backup routing data")
+		}
+		st := a.settings.Get()
+		st.EasyTier, st.ProxySequences, st.ProxyChains = local.EasyTier, local.Sequences, local.Chains
+		if err := st.Normalize(); err != nil {
+			return err
+		}
+	}
 	changes := map[string][]byte{}
 	for p, d := range snap.Files {
 		changes[p] = d
@@ -801,7 +859,7 @@ func (a *App) restoreSnapshot(ctx context.Context, snap cloudsync.Snapshot) erro
 			}
 		}
 	}
-	if err := (appSource{a: a}).Apply(ctx, changes); err != nil {
+	if err := (appSource{a: a}).apply(ctx, changes, local); err != nil {
 		return err
 	}
 	a.syncer.changed()
@@ -1257,7 +1315,7 @@ func (s Sync) CreateBackup(ctx context.Context, remote bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	snap, err := s.a.snapshotAll()
+	snap, err := s.a.remoteSnapshot()
 	if err != nil {
 		return "", err
 	}
@@ -1272,7 +1330,9 @@ func (s Sync) load(ctx context.Context, name string, remote bool) (cloudsync.Sna
 	if err != nil {
 		return cloudsync.Snapshot{}, err
 	}
-	return eng.DownloadBackup(ctx, name)
+	snap, err := eng.DownloadBackup(ctx, name)
+	delete(snap.Files, pathLocalRouting)
+	return snap, err
 }
 
 // RestoreBackup replaces the app's data with a backup's. A backup of the

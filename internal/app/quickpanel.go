@@ -31,37 +31,37 @@ type quickPanel struct {
 	stop context.CancelFunc
 
 	// What the view shows, changed on the main thread (Window.Update).
-	st       config.Settings
-	stSig    *ui.Signal[config.Settings]
-	state    AppState
-	stateSig *ui.Signal[AppState]
-	ts       coreapi.TailscaleStatus
-	tsSig    *ui.Signal[coreapi.TailscaleStatus]
-	groups   []ProxyGroup
-	groupsSig *ui.Signal[[]ProxyGroup]
-	group    string
-	groupSig *ui.Signal[string]
-	traffic  coreapi.Traffic
-	trafficSig *ui.Signal[coreapi.Traffic]
-	testing    bool
-	testingSig *ui.Signal[bool]
+	st          config.Settings
+	stSig       *ui.Signal[config.Settings]
+	state       AppState
+	stateSig    *ui.Signal[AppState]
+	ts          coreapi.TailscaleStatus
+	tsSig       *ui.Signal[coreapi.TailscaleStatus]
+	groups      []ProxyGroup
+	groupsSig   *ui.Signal[[]ProxyGroup]
+	group       string
+	groupSig    *ui.Signal[string]
+	traffic     coreapi.Traffic
+	trafficSig  *ui.Signal[coreapi.Traffic]
+	testing     bool
+	testingSig  *ui.Signal[bool]
 	selected    int // the mode's segment
 	selectedSig *ui.Signal[int]
-	sysOn    bool
-	sysOnSig *ui.Signal[bool]
-	tunOn    bool
-	tunOnSig *ui.Signal[bool]
+	sysOn       bool
+	sysOnSig    *ui.Signal[bool]
+	tunOn       bool
+	tunOnSig    *ui.Signal[bool]
 
-	history    []int64 // the download speeds of the last seconds, for the graph
-	historySig *ui.Signal[[]int64]
-	query      string // filters the proxies of the group
-	querySig   *ui.Signal[string]
-	profile    string // the name of the current profile
-	profileSig *ui.Signal[string]
+	history     []int64 // the download speeds of the last seconds, for the graph
+	historySig  *ui.Signal[[]int64]
+	query       string // filters the proxies of the group
+	querySig    *ui.Signal[string]
+	profile     string // the name of the current profile
+	profileSig  *ui.Signal[string]
 	profiles    ProfilesView
 	profilesSig *ui.Signal[ProfilesView]
-	height   int       // the content's height, fitted to what shows
-	hiddenAt time.Time // when the panel hid, to tell a click on the icon that closed it
+	height      int       // the content's height, fitted to what shows
+	hiddenAt    time.Time // when the panel hid, to tell a click on the icon that closed it
 
 	sysSw panelSwitch
 	tunSw panelSwitch
@@ -402,7 +402,7 @@ func (p *quickPanel) refreshGroups(ctx context.Context, win *mygo.Window) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	v, err := Proxies{p.a}.View(rctx)
+	v, err := Proxies{p.a}.choiceView(rctx)
 	if err != nil {
 		return
 	}
@@ -945,8 +945,8 @@ func (p *quickPanel) view() {
 								return
 							}
 							group := cur.Name
-							cur.Now = name // at once; the core confirms
-							p.groupsSig.Set(slices.Clone(p.groups))
+							// Only show a confirmed selection. A sequence probe can
+							// invalidate this candidate between refresh and click.
 							go func() { a.notifyErr("proxies", group, a.selectProxy(context.Background(), group, name)) }()
 						})
 					})

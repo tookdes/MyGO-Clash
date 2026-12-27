@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,205 +18,224 @@ import (
 	"time"
 )
 
-// easyTierMirror overrides the download origin, for networks where GitHub
-// releases are slow or blocked.
-const easyTierMirrorEnv = "EASYTIER_MIRROR"
+const (
+	easyTierMirrorEnv = "EASYTIER_MIRROR"
+	maxArchiveBytes   = 96 << 20
+	maxBinaryBytes    = 64 << 20
+)
 
-// easyTierAssets maps the running platform to the upstream release bundle.
 type easyTierAsset struct {
-	zip  string // the release asset without .zip
-	core string // the binary name inside the zip
-	cli  string
+	zip, core, cli, digest string
+	dlls                   []string
 }
 
-func easyTierAssets() (easyTierAsset, bool) {
-	switch runtime.GOOS {
-	case "darwin":
-		switch runtime.GOARCH {
-		case "arm64":
-			return easyTierAsset{"easytier-macos-aarch64", "easytier-core", "easytier-cli"}, true
-		case "amd64":
-			return easyTierAsset{"easytier-macos-x86_64", "easytier-core", "easytier-cli"}, true
+// Pin the checksums from the upstream v2.7.2 SHA256SUMS in the app. A mirror
+// must never be able to supply both a privileged executable and its checksum.
+var easyTierReleases = map[string]string{
+	"macos-aarch64":  "03f862277038030a58b875c2d091a3933727669bc1ad1ec77dda90bd15ccf9ab",
+	"macos-x86_64":   "e9b7faff2c159d5a50d4a14c276f9115931d368df1950e717bca9895276f4797",
+	"linux-aarch64":  "61e122eb92a778f8128629ebf4e606ba9f16adf1ca734e0b8a120cef0cd22234",
+	"linux-x86_64":   "5778924eea15fc83f5019cbc26f578bb7d20e9e597c9306244d3561304b1329f",
+	"windows-arm64":  "f6e7ccc25da79bcf8ee187625016cd0683795f06ee29c47231cc40a4e1ef6370",
+	"windows-x86_64": "db80fa6721df18cd2a11df9a9ee5061fc39d6ce2ffca005f213eb2b5d9c8bc95",
+}
+
+func easyTierAssets() (easyTierAsset, bool) { return releaseFor(runtime.GOOS, runtime.GOARCH) }
+
+func releaseFor(platform, arch string) (easyTierAsset, bool) {
+	if platform == "darwin" {
+		platform = "macos"
+	}
+	switch arch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		if platform != "windows" {
+			arch = "aarch64"
 		}
-	case "windows":
-		switch runtime.GOARCH {
-		case "amd64":
-			return easyTierAsset{"easytier-windows-x86_64", "easytier-core.exe", "easytier-cli.exe"}, true
-		case "arm64":
-			return easyTierAsset{"easytier-windows-arm64", "easytier-core.exe", "easytier-cli.exe"}, true
+	default:
+		return easyTierAsset{}, false
+	}
+	key := platform + "-" + arch
+	digest, ok := easyTierReleases[key]
+	if !ok {
+		return easyTierAsset{}, false
+	}
+	a := easyTierAsset{zip: "easytier-" + key, core: "easytier-core", cli: "easytier-cli", digest: digest}
+	if platform == "windows" {
+		a.core += ".exe"
+		a.cli += ".exe"
+		a.dlls = []string{"wintun.dll", "Packet.dll"}
+	}
+	return a, true
+}
+
+func (a easyTierAsset) files() []string {
+	return append([]string{a.core, a.cli}, a.dlls...)
+}
+
+func (a easyTierAsset) installed(dir string) bool {
+	for _, name := range a.files() {
+		fi, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || (runtime.GOOS != "windows" && (name == a.core || name == a.cli) && fi.Mode()&0111 == 0) {
+			return false
 		}
 	}
-	return easyTierAsset{}, false
+	return true
 }
 
-// ensureBinaries returns the paths of easytier-core and easytier-cli,
-// downloading them on first use and verifying their SHA-256.
 func (e *External) ensureBinaries(ctx context.Context) (core, cli string, err error) {
 	asset, ok := easyTierAssets()
 	if !ok {
 		return "", "", fmt.Errorf("EasyTier core: no official build for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
-	binDir := filepath.Join(e.home, "bin")
-	core = filepath.Join(binDir, asset.core)
-	cli = filepath.Join(binDir, asset.cli)
-	if isExecutable(core) && isExecutable(cli) {
-		return core, cli, nil
-	}
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return "", "", err
-	}
-	zipName := asset.zip + "-" + easyTierVersion + ".zip"
-	base := os.Getenv(easyTierMirrorEnv)
-	if base == "" {
-		base = "https://github.com/EasyTier/EasyTier/releases/download/" + easyTierVersion + "/"
-	}
-	zipPath := filepath.Join(binDir, zipName)
-	if err := downloadFile(ctx, base+zipName, zipPath); err != nil {
-		return "", "", fmt.Errorf("download %s: %w", zipName, err)
-	}
-	if err := verifySHA256(ctx, base, zipName, zipPath); err != nil {
-		_ = os.Remove(zipPath)
-		return "", "", err
-	}
-	if err := extractBinaries(zipPath, binDir, asset); err != nil {
-		return "", "", err
-	}
-	_ = os.Remove(zipPath)
-	if !isExecutable(core) || !isExecutable(cli) {
-		return "", "", fmt.Errorf("EasyTier core: extracted binaries are missing")
-	}
-	return core, cli, nil
-}
-
-func isExecutable(path string) bool {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
-		return false
-	}
-	return fi.Size() > 0
-}
-
-// verifySHA256 checks the bundle against the release's SHA256SUMS.
-func verifySHA256(ctx context.Context, base, zipName, zipPath string) error {
-	body, err := readURL(ctx, base+"SHA256SUMS")
-	if err != nil {
-		return fmt.Errorf("download SHA256SUMS: %w", err)
-	}
-	want := ""
-	for _, line := range strings.Split(string(body), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == zipName {
-			want = strings.ToLower(fields[0])
-			break
+	dir := filepath.Join(e.home, "bin")
+	if !asset.installed(dir) {
+		if err := asset.install(ctx, dir, int(e.mixedPort.Load())); err != nil {
+			return "", "", err
 		}
 	}
-	if want == "" {
-		return fmt.Errorf("SHA256SUMS has no entry for %s", zipName)
+	return filepath.Join(dir, asset.core), filepath.Join(dir, asset.cli), nil
+}
+
+func (a easyTierAsset) install(ctx context.Context, dir string, mixed int) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
 	}
-	sum, err := hashFile(zipPath)
+	stage, err := os.MkdirTemp(dir, ".easytier-*")
 	if err != nil {
 		return err
 	}
-	if sum != want {
-		return fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", zipName, sum, want)
+	defer os.RemoveAll(stage)
+	file := a.zip + "-" + easyTierVersion + ".zip"
+	archive := filepath.Join(stage, file)
+	if err := downloadRelease(ctx, file, archive, a.digest, mixed); err != nil {
+		return fmt.Errorf("download %s: %w", file, err)
+	}
+	if err := extractBinaries(archive, stage, a); err != nil {
+		return err
+	}
+	// Validate the complete allowlist before replacing any working file.
+	for _, name := range a.files() {
+		if err := os.Rename(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// extractBinaries pulls easytier-core and easytier-cli out of the zip.
-func extractBinaries(zipPath, binDir string, asset easyTierAsset) error {
-	r, err := zip.OpenReader(zipPath)
+func downloadRelease(ctx context.Context, name, dst, digest string, mixed int) error {
+	if base := strings.TrimSpace(os.Getenv(easyTierMirrorEnv)); base != "" {
+		// An explicit override is exclusive, including for offline deployments.
+		return fetchRelease(ctx, strings.TrimRight(base, "/")+"/"+name, dst, digest, nil)
+	}
+	upstream := "https://github.com/EasyTier/EasyTier/releases/download/" + easyTierVersion + "/" + name
+	var errs []error
+	if mixed > 0 && mixed <= 65535 {
+		proxy := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", mixed)}
+		if err := fetchRelease(ctx, upstream, dst, digest, proxy); err == nil {
+			return nil
+		} else {
+			errs = append(errs, fmt.Errorf("proxy: %w", err))
+		}
+	}
+	for _, raw := range []string{upstream, "https://gh-proxy.org/" + upstream} {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := fetchRelease(ctx, raw, dst, digest, nil); err == nil {
+			return nil
+		} else {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func fetchRelease(ctx context.Context, raw, dst, digest string, proxy *url.URL) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return errors.New("invalid EasyTier download URL")
+	}
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment, DisableKeepAlives: true,
+		DialContext:         (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 8 * time.Second, ResponseHeaderTimeout: 15 * time.Second}
+	if proxy != nil {
+		tr.Proxy = http.ProxyURL(proxy)
+	}
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // custom mirror URLs can contain credentials
+		}
+		return fmt.Errorf("%s: %w", req.URL.Hostname(), err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %s", req.URL.Hostname(), resp.Status)
+	}
+	if resp.ContentLength > maxArchiveBytes {
+		return errors.New("EasyTier archive exceeds size limit")
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxArchiveBytes+1))
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if n > maxArchiveBytes {
+		return errors.New("EasyTier archive exceeds size limit")
+	}
+	if hex.EncodeToString(h.Sum(nil)) != digest {
+		return errors.New("EasyTier archive SHA-256 mismatch")
+	}
+	return nil
+}
+
+// Extract exactly the pinned package's expected files. Neither paths nor
+// executables outside the release directory are taken from the archive.
+func extractBinaries(archive, dir string, asset easyTierAsset) error {
+	r, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	found := map[string]bool{}
-	for _, f := range r.File {
-		base := filepath.Base(f.Name)
-		if base != asset.core && base != asset.cli {
-			continue
+	for _, name := range asset.files() {
+		var match *zip.File
+		for _, f := range r.File {
+			if f.Name == asset.zip+"/"+name {
+				if match != nil {
+					return fmt.Errorf("duplicate %s in EasyTier archive", name)
+				}
+				match = f
+			}
 		}
-		dst := filepath.Join(binDir, base)
-		if err := copyZipFile(f, dst); err != nil {
+		if match == nil || !match.Mode().IsRegular() || match.UncompressedSize64 == 0 || match.UncompressedSize64 > maxBinaryBytes {
+			return fmt.Errorf("missing or invalid %s in EasyTier archive", name)
+		}
+		if err := copyZipFile(match, filepath.Join(dir, name)); err != nil {
 			return err
 		}
-		found[base] = true
-	}
-	if !found[asset.core] || !found[asset.cli] {
-		return fmt.Errorf("release zip lacks %s or %s", asset.core, asset.cli)
 	}
 	return nil
 }
 
 func copyZipFile(f *zip.File, dst string) error {
-	rc, err := f.Open()
+	r, err := f.Open()
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	defer r.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0755)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, rc); err != nil {
-		out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
-}
-
-func downloadFile(ctx context.Context, url, path string) error {
-	body, err := readURL(ctx, url)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, body, 0o644)
-}
-
-func readURL(ctx context.Context, url string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %s", resp.Status)
-	}
-	return io.ReadAll(resp.Body)
-}
-
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	_, err = io.Copy(out, io.LimitReader(r, maxBinaryBytes+1))
+	return errors.Join(err, out.Close())
 }

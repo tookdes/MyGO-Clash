@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
@@ -30,11 +31,12 @@ const runtimeConfig = "easytier-core.toml"
 // External runs the official core as a child process. Each generation owns
 // both its child and its CLI poller; neither may outlive a configuration.
 type External struct {
-	home   string
-	change sync.Mutex
-	cfg    *coreapi.EasyTierConfig
-	cancel context.CancelFunc
-	done   chan struct{}
+	home      string
+	mixedPort atomic.Int32 // download route only; changing it must not restart the tunnel
+	change    sync.Mutex
+	cfg       *coreapi.EasyTierConfig
+	cancel    context.CancelFunc
+	done      chan struct{}
 
 	mu     sync.RWMutex
 	status coreapi.EasyTierStatus
@@ -49,6 +51,9 @@ func NewExternal(home string) *External {
 	}
 	return e
 }
+
+// SetMixedPort supplies the local HTTP proxy for fetching the pinned release.
+func (e *External) SetMixedPort(port int) { e.mixedPort.Store(int32(port)) }
 
 func (e *External) clearConfig() error {
 	if e.home == "" {
@@ -199,8 +204,10 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 	// -m selects the local management instance, not the network name or
 	// hostname. Pass the matching -n to *every* query, including on restart.
 	instance := "mygo-" + rand.Text()
-	cmd := exec.CommandContext(ctx, corePath, "-c", configPath, "-r", cfg.RPCPortal, "-m", instance)
-	hideExternal(cmd)
+	cmd, err := externalCommand(ctx, corePath, "-c", configPath, "-r", cfg.RPCPortal, "-m", instance)
+	if err != nil {
+		return err
+	}
 	cmd.WaitDelay = 2 * time.Second
 	r, w := io.Pipe()
 	cmd.Stdout, cmd.Stderr = w, w
@@ -214,14 +221,17 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 		w.Close()
 		<-logsDone
 	}()
-	if err := cmd.Start(); err != nil {
+	release, err := startExternal(cmd)
+	if err != nil {
 		return fmt.Errorf("start easytier-core: %w", err)
 	}
+	defer release()
 	pollCtx, cancel := context.WithCancel(ctx)
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
-		e.poll(pollCtx, cliPath, cfg.RPCPortal, instance)
+		info, err := InspectConfig(cfg.ConfigTOML)
+		e.poll(pollCtx, cliPath, cfg.RPCPortal, instance, err == nil && !info.wantsIPv4())
 	}()
 	err = cmd.Wait()
 	cancel()
@@ -232,7 +242,7 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 	return nil
 }
 
-func (e *External) poll(ctx context.Context, cliPath, rpc, instance string) {
+func (e *External) poll(ctx context.Context, cliPath, rpc, instance string, noIPv4 bool) {
 	failures := 0
 	configPending := true
 	for ctx.Err() == nil {
@@ -243,6 +253,9 @@ func (e *External) poll(ctx context.Context, cliPath, rpc, instance string) {
 			return
 		}
 		if err == nil {
+			if noIPv4 && st.BackendState == "Waiting" {
+				st.BackendState, st.Error = "Running", ""
+			}
 			// A response from this generation proves the child has read -c.
 			// Don't leave its plaintext around for the lifetime of the tunnel.
 			if configPending {

@@ -268,11 +268,13 @@ func (m *mainUI) sequenceEditor(profile, group string) {
 		m.button("delete", locales.CommonDelete, icTrash2, "danger").OnClick(func() { commit(true) })
 		ui.Spacer()
 		m.button("cancel", locales.CommonCancel, nil, "ghost").OnClick(func() { m.navigate("groups") })
-		m.button("save", locales.CommonSave, nil, "primary").OnClick(func() {
+		m.button("save", locales.CommonSave, nil, "primary").Disabled(func() bool {
+			return enabled.Get() && len(order.Get()) == 0
+		}).OnClick(func() {
 			r.Enabled, r.CloseOnSwitch = enabled.Peek(), closeOld.Peek()
 			r.TestURL, r.Order = strings.TrimSpace(address.Peek()), slices.Clone(order.Peek())
 			u, err := url.Parse(r.TestURL)
-			valid := r.TestURL == "" || (err == nil && u.Hostname() != "" && (u.Scheme == "https" || u.Scheme == "http"))
+			valid := r.TestURL == "" || (err == nil && u.User == nil && u.Hostname() != "" && (u.Scheme == "https" || u.Scheme == "http"))
 			for _, f := range fields {
 				n, err := strconv.Atoi(strings.TrimSpace(f.text.Peek()))
 				valid = valid && err == nil && n > 0

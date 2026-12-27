@@ -20,6 +20,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/agent"
 	"github.com/mygo-clash/mygo-clash/internal/app"
 	"github.com/mygo-clash/mygo-clash/internal/corehost"
+	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/service"
 	"github.com/mygo-clash/mygo-clash/internal/uwp"
 )
@@ -49,6 +50,8 @@ func main() {
 	if len(os.Args) > 1 {
 		var err error
 		switch os.Args[1] {
+		case "easytier-guard":
+			err = easynet.Guard(os.Args[2:])
 		case "core":
 			err = corehost.Run(os.Stdin)
 		case "version": // asked by the service of the update it takes

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,80 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 )
+
+// The Darwin supervisor re-execs the current binary, here the test binary.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "easytier-guard" {
+		if err := Guard(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-c" && filepath.Base(os.Args[0]) == "easytier-core" {
+		ln, err := net.Listen("tcp4", os.Args[4])
+		if err != nil {
+			os.Exit(1)
+		}
+		defer ln.Close()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				os.Exit(1)
+			}
+			c.Close()
+		}
+	}
+	os.Exit(m.Run())
+}
+
+func TestExternalHostCrashReleasesRPC(t *testing.T) {
+	if home := os.Getenv("MYGO_TEST_ET_CRASH_HOME"); home != "" {
+		e := NewExternal(home)
+		if err := e.Configure(&coreapi.EasyTierConfig{Enabled: true, External: true, ConfigTOML: "hostname='lab'", RPCPortal: os.Getenv("MYGO_TEST_ET_CRASH_PORT")}); err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		time.Sleep(30 * time.Second)
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, cfg := fakeExternal(t, "exit 1", "exit 1")
+	path := filepath.Join(e.home, "bin", "easytier-core")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, path); err != nil {
+		t.Fatal(err)
+	}
+	host := exec.Command(self, "-test.run=^TestExternalHostCrashReleasesRPC$")
+	host.Env = append(os.Environ(), "MYGO_TEST_ET_CRASH_HOME="+e.home, "MYGO_TEST_ET_CRASH_PORT="+cfg.RPCPortal)
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = host.Process.Kill(); _ = host.Wait() }()
+	awaitExternal(t, e, func() bool {
+		conn, err := net.DialTimeout("tcp4", cfg.RPCPortal, 100*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	})
+	if err := host.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	awaitExternal(t, e, func() bool {
+		ln, err := net.Listen("tcp4", cfg.RPCPortal)
+		if err != nil {
+			return false
+		}
+		ln.Close()
+		return true
+	})
+}
 
 func fakeExternal(t *testing.T, core, cli string) (*External, *coreapi.EasyTierConfig) {
 	t.Helper()

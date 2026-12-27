@@ -1,7 +1,14 @@
-//go:build !windows
+//go:build !windows && !darwin && !linux
 
 package easynet
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
-func hideExternal(*exec.Cmd) {}
+func externalCommand(ctx context.Context, path string, args ...string) (*exec.Cmd, error) {
+	return exec.CommandContext(ctx, path, args...), nil
+}
+
+func startExternal(cmd *exec.Cmd) (func(), error) { return func() {}, cmd.Start() }

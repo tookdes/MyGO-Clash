@@ -10,13 +10,12 @@ import (
 	"go4.org/netipx"
 )
 
-// No credentials are ever included in the display/export tree. The core
-// receives a reject placeholder and the node settings over its private API.
+// Only derived network information, never config.toml, enters the rules.
 type EasyTier struct {
-	Mode, ProxyName, Zone, Priority string
-	NativePrefix                    string
-	Routes                          []string
-	JoinSelector, MagicDNS          bool
+	Mode, Zone, Priority string
+	NativePrefix         string
+	Routes               []string
+	MagicDNS             bool
 }
 
 var ErrMeshConflict = errors.New("network routes overlap")

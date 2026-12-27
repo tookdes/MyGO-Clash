@@ -2,9 +2,8 @@ package config
 
 import (
 	"errors"
-	"fmt"
-	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
@@ -23,34 +22,13 @@ type EasyTier struct {
 }
 
 type EasyTierProfile struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	ProxyName    string `json:"proxyName"`
-	Hostname     string `json:"hostname,omitempty"`
-	NetworkName  string `json:"networkName,omitempty"`
-	IPv4         string `json:"ipv4,omitempty"`
-	ControlVia   string `json:"controlVia,omitempty"`
-	TLDDNSZone   string `json:"tldDNSZone,omitempty"`
-	DHCP         bool   `json:"dhcp"`
-	NativeTUN    bool   `json:"nativeTun,omitempty"`
-	LatencyFirst bool   `json:"latencyFirst"`
-	EnableKCP    bool   `json:"enableKCP"`
-	EnableQUIC   bool   `json:"enableQUIC"`
-	Encryption   *bool  `json:"encryption,omitempty"`
-	PrivateMode  *bool  `json:"privateMode,omitempty"`
-	MTU          int    `json:"mtu,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
 	// ConfigTOML is the official easytier-core configuration kept verbatim
 	// for the external-core mode.
 	ConfigTOML string `json:"configToml,omitempty"`
 	// RPCPortal overrides the core's RPC portal; empty is the default.
-	RPCPortal     string                    `json:"rpcPortal,omitempty"`
-	JoinSelector  bool                      `json:"joinSelector"`
-	Web           bool                      `json:"web"`
-	Peers         []string                  `json:"peers,omitempty"`
-	ProxyNetworks []string                  `json:"proxyNetworks,omitempty"`
-	ExitNodes     []string                  `json:"exitNodes,omitempty"`
-	Routes        []string                  `json:"routes,omitempty"`
-	Forwards      []coreapi.EasyTierForward `json:"forwards,omitempty"`
+	RPCPortal string `json:"rpcPortal,omitempty"`
 }
 
 func (et EasyTier) ActiveProfile() EasyTierProfile {
@@ -62,7 +40,7 @@ func (et EasyTier) ActiveProfile() EasyTierProfile {
 	return EasyTierProfile{}
 }
 
-func (s *Settings) normalizeRouting() error {
+func (s *Settings) normalizeRouting(previous []coreapi.Sequence) error {
 	seen := make(map[[2]string]bool)
 	for i := range s.ProxySequences {
 		r := &s.ProxySequences[i]
@@ -71,6 +49,13 @@ func (s *Settings) normalizeRouting() error {
 			return errors.New("invalid or duplicate priority group")
 		}
 		seen[key] = true
+		// Legacy empty rules must stay fail-closed until explicitly fixed
+		// or disabled. Never turn one into a normal selector during a load.
+		if r.Enabled && len(r.Order) == 0 && !slices.ContainsFunc(previous, func(old coreapi.Sequence) bool {
+			return old.Enabled && len(old.Order) == 0 && old.ProfileUID == r.ProfileUID && old.Group == r.Group
+		}) {
+			return errors.New("select at least one node before enabling priority order")
+		}
 		if r.TestURL != "" {
 			u, err := url.Parse(r.TestURL)
 			if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
@@ -125,34 +110,6 @@ func (s *Settings) normalizeRouting() error {
 			return errors.New("invalid or duplicate EasyTier profile ID")
 		}
 		ids[p.ID] = true
-		if p.ProxyName == "" {
-			p.ProxyName = "EasyTier"
-		}
-		if strings.ContainsAny(p.ProxyName, " ,\t\r\n@/:?#%") {
-			return errors.New("invalid EasyTier proxy name")
-		}
-		switch strings.ToUpper(p.ProxyName) {
-		case "REJECT", "DIRECT", "GLOBAL", "REJECT-DROP", "COMPATIBLE", "PASS", "DNS":
-			return errors.New("reserved EasyTier proxy name")
-		}
-		p.TLDDNSZone = strings.ToLower(strings.Trim(p.TLDDNSZone, " ."))
-		if p.TLDDNSZone != "" && !validHostname(p.TLDDNSZone) {
-			return errors.New("invalid EasyTier DNS suffix")
-		}
-		for _, peer := range p.Peers {
-			u, err := url.Parse(peer)
-			if err != nil || u.User != nil || u.Scheme == "" || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
-				return errors.New("invalid EasyTier peer URL or credentials in peer URL")
-			}
-		}
-		for _, list := range [][]string{p.Routes, p.ProxyNetworks} {
-			for _, raw := range list {
-				r, err := netip.ParsePrefix(raw)
-				if err != nil || !r.Addr().Is4() || r.Bits() == 0 || !r.Masked().Addr().IsGlobalUnicast() {
-					return fmt.Errorf("invalid IPv4 mesh subnet: %s", raw)
-				}
-			}
-		}
 	}
 	if e.Mode == "external" {
 		if !ids[e.Active] {

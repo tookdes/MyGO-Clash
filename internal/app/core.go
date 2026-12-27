@@ -179,7 +179,8 @@ func (a *App) inputs(st config.Settings) profiles.Inputs {
 		base.CORSOrigins = c.Controller.AllowOrigins
 		base.CORSPrivateNetwork = c.Controller.AllowPrivateNetwork
 	}
-	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st), EasyTier: a.et.routes(st.EasyTier)}
+	et, _ := a.effectiveEasyTier(st)
+	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st), EasyTier: a.et.routes(et)}
 	cur, _ := a.profiles.Current()
 	if a.dnsOverride(st, cur.UID) {
 		if m, err := yamlx.Parse([]byte(st.DNS.Config)); err == nil {
@@ -222,7 +223,8 @@ func (a *App) applyConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	mesh, err := a.et.coreConfig(st.EasyTier)
+	et, _ := a.effectiveEasyTier(st)
+	mesh, err := a.et.coreConfig(et)
 	if err != nil {
 		a.updateState(func(s *AppState) { s.ConfigError = err.Error() })
 		return err

@@ -182,7 +182,10 @@ func (g *geoStore) prepare(ctx context.Context, mode, raw string) (geoPlan, erro
 	p := planGeo(cfg)
 	// Presence of an ASN rule cannot always be deduced locally (providers,
 	// scripts). Preseed a missing built-in copy without a network request.
-	if _, known := p.need["asn"]; !known {
+	// Only an opaque (non-inline classical) provider might invoke InitASN
+	// despite no visible ASN rule. Domain and IP-only lists cannot do so.
+	_, providerMayNeedASN := p.need["asn"]
+	if !providerMayNeedASN {
 		if path := C.Path.ASN(); path != "" {
 			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 				p.need["asn"] = false
@@ -206,7 +209,7 @@ func (g *geoStore) prepare(ctx context.Context, mode, raw string) (geoPlan, erro
 		if err != nil {
 			// Never pass a known bad file to InitASN/InitGeoIP: mihomo
 			// otherwise unlinks it even for access and mmap errors.
-			if !required && f.key == "asn" && !cfg.Has("rule-providers") {
+			if !required && f.key == "asn" && !providerMayNeedASN {
 				log.Warnln("[Geo] optional %s %s: %v", f.key, path, err)
 				continue
 			}

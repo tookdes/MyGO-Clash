@@ -29,16 +29,18 @@ func (p *sequenceProvider) Touch()             {}
 
 type sequenceFake struct {
 	C.Proxy
-	name              string
+	name, addr        string
 	kind              C.AdapterType
 	down              bool
 	checks, tcp, udp  int
 	started, canceled chan struct{}
 }
 
-func (p *sequenceFake) Name() string        { return p.name }
-func (p *sequenceFake) Type() C.AdapterType { return p.kind }
-func (p *sequenceFake) SupportUDP() bool    { return true }
+func (p *sequenceFake) Name() string           { return p.name }
+func (p *sequenceFake) Type() C.AdapterType    { return p.kind }
+func (p *sequenceFake) Addr() string           { return p.addr }
+func (p *sequenceFake) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{} }
+func (p *sequenceFake) SupportUDP() bool       { return true }
 func (p *sequenceFake) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
 	p.checks++
 	if p.started != nil {

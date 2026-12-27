@@ -757,6 +757,8 @@ func (m *mainUI) noticeAction(action string) (string, func()) {
 		return locales.ServiceInstall(), func() { go a.installServiceForTun() }
 	case "relaunch":
 		return locales.ActionRelaunch(), func() { go mygo.App.Relaunch() }
+	case "open-advanced":
+		return locales.CommonOpen(), func() { m.goTo("settings", "advanced") }
 	case "open-sync":
 		return locales.CommonOpen(), func() { m.goTo("settings", "sync") }
 	}

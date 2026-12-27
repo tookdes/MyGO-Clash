@@ -762,6 +762,10 @@ var (
 
 // Normalize fixes what can be fixed and returns an error for the rest.
 func (s *Settings) Normalize() error {
+	return s.normalize(nil)
+}
+
+func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	d := Defaults()
 	var errs []error
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
@@ -924,7 +928,7 @@ func (s *Settings) Normalize() error {
 		s.Logs.MaxFiles = d.Logs.MaxFiles
 	}
 
-	if err := s.normalizeRouting(); err != nil {
+	if err := s.normalizeRouting(previous); err != nil {
 		return err
 	}
 	ts := &s.Tailscale
@@ -1155,7 +1159,7 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 			return nil, fmt.Errorf("protect EasyTier profiles: %w", err)
 		}
 	}
-	_ = disk.Normalize() // keep what a newer or hand-edited file has; fix the rest
+	_ = disk.normalize(disk.ProxySequences) // keep what a newer or hand-edited file has; fix the rest
 	s.cur = disk.Settings
 	return s, nil
 }
@@ -1175,7 +1179,7 @@ func (s *Store) Update(fn func(*Settings)) (old, cur Settings, err error) {
 	old = s.cur.Clone()
 	next := s.cur.Clone()
 	fn(&next)
-	if err := next.Normalize(); err != nil {
+	if err := next.normalize(old.ProxySequences); err != nil {
 		return old, old, err
 	}
 	if err := s.save(next); err != nil {
