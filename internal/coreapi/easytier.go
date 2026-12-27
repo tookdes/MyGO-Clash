@@ -3,8 +3,11 @@ package coreapi
 // EasyTierConfig is passed to the core in memory only.
 type EasyTierConfig struct {
 	Enabled       bool              `json:"enabled"`
-	ID            string            `json:"id"`
-	ProxyName     string            `json:"proxyName"`
+	// External selects the external-core backend: the official
+	// easytier-core process, instead of the embedded WASM host.
+	External   bool              `json:"external"`
+	ID         string            `json:"id"`
+	ProxyName  string            `json:"proxyName"`
 	NetworkName   string            `json:"networkName"`
 	NetworkSecret string            `json:"networkSecret,omitempty"`
 	Hostname      string            `json:"hostname,omitempty"`

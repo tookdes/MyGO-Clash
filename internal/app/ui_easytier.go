@@ -283,7 +283,10 @@ func (m *mainUI) etEditor() {
 			m.field(m.T("et.configToml"), m.T("et.configTomlHint"), "", func() {
 				ui.TextArea(toml).Key("configToml").Style(style.Font("ui-monospace"), style.Height(180)).OnChange(func() { p.ConfigTOML = toml.Peek() })
 			})
-			m.etText(m.T("et.rpcPortal"), &p.RPCPortal)
+			rpc := ui.NewSignal(p.RPCPortal)
+			m.field(m.T("et.rpcPortal"), m.T("et.rpcPortalHint"), "", func() {
+				ui.TextInput(rpc).Key("rpcPortal").OnChange(func() { p.RPCPortal = strings.TrimSpace(rpc.Peek()) })
+			})
 		})
 		m.etRoutingOptions()
 	case "embedded":

@@ -355,6 +355,7 @@
  "etConfigToml": "config.toml",
  "etConfigTomlHint": "The official easytier-core config, kept verbatim: WebSocket peers, a real TUN device, encryption and every flag are preserved. The core needs the privileged service to create its TUN.",
  "etRpcPortal": "RPC portal",
+ "etRpcPortalHint": "Leave blank for the default 127.0.0.1:15888. Pick another port only if the EasyTier GUI still occupies it.",
  "etName": "Profile name",
  "etNetwork": "Network name",
  "etNodeUp": "Node up, waiting for peers",

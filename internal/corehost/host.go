@@ -24,7 +24,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -508,7 +507,7 @@ func (h *host) bindTailscale(cfg *config.Config, ts *coreapi.TailscaleConfig) {
 func (h *host) bindEasyTier(cfg *config.Config, et *coreapi.EasyTierConfig) error {
 	// External mode: run the official easytier-core binary. It makes its own
 	// TUN device, so it needs no mihomo outbound, adapter or DNS hook.
-	if et != nil && et.Enabled && strings.TrimSpace(et.ConfigTOML) != "" {
+	if et != nil && et.Enabled && et.External {
 		_ = h.et.Configure(nil)
 		if h.unregET != nil {
 			h.unregET()

@@ -52,10 +52,13 @@ func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig
 	}
 	switch e.Mode {
 	case "external":
+		if strings.TrimSpace(p.ConfigTOML) == "" {
+			return nil, errors.New("external EasyTier profile needs a config.toml")
+		}
 		// The official config.toml goes through verbatim; the external core
 		// runs it and creates its own TUN.
 		return &coreapi.EasyTierConfig{
-			Enabled: true, ID: p.ID, Hostname: p.Hostname,
+			Enabled: true, External: true, ID: p.ID, Hostname: p.Hostname,
 			ConfigTOML: p.ConfigTOML, RPCPortal: p.RPCPortal,
 		}, nil
 	case "embedded":

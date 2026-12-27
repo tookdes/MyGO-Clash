@@ -355,6 +355,7 @@
  "etConfigToml": "config.toml",
  "etConfigTomlHint": "官方 easytier-core 配置原文，wss 节点、真实 TUN、加密等全部保留。核心需通过特权服务才能创建 TUN。",
  "etRpcPortal": "RPC 端口",
+ "etRpcPortalHint": "留空使用默认 127.0.0.1:15888。仅当 EasyTier GUI 仍占用该端口时改填其他端口。",
  "etName": "配置档名称",
  "etNetwork": "网络名称",
  "etNodeUp": "节点已启动，等待对等节点",
