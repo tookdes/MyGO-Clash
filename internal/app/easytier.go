@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"net"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -72,10 +76,21 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 		return nil
 	}
 	out := &enhance.EasyTier{Mode: e.Mode, Priority: e.Priority, MagicDNS: e.MagicDNS, Zone: "et.net"}
-	// System and external both route through a real OS TUN made by the
-	// EasyTier client itself, so their traffic goes DIRECT and their subnets
-	// are excluded from the core's TUN.
+	if e.Mode == "external" {
+		// EasyTier's hole-punching talks to the peers' public addresses, so
+		// those must bypass the core's TUN even while the EasyTier core is
+		// still starting: otherwise its STUN and connector traffic is
+		// hijacked onto the proxy TUN, NAT mapping breaks and it can only
+		// fall back to a relay.
+		p := e.ActiveProfile()
+		out.Routes = append(out.Routes, peerPublicAddrs(p.ConfigTOML)...)
+	}
 	if st.Source != e.Mode || st.BackendState != "Running" {
+		slices.Sort(out.Routes)
+		out.Routes = slices.Compact(out.Routes)
+		if e.Mode == "external" && len(out.Routes) > 0 {
+			return out
+		}
 		return nil
 	}
 	// Keep only real, non-default IPv4 subnets: a peer advertising 0/0 or an
@@ -92,6 +107,106 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 	}
 	slices.Sort(out.Routes)
 	out.Routes = slices.Compact(out.Routes)
+	return out
+}
+
+// peerAddrCache caches the resolved public addresses of the external core's
+// peers, keyed by the config.toml they came from, so the every-5-seconds
+// watch does not re-resolve the same DNS names.
+var peerAddrCache struct {
+	sync.Mutex
+	key   string
+	addrs []string
+}
+
+// peerPublicAddrs extracts the [[peer]] URIs from an easytier-core config
+// and resolves their hosts to public IPv4 /32s for route exclusion.
+func peerPublicAddrs(toml string) []string {
+	toml = strings.TrimSpace(toml)
+	if toml == "" {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(toml))
+	key := hex.EncodeToString(sum[:])
+	peerAddrCache.Lock()
+	if peerAddrCache.key == key {
+		out := peerAddrCache.addrs
+		peerAddrCache.Unlock()
+		return out
+	}
+	peerAddrCache.Unlock()
+
+	addrs := resolvePeerAddrs(toml)
+
+	peerAddrCache.Lock()
+	peerAddrCache.key, peerAddrCache.addrs = key, addrs
+	peerAddrCache.Unlock()
+	return addrs
+}
+
+func resolvePeerAddrs(toml string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(toml, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "uri") {
+			continue
+		}
+		_, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		u, err := url.Parse(v)
+		if err != nil {
+			continue
+		}
+		host := u.Hostname()
+		if host == "" {
+			continue
+		}
+		add := func(cidr string) {
+			if !seen[cidr] {
+				seen[cidr] = true
+				out = append(out, cidr)
+			}
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
+			add(ip.String() + "/32")
+			continue
+		}
+		for _, ip := range directLookup(host) {
+			add(ip + "/32")
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// directResolver resolves names over public DNS, bypassing the core's TUN
+// and its fake-ip or DNS hijack, so peer addresses come back as their real
+// public IPs.
+var directResolver = &net.Resolver{
+	PreferGo: true,
+	Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		d := net.Dialer{Timeout: 3 * time.Second}
+		return d.DialContext(ctx, "udp", "223.5.5.5:53")
+	},
+}
+
+func directLookup(host string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := directResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ip := range ips {
+		if ip4 := ip.IP.To4(); ip4 != nil {
+			out = append(out, ip4.String())
+		}
+	}
 	return out
 }
 
