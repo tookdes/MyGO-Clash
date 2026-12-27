@@ -39,21 +39,14 @@ func TestMeshPrivateAddressGuard(t *testing.T) {
 	if s.EasyTier.Mode != "off" {
 		t.Fatal("EasyTier must be opt-in")
 	}
+	// The embedded WASM node is gone: an old embedded mode is turned off.
 	s.EasyTier.Mode = "embedded"
 	s.EasyTier.Active = "test"
 	s.EasyTier.Profiles = []EasyTierProfile{{ID: "test", NetworkName: "demo", NativeTUN: true}}
-	for _, ip := range []string{"", "10.0.0.1", "192.168.2.1/0", "1.1.1.2/24", "192.168.1.0/24"} {
-		s.EasyTier.Profiles[0].IPv4 = ip
-		if s.Normalize() == nil {
-			t.Fatal(ip)
-		}
-	}
-	s.EasyTier.Profiles[0].IPv4 = "10.22.5.4/24"
 	if err := s.Normalize(); err != nil {
 		t.Fatal(err)
 	}
-	s.EasyTier.Profiles[0].Peers = []string{"tcp://user:credential@example.invalid:11010"}
-	if s.Normalize() == nil {
-		t.Fatal("peer URL contains credentials")
+	if s.EasyTier.Mode != "off" {
+		t.Fatalf("embedded mode was not turned off: %q", s.EasyTier.Mode)
 	}
 }

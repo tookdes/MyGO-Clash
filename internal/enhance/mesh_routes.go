@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -106,34 +105,18 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 				}
 			}
 		}
-		if t.Mode == "embedded" && e.Mode == "embedded" && t.ProxyName == e.ProxyName {
-			return nil, errors.New("EasyTier and Tailscale must use distinct proxy names")
-		}
 		if notes := applyTailnet(cfg, *t, ts); len(notes) > 0 {
 			return nil, errors.New(notes[0].Message)
 		}
 	}
+	// EasyTier runs its own OS TUN, so its traffic goes DIRECT.
 	target := "DIRECT"
-	if e.Mode == "embedded" {
-		target = e.ProxyName
-		proxies, groups := ProxyNames(cfg)
-		if target == "" || slices.Contains(proxies, target) || slices.Contains(groups, target) {
-			return nil, fmt.Errorf("EasyTier proxy name %q is unavailable", target)
-		}
-		cfg.Set("proxies", append(cfg.Slice("proxies"), yamlx.MapOf("name", target, "type", "reject")))
-		if e.JoinSelector {
-			joinFirstSelector(cfg, target)
-		}
-	}
 	var rules []any
 	if e.MagicDNS {
 		rules = append(rules, "DOMAIN-SUFFIX,"+e.Zone+","+target)
 		if d := cfg.Map("dns"); d != nil {
 			key := "+." + e.Zone
 			ns := "system"
-			if e.Mode == "embedded" {
-				ns = "easytier://" + e.ProxyName
-			}
 			pol := d.EnsureMap("nameserver-policy")
 			if pol.Has(key) && pol.String(key) != ns {
 				return nil, fmt.Errorf("%w: DNS policy %s", ErrMeshConflict, key)
@@ -146,26 +129,10 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	}
 	tun := cfg.Map("tun")
 	active, _ := tun.Bool("enable")
-	if e.NativePrefix != "" && active {
-		addUnique(tun, "route-exclude-address", e.NativePrefix)
-	}
 	for _, s := range et {
 		rules = append(rules, "IP-CIDR,"+s+","+target+",no-resolve")
-		if !active {
-			continue
-		}
-		if e.Mode == "system" {
+		if active {
 			addUnique(tun, "route-exclude-address", s)
-			continue
-		}
-		addr, _ := netip.ParsePrefix(s)
-		for _, raw := range tun.Slice("route-exclude-address") {
-			if e.NativePrefix != "" && raw == e.NativePrefix {
-				continue
-			}
-			if block, err := netip.ParsePrefix(fmt.Sprint(raw)); err == nil && block.Overlaps(addr) {
-				return nil, fmt.Errorf("%w: EasyTier %s / TUN exclusion %s", ErrMeshConflict, s, block)
-			}
 		}
 	}
 	ApplySeq(cfg, "rules", SeqPatch{Prepend: rules})

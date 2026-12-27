@@ -102,9 +102,12 @@ func (s *Settings) normalizeRouting() error {
 	}
 	e := &s.EasyTier
 	switch e.Mode {
-	case "":
+	case "", "embedded":
+		// The embedded WASM node is gone; an old profile cannot be carried
+		// over to the external core (different config format), so it is
+		// turned off and the user re-imports a config.toml as External.
 		e.Mode = "off"
-	case "off", "embedded", "system", "external":
+	case "off", "system", "external":
 	default:
 		return errors.New("invalid EasyTier mode")
 	}
@@ -149,24 +152,6 @@ func (s *Settings) normalizeRouting() error {
 					return fmt.Errorf("invalid IPv4 mesh subnet: %s", raw)
 				}
 			}
-		}
-	}
-	if e.Mode == "embedded" {
-		if !ids[e.Active] {
-			return errors.New("select an EasyTier network profile")
-		}
-		p := e.ActiveProfile()
-		if p.NativeTUN {
-			net, err := netip.ParsePrefix(p.IPv4)
-			if err != nil || p.Web || p.DHCP || !net.Addr().Is4() || !net.Addr().IsPrivate() || net.Bits() < 16 || net.Bits() > 30 || net.Addr() == net.Masked().Addr() {
-				return errors.New("EasyTier native TUN requires a fixed private IPv4 address with a /16 to /30 prefix")
-			}
-			if len(p.Forwards) != 0 || len(p.ProxyNetworks) != 0 || len(p.ExitNodes) != 0 {
-				return errors.New("use a dedicated EasyTier profile without exit nodes, advertised networks or port forwards for native TUN")
-			}
-		}
-		if !p.Web && strings.TrimSpace(p.NetworkName) == "" {
-			return errors.New("missing EasyTier network name")
 		}
 	}
 	if e.Mode == "external" {
