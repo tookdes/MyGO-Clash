@@ -25,7 +25,7 @@ type vizState struct {
 	acc    map[string]float32
 	spin   float32
 	pulse  float32
-	sumOut map[string]float32 // eased rates of the exits
+	sumOut map[string]float32 // animation only: exit lane widths, never labels
 }
 
 type flowPart struct {
@@ -215,13 +215,12 @@ func (m *mainUI) flowView(conns any) {
 		v.pulse = max(0, v.pulse-dt*6)
 	}
 
-	var loop *ui.FrameLoop
-	startLoop := func() {
-		if loop != nil {
-			loop.Start()
+	ui.Watch(func() bool { return m.moving() && len(data.Get().srcs) > 0 }, func(on, _ bool) {
+		if !on {
 			return
 		}
-		loop = ui.OnFrame(func(f ui.Frame) bool {
+		// The watch disposes its frame loop on pause. Create a fresh one on resume.
+		ui.OnFrame(func(f ui.Frame) bool {
 			active := ui.Untrack(func() bool {
 				return m.moving() && len(data.Get().srcs) > 0
 			})
@@ -232,14 +231,17 @@ func (m *mainUI) flowView(conns any) {
 			box.Repaint()
 			return true
 		})
-	}
-	ui.Watch(func() bool { return m.moving() && len(data.Get().srcs) > 0 }, func(on, _ bool) {
-		if on {
-			startLoop()
-		}
 	})
 	ui.Effect(func() {
-		v.prune(data.Get())
+		d := data.Get()
+		v.prune(d)
+		// New lanes and paused drawings have no previous frame to ease from.
+		moving := m.moving()
+		for _, e := range d.exits {
+			if _, ok := v.sumOut[e]; !moving || !ok {
+				v.sumOut[e] = float32(d.outs[e])
+			}
+		}
 		_ = c.Theme()
 		box.Repaint()
 	})
@@ -376,7 +378,7 @@ func (m *mainUI) flowView(conns any) {
 			el := pt.ShapeText(fit(e, 12.5, r.X+r.W-rx-20), style.Of(style.FontSize(12.5), style.FontWeight(600)), 0)
 			pt.Text(el, rx+14, y-16, textCol)
 			if !strings.HasPrefix(e, "REJECT") {
-				rl := pt.ShapeText(fmtRate(int64(v.sumOut[e])), style.Of(style.FontSize(11), style.FontFeatures("tnum")), 0)
+				rl := pt.ShapeText(fmtRate(d.outs[e]), style.Of(style.FontSize(11), style.FontFeatures("tnum")), 0)
 				pt.Text(rl, rx+14, y+1, mutedCol)
 			}
 		}

@@ -2,6 +2,10 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.4
+
+- 修复连接流量图在减少动画或窗口失焦时，右侧节点速度停在 0 B/s 或旧值的问题。速度数字现在直接显示实时采样值，动画暂停时连线粗细也会随流量更新。/ Fixes exit speeds getting stuck at 0 B/s or stale values in the connection flow view. Labels now show live samples, and lane widths update even when motion is reduced or paused in the background.
+
 ## 1.2.5-test.3
 
 - 修复 EasyTier 对端和组网域名在 Fake-IP 白名单、规则模式下解析错误的问题。对端地址分开刷新，短暂的 DNS 故障不再清空其他可用地址。/ Fixes mesh DNS in Fake-IP whitelist and rule modes. Peer addresses refresh independently and survive transient DNS failures.
