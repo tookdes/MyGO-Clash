@@ -27,6 +27,9 @@ func (l ServiceLauncher) Start(ctx context.Context, boot coreapi.Bootstrap) (Pro
 	if err != nil {
 		return nil, err
 	}
+	if !st.CoreRunning || st.CorePID <= 0 {
+		return nil, errors.New("service has no running core")
+	}
 	p := &serviceProc{client: l.Client, pid: st.CorePID, done: make(chan struct{})}
 	go p.watch()
 	return p, nil
@@ -101,7 +104,7 @@ func (p *serviceProc) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	p.stopping = true
 	p.mu.Unlock()
-	err := p.client.StopCore(ctx)
+	err := p.client.StopCore(ctx, p.pid)
 	p.finish(nil)
 	return err
 }

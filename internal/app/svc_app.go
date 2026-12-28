@@ -240,6 +240,16 @@ func (s SettingsService) Patch(ctx context.Context, patch map[string]any) (confi
 	if err != nil {
 		return config.Settings{}, err
 	}
+	if tun, ok := patch["tun"].(map[string]any); ok && tun["enabled"] == true && s.a.retryMissingTun() {
+		// Don't disable an existing system proxy until the explicit retry
+		// from the takeover dial has actually brought TUN back.
+		if err := s.a.applyConfig(ctx); err != nil {
+			return s.a.settings.Get(), err
+		}
+		if !s.a.snapshot().Tun {
+			return s.a.settings.Get(), errTunUnavailable
+		}
+	}
 	return s.a.changeSettings(from(ctx, "window"), data)
 }
 
@@ -284,11 +294,19 @@ func (s System) UninstallService(ctx context.Context) error {
 	if err := s.a.waitReady(ctx); err != nil {
 		return err
 	}
-	if s.a.core.State().Mode == "service" {
+	s.a.startMu.Lock()
+	defer s.a.startMu.Unlock()
+	if s.a.ctx.Err() != nil || ctx.Err() != nil {
+		return context.Canceled
+	}
+	inService := s.a.core.State().Mode == "service"
+	if inService {
 		s.a.core.Stop(ctx)
 	}
 	if err := service.Elevate(ctx, tr(s.a, "servicePrompt"), "service", "uninstall", "--name", s.a.slug); err != nil {
-		go s.a.startCore(context.Background())
+		if inService {
+			s.a.startCoreLocked(s.a.ctx)
+		}
 		return err
 	}
 	_, _, _ = s.a.settings.Update(func(st *config.Settings) { st.Tun.Enabled = false })
@@ -304,7 +322,7 @@ func (s System) UninstallService(ctx context.Context) error {
 	}
 	log.Printf("switch: TUN off (service uninstalled)")
 	s.a.checkService(ctx)
-	go s.a.startCore(context.Background())
+	s.a.startCoreLocked(s.a.ctx)
 	return nil
 }
 
@@ -352,11 +370,15 @@ func (s Tools) IPInfo(ctx context.Context, direct bool) (tools.IPInfo, error) {
 	if mygo.IsDev() {
 		return tools.DemoIPInfo(tools.ViewGlobal)
 	}
-	proxy := s.a.proxyURL()
 	if direct {
-		proxy = ""
+		return tools.LookupIP(ctx, "")
 	}
-	return tools.LookupIP(ctx, proxy)
+	p, ctx, cancel, err := s.a.probeContext(ctx)
+	if err != nil {
+		return tools.IPInfo{}, err
+	}
+	defer cancel()
+	return tools.LookupIP(ctx, p.proxy)
 }
 
 // ExitIP returns the address that a kind of site sees through the proxy:
@@ -367,7 +389,12 @@ func (s Tools) ExitIP(ctx context.Context, view string) (tools.IPInfo, error) {
 	if mygo.IsDev() {
 		return tools.DemoIPInfo(view)
 	}
-	return tools.ExitIP(ctx, s.a.proxyURL(), view)
+	p, ctx, cancel, err := s.a.probeContext(ctx)
+	if err != nil {
+		return tools.IPInfo{}, err
+	}
+	defer cancel()
+	return tools.ExitIP(ctx, p.proxy, view)
 }
 
 // IPQuality tells whether the address is a home, data center or mobile
@@ -378,7 +405,12 @@ func (s Tools) IPQuality(ctx context.Context, ip string) (tools.IPQuality, error
 	if mygo.IsDev() {
 		return tools.DemoIPQuality(ip), nil
 	}
-	return tools.IPQualityOf(ctx, s.a.proxyURL(), ip)
+	p, ctx, cancel, err := s.a.probeContext(ctx)
+	if err != nil {
+		return tools.IPQuality{}, err
+	}
+	defer cancel()
+	return tools.IPQualityOf(ctx, p.proxy, ip)
 }
 
 // Sites returns the sites the home page tests.
@@ -443,9 +475,12 @@ func (s Tools) ResetSites(ctx context.Context) ([]tools.Site, error) {
 // TestSites tests sites through the proxy, sending each result as it
 // arrives.
 func (s Tools) TestSites(ctx context.Context, sites []tools.Site, ch *mygo.Channel[tools.SiteResult]) error {
-	ctx, cancel := context.WithCancel(ctx)
+	p, ctx, cancel, err := s.a.probeContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer cancel()
-	s.a.testSites(ctx, sites, func(r tools.SiteResult) {
+	testSites(ctx, p.proxy, sites, func(r tools.SiteResult) {
 		if ch.Send(r) != nil {
 			cancel() // the page stopped listening
 		}
@@ -459,18 +494,24 @@ const siteTestSlots = 24
 // testSites measures sites through the proxy, siteTestSlots at a time, and
 // calls emit with each result as it arrives; the default sites when none
 // are given.
-func (a *App) testSites(ctx context.Context, sites []tools.Site, emit func(tools.SiteResult)) {
+func testSites(ctx context.Context, proxy string, sites []tools.Site, emit func(tools.SiteResult)) {
+	if proxy == "" || ctx.Err() != nil {
+		return
+	}
 	if len(sites) == 0 {
 		sites = tools.DefaultSites
 	}
-	proxy := a.proxyURL()
 	results := make(chan tools.SiteResult, len(sites))
 	// A few dozen at a time: all at once, the requests would queue behind
 	// each other on the proxy and every delay would read longer.
 	slots := make(chan struct{}, siteTestSlots)
 	for _, site := range sites {
 		go func() {
-			slots <- struct{}{}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-slots }()
 			results <- tools.TestSite(ctx, proxy, site)
 		}()
@@ -478,6 +519,9 @@ func (a *App) testSites(ctx context.Context, sites []tools.Site, emit func(tools
 	for range sites {
 		select {
 		case r := <-results:
+			if ctx.Err() != nil {
+				return
+			}
 			emit(r)
 		case <-ctx.Done():
 			return
@@ -498,21 +542,29 @@ func (s Tools) UnlockCatalog() []tools.Unlock { return tools.UnlockCatalog() }
 // CheckUnlock checks services through the proxy, sending each result as it
 // arrives.
 func (s Tools) CheckUnlock(ctx context.Context, ids []string, ch *mygo.Channel[tools.Unlock]) error {
-	tools.CheckUnlock(ctx, s.a.proxyURL(), ids, s.a.routeOf, func(u tools.Unlock) { _ = ch.Send(u) })
+	p, ctx, cancel, err := s.a.probeContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	tools.CheckUnlock(ctx, p.proxy, ids, p.routeOf, func(u tools.Unlock) {
+		if ctx.Err() == nil {
+			_ = ch.Send(u)
+		}
+	})
 	return nil
 }
 
 // routeOf names the proxy the core sent connections to hosts through: the
 // last of the chain, the node itself, of the newest open connection to any
 // of them; "" when the core shows none.
-func (a *App) routeOf(hosts []string) string {
-	c := a.core.Client()
-	if c == nil || len(hosts) == 0 {
+func (p *probeSession) routeOf(hosts []string) string {
+	if p.ctx.Err() != nil || len(hosts) == 0 {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(p.ctx, 2*time.Second)
 	defer cancel()
-	snap, err := c.Connections(ctx)
+	snap, err := p.client.Connections(ctx)
 	if err != nil {
 		return ""
 	}
@@ -533,14 +585,19 @@ func (a *App) routeOf(hosts []string) string {
 // SpeedTest measures the latency and speeds through the proxy, sending
 // samples as it goes; the last has the phase "done".
 func (s Tools) SpeedTest(ctx context.Context, ch *mygo.Channel[tools.SpeedSample]) error {
-	proxy := s.a.proxyURL()
-	if proxy == "" {
-		return errors.New(tr(s.a, "noRuntime"))
+	p, ctx, stop, err := s.a.probeContext(ctx)
+	if err != nil {
+		return err
 	}
+	defer stop()
+	proxy := p.proxy
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	last := time.Time{}
 	tools.SpeedTest(ctx, proxy, func(sm tools.SpeedSample) {
+		if p.ctx.Err() != nil {
+			return
+		}
 		// Every sample would be a lot of messages; a few a second do.
 		if sm.Phase != "done" && time.Since(last) < 200*time.Millisecond && sm.Progress < 1 {
 			return

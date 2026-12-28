@@ -314,7 +314,7 @@ func (p *quickPanel) load(win *mygo.Window) {
 			p.sysOnSig.Set(p.sysOn)
 		}
 		if !p.tunSw.busy() {
-			p.tunOn = st.Tun.Enabled && state.TunAvailable
+			p.tunOn = state.Tun
 			p.tunOnSig.Set(p.tunOn)
 		}
 		p.profiles, p.profile = pv, state.ProfileName
@@ -397,10 +397,12 @@ func (p *quickPanel) live(win *mygo.Window) {
 }
 
 func (p *quickPanel) refreshGroups(ctx context.Context, win *mygo.Window) {
-	if p.a.core.Client() == nil {
+	session, rctx, stop, err := p.a.probeContext(ctx)
+	if err != nil {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	rctx, cancel := context.WithTimeout(rctx, 3*time.Second)
 	defer cancel()
 	v, err := Proxies{p.a}.choiceView(rctx)
 	if err != nil {
@@ -416,6 +418,9 @@ func (p *quickPanel) refreshGroups(ctx context.Context, win *mygo.Window) {
 		}
 	}
 	win.Update(func() {
+		if session.ctx.Err() != nil {
+			return
+		}
 		p.ensure()
 		p.groups = groups
 		if !slices.ContainsFunc(groups, func(g ProxyGroup) bool { return g.Name == p.group }) {

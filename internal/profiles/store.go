@@ -661,16 +661,32 @@ func (m *Manager) Reorder(uids []string) error {
 
 // SetCurrent makes a profile current.
 func (m *Manager) SetCurrent(uid string) error {
+	return m.setCurrent(uid, true)
+}
+
+// SetCurrentForApply is for a caller that will apply synchronously. Still
+// refresh observers and sync, but do not enqueue another asynchronous apply.
+func (m *Manager) SetCurrentForApply(uid string) error {
+	return m.setCurrent(uid, false)
+}
+
+func (m *Manager) setCurrent(uid string, schedule bool) error {
 	m.mu.Lock()
 	i := m.find(uid)
 	if i < 0 || !m.index.Items[i].IsProfile() {
 		m.mu.Unlock()
 		return ErrNotFound
 	}
+	prev := m.index.Current
 	m.index.Current = uid
 	err := m.saveIndex()
+	if err != nil {
+		m.index.Current = prev
+	}
 	m.mu.Unlock()
-	m.changed(uid, true)
+	if err == nil {
+		m.changed(uid, schedule)
+	}
 	return err
 }
 

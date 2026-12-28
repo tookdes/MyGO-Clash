@@ -98,6 +98,7 @@ type ApplyRequest struct {
 // ApplyResponse reports how applying went.
 type ApplyResponse struct {
 	MixedPort  int      `json:"mixedPort"`
+	TunEnabled *bool    `json:"tunEnabled,omitempty"` // nil on older services; read /configs instead
 	ConfigHash string   `json:"configHash"`
 	Warnings   []string `json:"warnings,omitempty"`
 }

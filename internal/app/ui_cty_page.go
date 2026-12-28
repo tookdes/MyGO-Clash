@@ -90,12 +90,18 @@ func (m *mainUI) connectivityView() {
 		if key == s.exitAt || !key.ready || a == nil {
 			return
 		}
+		p, win := a.probe(), m.window()
+		if p == nil || win == nil {
+			return
+		}
 		s.exitAt = key
-		win := m.window()
 		go func() {
-			v, err := (Proxies{a}).View(context.Background())
+			v, err := (Proxies{a}).View(p.ctx)
 			if err == nil {
 				win.Update(func() {
+					if p.ctx.Err() != nil || s.exitAt != key {
+						return
+					}
 					s.exit = exitNode(v, key.mode)
 					if key.mode == "direct" {
 						s.exit = "DIRECT"
@@ -117,10 +123,8 @@ func (m *mainUI) connectivityView() {
 		cfg := m.settingsRead()
 		return homeKey{m.runtimeSig.Get(), m.selectionSig.Get(), st.Core.Status == coremgr.StatusRunning, cfg.Clash.Mode}
 	}, updateExit)
-	ui.Watch(runningFn, func(running, _ bool) {
-		if running {
-			m.ctyStart(true)
-		}
+	ui.Watch(func() uint64 { return m.stateRead().Core.Session }, func(_, _ uint64) {
+		m.ctyStart(runningFn())
 	})
 
 	busyFn := func() bool {
@@ -1854,19 +1858,22 @@ func (m *mainUI) exitDetail(running any) {
 
 func (m *mainUI) startSpeed() {
 	s, a := m.cty.ensure(), m.a
-	proxy := a.proxyURL()
-	if proxy == "" {
+	p := a.probe()
+	if p == nil {
 		m.notice(Notice{Level: "error", Message: locales.SpeedFailed(), Detail: tr(a, "noRuntime")})
 		return
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(p.ctx, 45*time.Second)
 	s.speedBusy, s.speedStop = true, cancel
 	s.bumpSpeed()
 	via, win := s.exit, m.window()
 	last := time.Time{}
 	go func() {
 		defer cancel()
-		tools.SpeedTest(ctx, proxy, func(sm tools.SpeedSample) {
+		tools.SpeedTest(ctx, p.proxy, func(sm tools.SpeedSample) {
+			if p.ctx.Err() != nil {
+				return
+			}
 			// Every sample would be a lot of frames; a few a second do.
 			if sm.Phase != "done" && time.Since(last) < 100*time.Millisecond && sm.Progress < 1 {
 				return
@@ -1877,6 +1884,9 @@ func (m *mainUI) startSpeed() {
 				a.saveUICache(func(c *uiCache) { c.Speed = r })
 			}
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				s.speed = r
 				s.bumpSpeed()
 			})
@@ -1885,6 +1895,9 @@ func (m *mainUI) startSpeed() {
 			m.notice(Notice{Level: "error", Message: locales.SpeedFailed(), Detail: ctx.Err().Error()})
 		}
 		win.Update(func() {
+			if p.ctx.Err() != nil {
+				return
+			}
 			s.speedBusy, s.speedStop = false, nil
 			s.bumpSpeed()
 		})

@@ -4,6 +4,10 @@ The section of each version is what the app's update window shows.
 
 ## 1.2.5-test.2
 
+- 修复 macOS 上 EasyTier 更新子网时触发 Clash TUN 重建的问题。TUN 启动失败时提示错误，保留已正常监听的混合代理。/ EasyTier subnet updates no longer recreate the Clash TUN on macOS. A TUN startup failure is reported without disabling a working mixed proxy.
+- 内核加载配置、确认混合端口和 TUN 状态、恢复节点选择后才开始自检。首页不再自动测试全部站点。/ Checks now wait for configuration, mixed-port and TUN verification, and selection restoration. The home page no longer tests the entire site list.
+- 合并连续的重启请求，重启或切换配置档时取消旧检测，避免旧任务误停新内核或覆盖新结果。/ Repeated restart clicks are coalesced. Restarting or switching profiles cancels stale checks, and old tasks cannot overwrite fresh results or stop a replacement core.
+- 减少组网状态未变时的重复加载；混合端口或 TUN 启动失败时不再继续启动外部 EasyTier。/ Avoids redundant reloads when mesh routes are unchanged and defers external EasyTier startup when the mixed listener or TUN fails.
 - EasyTier 现支持读取系统客户端状态，或导入官方 config.toml 运行独立核心；已移除内置 WASM 节点及其端口转发界面。/ EasyTier now monitors the system client or runs the official standalone core from an imported config.toml. The embedded WASM node and its port-forwarding editor have been removed.
 - 修复 Windows 运行库缺失，补齐 Linux 下载，校验下载包并在宿主退出时回收核心。使用特权服务请手动更新至协议 6。/ Restores Windows runtime libraries, adds Linux downloads, verifies archives and stops the core when its host exits. Privileged service users should update manually to revision 6.
 - 修复 EasyTier 直连和延迟显示、子网绕过及异常路由导致的配置加载失败。导入的配置在本机加密保存。/ Fixes EasyTier link and latency reporting, subnet bypass and configuration failures from invalid routes. Imported configurations are encrypted on the device.

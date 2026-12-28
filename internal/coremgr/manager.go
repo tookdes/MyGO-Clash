@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +32,7 @@ type State struct {
 	Privileged  bool      `json:"privileged"`
 	StartedAt   time.Time `json:"startedAt,omitzero"`
 	Features    int       `json:"features"`
+	Session     uint64    `json:"-"` // local readiness epoch, including in-process switches
 	Restarts    int       `json:"restarts"`
 }
 
@@ -60,20 +60,25 @@ type Manager struct {
 	Bootstrap func(mode string) coreapi.Bootstrap
 	// OnState is called on the changes of the core's state.
 	OnState func(State)
-	// OnReady is called each time a core is up, before it gets a
-	// configuration from Apply, so that the app can apply one.
+	// Only configuration and supervision use Control before the first
+	// successful apply. Client is reserved for a usable data plane.
 	OnReady func(ctx context.Context, c *coreapi.Client)
 
-	mu       sync.Mutex
-	launcher Launcher
-	proc     Process
-	client   *coreapi.Client
-	state    State
-	wantRun  bool
-	gen      int
-	lastReq  *coreapi.ApplyRequest
-	restarts int
-	cancel   context.CancelFunc
+	lifecycle sync.Mutex // stop, launch and supervisor recovery use one lane
+	events    sync.Mutex // publish transitions in commit order, outside mu
+	mu        sync.Mutex
+	checks    context.Context
+	endChecks context.CancelFunc
+	launcher  Launcher
+	proc      Process
+	client    *coreapi.Client
+	state     State
+	wantRun   bool
+	gen       int
+	session   uint64
+	lastReq   *coreapi.ApplyRequest
+	restarts  int
+	cancel    context.CancelFunc
 }
 
 // State returns the core's state.
@@ -83,11 +88,94 @@ func (m *Manager) State() State {
 	return m.state
 }
 
+// Control is available as soon as health answers, including after an
+// apply failure so the user can fix the profile without a process restart.
+func (m *Manager) Control() *coreapi.Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.wantRun {
+		return nil
+	}
+	return m.client
+}
+
+// Checks binds a probe to the exact ready instance, not its reusable socket.
+func (m *Manager) Checks() (context.Context, *coreapi.Client) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.checks == nil {
+		return nil, nil
+	}
+	return m.checks, m.client
+}
+
+// BeginSwitch suspends business calls while the same process replaces the
+// active profile or listeners. Its control channel remains available.
+func (m *Manager) BeginSwitch(c *coreapi.Client) bool {
+	m.events.Lock()
+	defer m.events.Unlock()
+	m.mu.Lock()
+	if c == nil || m.client != c || !m.wantRun || m.state.Status != StatusRunning {
+		m.mu.Unlock()
+		return false
+	}
+	m.cancelChecksLocked()
+	m.state.Status = StatusStarting
+	s := m.state
+	m.mu.Unlock()
+	if m.OnState != nil {
+		m.OnState(s)
+	}
+	return true
+}
+
+// Configured publishes readiness only for the process that received the
+// configuration. A rejected initial apply is not a process crash.
+func (m *Manager) Configured(c *coreapi.Client, err error) bool {
+	m.events.Lock()
+	defer m.events.Unlock()
+	m.mu.Lock()
+	if c == nil || m.client != c || m.proc == nil || !m.wantRun {
+		m.mu.Unlock()
+		return false
+	}
+	select {
+	case <-m.proc.Done():
+		m.mu.Unlock()
+		return false
+	default:
+	}
+	if err != nil {
+		m.state.Status, m.state.Error = StatusError, "apply: "+err.Error()
+		m.cancelChecksLocked()
+	} else {
+		m.state.Status, m.state.Error = StatusRunning, ""
+		if m.checks == nil {
+			m.session++
+			m.state.Session = m.session
+			m.checks, m.endChecks = context.WithCancel(context.Background())
+		}
+	}
+	s := m.state
+	m.mu.Unlock()
+	if m.OnState != nil {
+		m.OnState(s)
+	}
+	return true
+}
+
+func (m *Manager) cancelChecksLocked() {
+	if m.endChecks != nil {
+		m.endChecks()
+	}
+	m.checks, m.endChecks = nil, nil
+}
+
 // Client returns a client of the running core, or nil.
 func (m *Manager) Client() *coreapi.Client {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state.Status != StatusRunning {
+	if m.state.Status != StatusRunning || !m.wantRun {
 		return nil
 	}
 	return m.client
@@ -105,6 +193,8 @@ func (m *Manager) Must() (*coreapi.Client, error) {
 }
 
 func (m *Manager) setState(fn func(*State)) {
+	m.events.Lock()
+	defer m.events.Unlock()
 	m.mu.Lock()
 	fn(&m.state)
 	s := m.state
@@ -117,7 +207,12 @@ func (m *Manager) setState(fn func(*State)) {
 // Start starts a core with launcher, stopping the one running, and keeps
 // it running until Stop.
 func (m *Manager) Start(ctx context.Context, launcher Launcher) error {
-	m.Stop(ctx)
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.stopLocked(ctx)
 	m.mu.Lock()
 	m.launcher = launcher
 	m.wantRun = true
@@ -127,7 +222,14 @@ func (m *Manager) Start(ctx context.Context, launcher Launcher) error {
 	sctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.mu.Unlock()
-	err := m.launch(ctx, gen)
+	launchCtx, stop := context.WithCancel(sctx)
+	detach := context.AfterFunc(ctx, stop)
+	err := m.launch(launchCtx, gen)
+	detach()
+	stop()
+	if sctx.Err() != nil {
+		return context.Canceled
+	}
 	go m.supervise(sctx, gen)
 	return err
 }
@@ -136,13 +238,14 @@ func (m *Manager) Start(ctx context.Context, launcher Launcher) error {
 func (m *Manager) launch(ctx context.Context, gen int) error {
 	m.mu.Lock()
 	launcher := m.launcher
-	if gen != m.gen || launcher == nil {
+	if gen != m.gen || launcher == nil || !m.wantRun || ctx.Err() != nil {
 		m.mu.Unlock()
 		return context.Canceled
 	}
 	m.mu.Unlock()
 	m.setState(func(s *State) {
 		s.Status, s.Mode, s.Error, s.PID = StatusStarting, launcher.Mode(), "", 0
+		s.Privileged, s.Features, s.StartedAt = false, 0, time.Time{}
 	})
 	boot := m.Bootstrap(launcher.Mode())
 	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -155,27 +258,29 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	client := coreapi.New(boot.Socket)
 	health, err := waitHealthy(sctx, client, proc)
 	if err != nil {
-		_ = proc.Stop(context.Background())
+		stopProcess(proc)
 		client.Close()
 		m.setState(func(s *State) { s.Status, s.Error = StatusError, err.Error() })
 		return err
 	}
 	m.mu.Lock()
-	if gen != m.gen {
+	if gen != m.gen || !m.wantRun || ctx.Err() != nil {
 		m.mu.Unlock()
 		client.Close()
-		_ = proc.Stop(context.Background())
+		stopProcess(proc)
 		return context.Canceled
 	}
 	if m.client != nil {
 		m.client.Close()
 	}
-	m.proc, m.client = proc, client
 	req := m.lastReq
 	m.mu.Unlock()
 
 	m.setState(func(s *State) {
-		s.Status, s.PID = StatusRunning, proc.PID()
+		// Publish the control client atomically with its privileges. An
+		// early settings change must not generate a sidecar configuration.
+		m.proc, m.client = proc, client
+		s.Status, s.PID = StatusStarting, proc.PID()
 		if s.PID == 0 {
 			s.PID = health.PID
 		}
@@ -185,21 +290,39 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	})
 	// Every new core gets a configuration: a fresh one from the app, which
 	// carries the latest state of the tailnet node, or else the last one.
-	actx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	// Allow the API's full two-minute apply budget plus listener and
+	// selection verification. Stop still cancels the whole transaction.
+	actx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	if m.OnReady != nil {
 		m.OnReady(actx, client)
-	} else if req != nil {
-		if _, err := client.Apply(actx, *req); err != nil {
-			m.setState(func(s *State) { s.Error = "apply: " + err.Error() })
+		if actx.Err() != nil && m.State().Status == StatusStarting {
+			m.Configured(client, actx.Err())
 		}
+	} else {
+		var applyErr error
+		if req == nil {
+			applyErr = errors.New("no configuration available")
+		} else {
+			_, applyErr = client.Apply(actx, *req)
+		}
+		m.Configured(client, applyErr)
 	}
 	return nil
+}
+
+func stopProcess(proc Process) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	_ = proc.Stop(ctx)
 }
 
 func waitHealthy(ctx context.Context, c *coreapi.Client, proc Process) (coreapi.Health, error) {
 	for {
 		h, err := c.Health(ctx)
+		if err == nil && proc.PID() > 0 && h.PID != proc.PID() {
+			err = fmt.Errorf("expected core PID %d, got %d", proc.PID(), h.PID)
+		}
 		if err == nil {
 			return h, nil
 		}
@@ -237,7 +360,7 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			case <-done:
 				break watch
 			case <-health.C:
-				c := m.Client()
+				c := m.Control()
 				if c == nil {
 					if proc == nil {
 						break watch // never started: retry
@@ -245,23 +368,27 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 					continue
 				}
 				hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, err := c.Health(hctx)
+				h, err := c.Health(hctx)
 				cancel()
+				if err == nil && proc != nil && proc.PID() > 0 && h.PID != proc.PID() {
+					break watch // socket now belongs to a different process
+				}
 				if err == nil {
 					failures = 0
 					continue
 				}
 				if failures++; failures >= 3 {
-					// Hung: restart it.
-					_ = proc.Stop(context.Background())
+					// Stop only after checking ownership under lifecycle.
 					break watch
 				}
 			}
 		}
 		health.Stop()
+		m.lifecycle.Lock()
 		m.mu.Lock()
-		if gen != m.gen || !m.wantRun {
+		if gen != m.gen || !m.wantRun || ctx.Err() != nil {
 			m.mu.Unlock()
+			m.lifecycle.Unlock()
 			return
 		}
 		if !m.state.StartedAt.IsZero() && time.Since(m.state.StartedAt) > 2*time.Minute {
@@ -270,28 +397,53 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 		m.restarts++
 		n := m.restarts
 		m.proc = nil
+		m.cancelChecksLocked()
+		client := m.client
+		m.client = nil
 		m.mu.Unlock()
+		if client != nil {
+			client.Close()
+		}
 		reason := "the core stopped"
 		if proc != nil && proc.Err() != nil {
 			reason = proc.Err().Error()
 		}
 		delay := min(time.Duration(1<<min(n-1, 5))*time.Second, 30*time.Second)
 		m.setState(func(s *State) {
+			s.Privileged = false
 			s.Status, s.Error, s.Restarts, s.PID = StatusError, fmt.Sprintf("%s; restarting in %s", reason, delay), n, 0
 		})
+		if proc != nil && failures >= 3 {
+			stopProcess(proc)
+		}
+		m.lifecycle.Unlock()
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(delay):
 		}
-		lctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		_ = m.launch(lctx, gen)
-		cancel()
+		m.lifecycle.Lock()
+		_ = m.launch(ctx, gen)
+		m.lifecycle.Unlock()
 	}
 }
 
 // Stop stops the core.
 func (m *Manager) Stop(ctx context.Context) {
+	// Interrupt health/configuration before waiting for the launch lane.
+	m.mu.Lock()
+	m.wantRun = false
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.cancelChecksLocked()
+	m.mu.Unlock()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	m.stopLocked(ctx)
+}
+
+func (m *Manager) stopLocked(ctx context.Context) {
 	m.mu.Lock()
 	m.wantRun = false
 	m.gen++
@@ -301,16 +453,17 @@ func (m *Manager) Stop(ctx context.Context) {
 	}
 	proc, client := m.proc, m.client
 	m.proc, m.client = nil, nil
+	m.cancelChecksLocked()
 	m.mu.Unlock()
+	if client != nil {
+		client.Close()
+	}
+	m.setState(func(s *State) { *s = State{Status: StatusStopped, Mode: s.Mode} })
 	if proc != nil {
 		sctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		_ = proc.Stop(sctx)
 		cancel()
 	}
-	if client != nil {
-		client.Close()
-	}
-	m.setState(func(s *State) { *s = State{Status: StatusStopped, Mode: s.Mode} })
 }
 
 // Restart stops the core and starts it again with the same launcher.
@@ -324,11 +477,10 @@ func (m *Manager) Restart(ctx context.Context) error {
 	return m.Start(ctx, l)
 }
 
-// Apply sends a configuration to the core and remembers it for restarts.
-func (m *Manager) Apply(ctx context.Context, req coreapi.ApplyRequest) (coreapi.ApplyResponse, error) {
-	c, err := m.Must()
-	if err != nil {
-		return coreapi.ApplyResponse{}, err
+// Apply sends a configuration only to the instance it was prepared for.
+func (m *Manager) Apply(ctx context.Context, c *coreapi.Client, req coreapi.ApplyRequest) (coreapi.ApplyResponse, error) {
+	if c == nil || c != m.Control() {
+		return coreapi.ApplyResponse{}, ErrNotRunning
 	}
 	if (len(req.Sequences) > 0 || req.EasyTier != nil) && m.State().Features < coreapi.FeatureLevel {
 		return coreapi.ApplyResponse{}, errors.New("this core does not support priority order or EasyTier; update the service first")
@@ -347,11 +499,6 @@ func (m *Manager) Apply(ctx context.Context, req coreapi.ApplyRequest) (coreapi.
 	} // app regenerates secrets on restart
 	m.lastReq = &req
 	m.mu.Unlock()
-	m.setState(func(s *State) {
-		if strings.HasPrefix(s.Error, "apply: ") {
-			s.Error = ""
-		}
-	})
 	return res, nil
 }
 

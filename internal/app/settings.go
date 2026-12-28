@@ -162,7 +162,7 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 				errs = append(errs, err)
 			}
 		case onlyMode:
-			if err := a.patchMode(ctx, cur.Clash.Mode); err != nil {
+			if err := a.patchMode(ctx); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -208,9 +208,14 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 }
 
 // patchMode switches the mode of the running core without a reload.
-func (a *App) patchMode(ctx context.Context, mode string) error {
+func (a *App) patchMode(ctx context.Context) error {
+	// A concurrent first apply may already have read the previous mode.
+	// Wait for that transaction, then converge to the most recent choice.
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	mode := a.settings.Get().Clash.Mode
 	c := a.core.Client()
-	if c == nil {
+	if c == nil || a.snapshot().Mode == mode {
 		return nil
 	}
 	if err := c.PatchGeneral(ctx, coreapi.GeneralPatch{Mode: mode}); err != nil {
@@ -218,6 +223,9 @@ func (a *App) patchMode(ctx context.Context, mode string) error {
 	}
 	if a.settings.Get().AutoCloseConnections {
 		_ = c.CloseAllConnections(ctx)
+	}
+	if a.core.Client() != c {
+		return context.Canceled
 	}
 	a.updateState(func(s *AppState) { s.Mode = mode })
 	return nil
@@ -256,11 +264,27 @@ func (a *App) setTun(source string, on bool) {
 		a.installServiceForTun()
 		return
 	}
+	if on && a.retryMissingTun() {
+		a.notifyErr("settings/network", tr(a, "applyFailed"), a.applyConfig(a.ctx))
+		return
+	}
 	_, _ = a.updateSettings(from(context.Background(), source), func(s *config.Settings) { s.Tun.Enabled = on })
+}
+
+// A checked preference is not proof that the kernel accepted the routes.
+// Explicitly turning takeover back on must retry even if the saved setting
+// is already true. Ordinary settings edits must not do that implicitly.
+func (a *App) retryMissingTun() bool {
+	s := a.snapshot()
+	return s.Ready && !s.Tun && s.Core.Privileged && a.settings.Get().Tun.Enabled
 }
 
 // toggleTun turns TUN on or off, from source.
 func (a *App) toggleTun(source string) {
+	if a.retryMissingTun() {
+		a.setTun(source, true)
+		return
+	}
 	on := !a.settings.Get().Tun.Enabled
 	if on && !a.snapshot().TunAvailable {
 		a.installServiceForTun()
@@ -274,6 +298,22 @@ func (a *App) toggleTun(source string) {
 // it then turns TUN mode on: turning TUN on without the service installs
 // it first, as Clash Verge does.
 func (a *App) installService(ctx context.Context, enableTun bool) error {
+	if err := a.installAndStartService(ctx); err != nil || !enableTun {
+		return err
+	}
+	if !a.core.State().Privileged || !a.snapshot().Ready {
+		return errors.New(tr(a, "tunNeedsService"))
+	}
+	_, err := a.updateSettings(from(ctx, "service install"), func(s *config.Settings) { s.Tun.Enabled = true })
+	return err
+}
+
+func (a *App) installAndStartService(ctx context.Context) error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	if a.ctx.Err() != nil || ctx.Err() != nil {
+		return context.Canceled
+	}
 	err := service.Elevate(ctx, tr(a, "servicePrompt"), "service", "install", "--name", a.slug, "--owner", service.CurrentOwner())
 	if err != nil {
 		return err
@@ -285,15 +325,8 @@ func (a *App) installService(ctx context.Context, enableTun bool) error {
 	if !a.checkService(ctx).Usable() {
 		return errors.New("the service was installed but did not start")
 	}
-	a.startCore(ctx)
-	if !enableTun {
-		return nil
-	}
-	if !a.snapshot().TunAvailable {
-		return errors.New(tr(a, "tunNeedsService"))
-	}
-	_, err = a.updateSettings(from(ctx, "service install"), func(s *config.Settings) { s.Tun.Enabled = true })
-	return err
+	a.startCoreLocked(a.ctx)
+	return nil
 }
 
 // installServiceForTun turns TUN on from the tray, the quick panel or a

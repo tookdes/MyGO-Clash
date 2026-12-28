@@ -487,7 +487,12 @@ func (m *mainUI) sheetBody(key string, w func() float32) {
 		scroll(func() { m.ipSheet(runningFn) })
 	case "card:test":
 		m.ctyInit()
-		m.ctyStart(ui.Untrack(runningFn))
+		c := ui.Current()
+		ui.Effect(func() {
+			if m.stateRead().Ready {
+				c.Post(func() { m.ctyStart(m.stateRead().Ready) })
+			}
+		})
 		scroll(func() { m.sitesDetail(runningFn) })
 	case "card:core":
 		scroll(func() { m.machineSheet(w, false) })
@@ -3017,10 +3022,9 @@ func (m *mainUI) ipSheet(runningFn func() bool) {
 	c := ui.Current()
 	s := &m.cty
 	ui.Effect(func() {
-		if runningFn() && !s.ipsAsked && m.coreSettled() {
+		if runningFn() && !s.ipsAsked {
 			c.Post(func() {
-				if runningFn() && !s.ipsAsked && m.coreSettled() {
-					s.ipsAsked = true
+				if runningFn() && !s.ipsAsked {
 					m.loadExitIPs()
 				}
 			})

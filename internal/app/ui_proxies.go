@@ -516,19 +516,23 @@ func (m *mainUI) loadProxies() func() {
 	})
 	fetch := func() {
 		running := m.stateRead().Core.Status == coremgr.StatusRunning
-		if !running || s.loadingSig.Peek() {
+		p := a.probe()
+		if !running || p == nil || s.loadingSig.Peek() {
 			return
 		}
 		s.loadingSig.Set(true)
 		win := m.window()
 		go func() {
-			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
+			ctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
 			defer cancel()
 			v, err := (Proxies{a}).View(ctx)
 			if win == nil {
 				return
 			}
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				s.loadingSig.Set(false)
 				if err != nil {
 					s.errSig.Set(err.Error())
@@ -854,7 +858,8 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 
 	testAll := func() {
 		g := ui.Untrack(gFn)
-		if g == nil || s.testing[g.Name] {
+		p := a.probe()
+		if p == nil || g == nil || s.testing[g.Name] {
 			return
 		}
 		s.testing[g.Name] = true
@@ -862,14 +867,17 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		group, url, members := g.Name, g.TestURL, g.All
 		win := m.window()
 		go func() {
-			res, err := (Proxies{a}).GroupDelay(context.Background(), group, url)
-			if err != nil {
+			res, err := (Proxies{a}).GroupDelay(p.ctx, group, url)
+			if err != nil && p.ctx.Err() == nil {
 				m.notice(Notice{Level: "error", Message: locales.ProxiesTestFailed(), Detail: err.Error()})
 			}
 			if win == nil {
 				return
 			}
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				delete(s.testing, group)
 				m.bumpMap(s.testingVer)
 				if err == nil {
@@ -891,7 +899,8 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 			return
 		}
 		key := g.Name + "/" + it.Name
-		if s.testing[key] {
+		p := a.probe()
+		if p == nil || s.testing[key] {
 			return
 		}
 		s.testing[key] = true
@@ -900,14 +909,17 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		win := m.window()
 		go func() {
 			// A node that does not answer gives 0, a timeout; an error is the app's.
-			d, err := (Proxies{a}).Delay(context.Background(), name, url)
-			if err != nil {
+			d, err := (Proxies{a}).Delay(p.ctx, name, url)
+			if err != nil && p.ctx.Err() == nil {
 				m.notice(Notice{Level: "error", Message: locales.ProxiesTestFailed(), Detail: err.Error()})
 			}
 			if win == nil {
 				return
 			}
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				delete(s.testing, key)
 				m.bumpMap(s.testingVer)
 				if err == nil {

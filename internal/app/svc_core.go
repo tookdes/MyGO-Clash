@@ -309,12 +309,19 @@ func (a *App) testURL(u string) (string, time.Duration) {
 
 // Delay tests the delay of a proxy, in ms; 0 when it failed.
 func (s Proxies) Delay(ctx context.Context, name, testURL string) (int, error) {
-	c, err := s.a.core.Must()
+	p, ctx, cancel, err := s.a.probeContext(ctx)
 	if err != nil {
 		return 0, err
 	}
+	defer cancel()
 	u, timeout := s.a.testURL(testURL)
-	d, err := c.ProxyDelay(ctx, name, u, timeout)
+	d, err := p.client.ProxyDelay(ctx, name, u, timeout)
+	if p.ctx.Err() != nil {
+		return 0, p.ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	if err != nil {
 		return 0, nil // a failed test is a result
 	}
@@ -323,12 +330,13 @@ func (s Proxies) Delay(ctx context.Context, name, testURL string) (int, error) {
 
 // GroupDelay tests every member of a group at once.
 func (s Proxies) GroupDelay(ctx context.Context, group, testURL string) (map[string]int, error) {
-	c, err := s.a.core.Must()
+	p, ctx, cancel, err := s.a.probeContext(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	u, timeout := s.a.testURL(testURL)
-	return c.GroupDelay(ctx, group, u, timeout)
+	return p.client.GroupDelay(ctx, group, u, timeout)
 }
 
 // UpdateProvider downloads a provider again.
@@ -342,11 +350,12 @@ func (s Proxies) UpdateProvider(ctx context.Context, name string) error {
 
 // HealthcheckProvider tests a provider's proxies.
 func (s Proxies) HealthcheckProvider(ctx context.Context, name string) error {
-	c, err := s.a.core.Must()
+	p, ctx, cancel, err := s.a.probeContext(ctx)
 	if err != nil {
 		return err
 	}
-	return c.HealthcheckProxyProvider(ctx, name)
+	defer cancel()
+	return p.client.HealthcheckProxyProvider(ctx, name)
 }
 
 // Connections is the connections page.
@@ -523,7 +532,7 @@ func (s Core) Restart(ctx context.Context) error {
 	if err := s.a.waitReady(ctx); err != nil {
 		return err
 	}
-	go s.a.startCore(context.Background())
+	s.a.requestRestart()
 	return nil
 }
 

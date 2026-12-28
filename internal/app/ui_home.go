@@ -60,7 +60,7 @@ type homePage struct {
 	ipErrSig     *ui.Signal[string]
 	ipLoading    bool
 	ipLoadingSig *ui.Signal[bool]
-	ipFor        int // the runtime it was looked up for, +1
+	ipFor        int // first runtime checked for this core/profile, +1
 
 	// Sites.
 	sites        []tools.Site
@@ -684,13 +684,21 @@ func (m *mainUI) testCard() {
 	h.ensure()
 	sitesSig := h.sitesSignal(a)
 	test := func() {
+		p := a.probe()
+		if p == nil || h.sitesBusy != 0 {
+			return
+		}
+		h.sitesTested = true
 		h.results = map[string]tools.SiteResult{}
 		h.resultsVer.Update(func(v uint64) uint64 { return v + 1 })
 		h.sitesBusy = len(h.sites)
 		h.sitesBusySig.Set(h.sitesBusy)
 		win, sites := m.window(), h.sites
-		go a.testSites(a.ctx, sites, func(r tools.SiteResult) {
+		go testSites(p.ctx, p.proxy, sites, func(r tools.SiteResult) {
 			update := func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				if h.results == nil {
 					h.results = map[string]tools.SiteResult{}
 				}
@@ -706,10 +714,15 @@ func (m *mainUI) testCard() {
 			}
 		})
 	}
-	if !h.sitesTested {
-		h.sitesTested = true
-		c.Post(test)
-	}
+	ui.Effect(func() {
+		if m.stateRead().Ready && !h.sitesTested {
+			c.Post(func() {
+				if !h.sitesTested {
+					test()
+				}
+			})
+		}
+	})
 	m.card("test", locales.HomeSites, icTimer, func() {
 		m.spinButton("retest", icRefreshCw, locales.CommonRetest, func() bool { return h.sitesBusySig.Get() > 0 }).OnClick(func() {
 			test()
@@ -899,11 +912,9 @@ func (m *mainUI) ipCard() {
 	s := &m.cty
 	m.ctyInit()
 	ui.Effect(func() {
-		running := m.stateRead().Core.Status == coremgr.StatusRunning
-		if running && !s.ipsAsked && m.coreSettled() {
+		if m.stateRead().Ready && !s.ipsAsked {
 			c.Post(func() {
-				if !s.ipsAsked && m.stateRead().Core.Status == coremgr.StatusRunning && m.coreSettled() {
-					s.ipsAsked = true
+				if !s.ipsAsked && m.stateRead().Ready {
 					m.loadExitIPs()
 				}
 			})

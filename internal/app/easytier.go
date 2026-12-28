@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ type easyTierManager struct {
 	mu             sync.RWMutex
 	profile, iface string
 	snapshot       coreapi.EasyTierStatus
+	owner          *coreapi.Client // external observations belong to one core
 }
 
 func etSecret(id string, web bool) string {
@@ -136,6 +138,13 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 			out.MagicDNS = false
 			return out
 		}
+	}
+	if runtime.GOOS == "darwin" {
+		// EasyTier installs its own more-specific OS routes. A status poll
+		// must never tear down mihomo's default routes. Only configured
+		// peer endpoints are known before the first TUN starts. Keep the
+		// empty slice non-nil even with no configured public endpoints.
+		out.TunExclusions = append([]string{}, out.Routes...)
 	}
 	if st.Source != e.Mode || st.BackendState != "Running" {
 		slices.Sort(out.Routes)
@@ -275,15 +284,20 @@ func (m *easyTierManager) routes(e config.EasyTier) *enhance.EasyTier {
 		return nil
 	}
 	m.mu.RLock()
-	st := m.snapshot
+	st, owner := m.snapshot, m.owner
 	if m.profile != e.Active || m.iface != e.Interface {
 		st = coreapi.EasyTierStatus{}
 	}
 	m.mu.RUnlock()
+	if e.Mode == "external" && owner != nil && owner != m.a.core.Control() {
+		st = coreapi.EasyTierStatus{}
+	}
 	return meshInput(e, st)
 }
 
-func (m *easyTierManager) watch(ctx context.Context) {
+// Only watch after the host has applied the initial configuration. On
+// restart its cancellation also invalidates samples waiting to be published.
+func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -293,30 +307,33 @@ func (m *easyTierManager) watch(ctx context.Context) {
 		if blocked != nil {
 			st.Source, st.Error = settings.EasyTier.Mode, blocked.Message
 		}
+		observed := true
 		switch e.Mode {
 		case "system":
 			st = easynet.SystemStatus(ctx, e.Interface)
 		case "external":
-			st = coreapi.EasyTierStatus{Source: e.Mode, BackendState: "Starting"}
-			if c := m.a.core.Client(); c != nil && m.a.core.State().Features >= coreapi.FeatureLevel {
-				job, cancel := context.WithTimeout(ctx, 3*time.Second)
-				got, err := c.EasyTierStatus(job)
-				cancel()
-				if err == nil && got.Source == e.Mode {
-					st = got
-				}
-			}
+			job, cancel := context.WithTimeout(ctx, 3*time.Second)
+			got, err := owner.EasyTierStatus(job)
+			cancel()
+			// A failed status request says nothing about OS routes. Removing
+			// and then re-adding them would recreate the Clash TUN twice.
+			observed = err == nil && got.Source == e.Mode
+			st = got
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		if reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) {
+		if observed && reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) {
 			before := m.routes(e)
 			m.mu.Lock()
-			m.profile, m.iface, m.snapshot = e.Active, e.Interface, st
+			if ctx.Err() != nil {
+				m.mu.Unlock()
+				return
+			}
+			m.profile, m.iface, m.snapshot, m.owner = e.Active, e.Interface, st, owner
 			m.mu.Unlock()
 			if after := m.routes(e); !reflect.DeepEqual(before, after) {
-				m.a.scheduleApply()
+				m.a.scheduleRoutes()
 			}
 		}
 		select {

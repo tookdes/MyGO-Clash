@@ -636,7 +636,7 @@ func (m *mainUI) homeCards() {
 func (m *mainUI) watchDash(c *ui.Context) {
 	c.Post(func() { m.loadDash(c) })
 	ui.Watch(func() homeKey {
-		ready := m.stateRead().Core.Status == coremgr.StatusRunning
+		ready := m.stateRead().Ready
 		mode := m.settingsRead().Clash.Mode
 		return homeKey{m.runtimeSig.Get(), m.selectionSig.Get(), ready, mode}
 	}, func(_, _ homeKey) {
@@ -663,18 +663,21 @@ func (m *mainUI) watchDash(c *ui.Context) {
 func (m *mainUI) loadDash(c *ui.Context) {
 	h, a := &m.home, m.a
 	h.ensure()
-	ready := m.state.Core.Status == coremgr.StatusRunning
+	ready := m.state.Ready
 	mode := m.st.Clash.Mode
 	if key := (homeKey{m.runtime, m.selection, ready, mode}); key != h.loaded && !h.viewLoading {
 		h.loaded = key
-		if ready {
+		if p := a.probe(); ready && p != nil {
 			h.viewLoading = true
 			h.viewLoadingSig.Set(true)
 			go func() {
-				ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+				ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 				defer cancel()
 				v, err := (Proxies{a}).View(ctx)
 				m.postUI(c, func() {
+					if p.ctx.Err() != nil {
+						return
+					}
 					h.viewLoading = false
 					h.viewLoadingSig.Set(false)
 					if err != nil {
@@ -691,7 +694,7 @@ func (m *mainUI) loadDash(c *ui.Context) {
 			h.viewSig.Set(ProxiesView{})
 		}
 	}
-	if h.ipFor != m.runtime+1 {
+	if ready && h.ipFor == 0 {
 		h.ipFor = m.runtime + 1
 		m.loadIP()
 	}
@@ -729,14 +732,21 @@ func (m *mainUI) loadIP() {
 	c := ui.Current()
 	h, a := &m.home, m.a
 	h.ensure()
+	p := a.probe()
+	if p == nil {
+		return
+	}
 	h.ipLoading, h.ipErr = true, ""
 	h.ipLoadingSig.Set(true)
 	h.ipErrSig.Set("")
 	go func() {
-		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+		ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
 		defer cancel()
 		info, err := (Tools{a}).IPInfo(ctx, false)
 		m.postUI(c, func() {
+			if p.ctx.Err() != nil {
+				return
+			}
 			h.ipLoading = false
 			h.ipLoadingSig.Set(false)
 			if err != nil {
@@ -1887,16 +1897,26 @@ func (m *mainUI) homeSelect(group, name string) {
 func (m *mainUI) homeTest(g *ProxyGroup, then func(res map[string]int)) {
 	h, a := &m.home, m.a
 	h.ensure()
+	p := a.probe()
+	if p == nil {
+		if then != nil {
+			then(nil)
+		}
+		return
+	}
 	h.testing = true
 	h.testingSig.Set(true)
 	group, url, members := g.Name, g.TestURL, g.All
 	win := m.window()
 	go func() {
-		res, err := (Proxies{a}).GroupDelay(context.Background(), group, url)
-		if err != nil {
+		res, err := (Proxies{a}).GroupDelay(p.ctx, group, url)
+		if err != nil && p.ctx.Err() == nil {
 			m.notice(Notice{Level: "error", Message: locales.ProxiesTestFailed(), Detail: err.Error()})
 		}
 		apply := func() {
+			if p.ctx.Err() != nil {
+				return
+			}
 			h.testing = false
 			h.testingSig.Set(false)
 			if err == nil {
@@ -1908,6 +1928,8 @@ func (m *mainUI) homeTest(g *ProxyGroup, then func(res map[string]int)) {
 				if then != nil {
 					then(res)
 				}
+			} else if then != nil {
+				then(nil)
 			}
 			h.loaded = homeKey{}
 			m.loadDash(nil)

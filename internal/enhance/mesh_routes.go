@@ -15,7 +15,10 @@ type EasyTier struct {
 	Mode, Zone, Priority string
 	NativePrefix         string
 	Routes               []string
-	MagicDNS             bool
+	// When non-nil, only these fixed routes may alter the TUN. Learned
+	// subnets still participate in conflict resolution and DIRECT rules.
+	TunExclusions []string
+	MagicDNS      bool
 }
 
 var ErrMeshConflict = errors.New("network routes overlap")
@@ -93,6 +96,25 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// On Darwin a new exclusion tears down the live utun before adding
+	// the replacement's routes. Keep this list independent of peer churn.
+	// Resolve the fixed set separately: combining it with learned CIDRs
+	// first can merge two /24s, or split a system tailnet exclusion.
+	exclusions := et
+	if e.TunExclusions != nil {
+		fixed := e
+		fixed.Routes, fixed.NativePrefix = e.TunExclusions, ""
+		var fixedTS []string
+		fixedTS, exclusions, err = MeshPrefixes(t, fixed)
+		if err != nil {
+			return nil, err
+		}
+		if t != nil && t.Mode == "system" {
+			// Both use OS routes. Their union is excluded regardless of
+			// which network wins the overlapping DIRECT rule.
+			ts = fixedTS
+		}
+	}
 	if e.Zone == "" {
 		e.Zone = "et.net"
 	}
@@ -130,7 +152,9 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	active, _ := tun.Bool("enable")
 	for _, s := range et {
 		rules = append(rules, "IP-CIDR,"+s+","+target+",no-resolve")
-		if active {
+	}
+	if active {
+		for _, s := range exclusions {
 			addUnique(tun, "route-exclude-address", s)
 		}
 	}

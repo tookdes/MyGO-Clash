@@ -80,13 +80,20 @@ func (a *App) updateService(ctx context.Context) error {
 		return err
 	}
 
+	// Do not hold the launch lane during the download. From the first stop
+	// until the new service is ready, no other launch may use the old one.
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	if a.ctx.Err() != nil || ctx.Err() != nil {
+		return context.Canceled
+	}
 	inService := a.core.State().Mode == "service"
 	if inService {
 		a.core.Stop(ctx)
 	}
 	if err := client.ApplyUpdate(ctx); err != nil {
 		if inService {
-			a.startCore(ctx)
+			a.startCoreLocked(a.ctx)
 		}
 		return err
 	}
@@ -101,7 +108,7 @@ func (a *App) updateService(ctx context.Context) error {
 	// The core moves back to the service, or to it from the app, where an
 	// outdated service had left it.
 	if a.settings.Get().CoreMode != "sidecar" {
-		a.startCore(ctx)
+		a.startCoreLocked(a.ctx)
 	}
 	return nil
 }

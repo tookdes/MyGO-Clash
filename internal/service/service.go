@@ -147,9 +147,21 @@ func (c *Client) StartCore(ctx context.Context, req StartRequest) (Status, error
 	return s, err
 }
 
-// StopCore stops the core.
-func (c *Client) StopCore(ctx context.Context) error {
-	return c.do(ctx, http.MethodPost, PathCoreStop, nil, nil)
+// StopCore addresses the process returned by StartCore, not whichever
+// process happens to occupy the service when a delayed request arrives.
+func (c *Client) StopCore(ctx context.Context, pid int) error {
+	if pid <= 0 {
+		return errors.New("missing core PID")
+	}
+	// Revision 6 services predating the PID guard ignore the query string.
+	st, err := c.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if !st.CoreRunning || st.CorePID != pid {
+		return nil
+	}
+	return c.do(ctx, http.MethodPost, fmt.Sprintf("%s?pid=%d", PathCoreStop, pid), nil, nil)
 }
 
 // ErrNotInstalled is returned by Installed when the service is not.

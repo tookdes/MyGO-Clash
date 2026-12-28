@@ -432,14 +432,22 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	// whose address did not change alone.
 	executor.ApplyConfig(cfg, true)
 	mixed := listener.GetPorts().MixedPort
+	tunEnabled := listener.GetTunConf().Enable
 	if old := h.sequences.Swap(next); old != nil {
 		old.close()
 	}
-	next.start()
-	// Wait for the actual mixed listener (including auto-assigned ports)
-	// and its proxy groups before attempting a first-run download.
-	h.etExt.SetMixedPort(mixed)
-	if err := h.bindEasyTier(req.EasyTier); err != nil {
+	// A working mixed proxy still needs its sequence workers when TUN
+	// failed. Keep the secondary TUN gated separately.
+	if mixedReady(cfg.General, mixed) {
+		next.start()
+	}
+	mesh := req.EasyTier
+	if listenersReady(cfg.General, mixed, tunEnabled) {
+		h.etExt.SetMixedPort(mixed)
+	} else {
+		mesh = nil
+	}
+	if err := h.bindEasyTier(mesh); err != nil {
 		warnings = append(warnings, "EasyTier: "+err.Error())
 	}
 	h.geo.commit(plan)
@@ -472,7 +480,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 			}
 		}()
 	}
-	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings, MixedPort: mixed})
+	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings, MixedPort: mixed, TunEnabled: &tunEnabled})
 }
 
 // bindTailscale swaps the placeholder outbound of the tailnet, a reject
@@ -501,6 +509,14 @@ func (h *host) bindTailscale(cfg *config.Config, ts *coreapi.TailscaleConfig) {
 	if h.unregDNS == nil {
 		h.unregDNS = dns.RegisterTailscaleDnsClient(name, tailnet.DNSClient{Name: name, Node: h.node})
 	}
+}
+
+func mixedReady(g *config.General, mixed int) bool {
+	return mixed > 0 && (g.MixedPort == 0 || g.MixedPort == mixed)
+}
+
+func listenersReady(g *config.General, mixed int, tun bool) bool {
+	return mixedReady(g, mixed) && g.Tun.Enable == tun
 }
 
 func validateEasyTier(et *coreapi.EasyTierConfig) error {

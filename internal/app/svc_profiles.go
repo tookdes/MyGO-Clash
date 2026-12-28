@@ -251,14 +251,21 @@ func (s Profiles) Activate(ctx context.Context, uid string) error {
 	if err := s.a.waitReady(ctx); err != nil {
 		return err
 	}
+	s.a.activateMu.Lock()
+	defer s.a.activateMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	prev, hadPrev := s.a.profiles.Current()
-	if err := s.a.profiles.SetCurrent(uid); err != nil {
+	if err := s.a.profiles.SetCurrentForApply(uid); err != nil {
 		return err
 	}
 	if err := s.a.applyConfig(ctx); err != nil {
-		if hadPrev && prev.UID != uid {
-			_ = s.a.profiles.SetCurrent(prev.UID)
-			_ = s.a.applyConfig(context.Background())
+		if cur, ok := s.a.profiles.Current(); hadPrev && prev.UID != uid && ok && cur.UID == uid {
+			if undo := s.a.profiles.SetCurrentForApply(prev.UID); undo != nil {
+				return errors.Join(err, undo)
+			}
+			return errors.Join(err, s.a.applyConfig(s.a.ctx))
 		}
 		return err
 	}
@@ -267,7 +274,6 @@ func (s Profiles) Activate(ctx context.Context, uid string) error {
 			_ = c.CloseAllConnections(ctx)
 		}
 	}
-	s.a.restoreSelections(ctx)
 	return nil
 }
 

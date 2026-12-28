@@ -30,9 +30,6 @@ var exitViews = []string{"domestic", "global", "cloudflare"}
 
 const siteRounds = 5
 
-// coreSettle is how long a core runs before the checks trust it.
-const coreSettle = 3 * time.Second
-
 type exitIP struct {
 	info    *tools.IPInfo
 	err     string
@@ -78,12 +75,11 @@ type connectivityPage struct {
 	exit   string
 	exitAt homeKey
 
-	ipsAsked      bool      // the home page asked for the addresses
-	wake          time.Time // the core start a frame is due after
-	view          int       // the tile whose details show
-	viewDir       float32   // 1: the details came from a tile further along
-	cat           string    // the category of sites shown
-	region        string    // in the region category, the country group shown
+	ipsAsked      bool    // the home page asked for the addresses
+	view          int     // the tile whose details show
+	viewDir       float32 // 1: the details came from a tile further along
+	cat           string  // the category of sites shown
+	region        string  // in the region category, the country group shown
 	regionOrder   []string
 	regionOpen    bool
 	regionPress   string    // the country row pressed
@@ -315,12 +311,23 @@ func (m *mainUI) ipQualityOf(ip string) *tools.IPQuality {
 	defer ipQualities.Unlock()
 	e := ipQualities.m[ip]
 	if e == nil || time.Since(e.at) > 10*time.Minute {
+		win, a := m.window(), m.a
+		p := a.probe()
+		if p == nil {
+			return nil
+		}
 		e = &ipQualityEntry{at: time.Now()}
 		ipQualities.m[ip] = e
-		win, a := m.window(), m.a
 		go func() {
-			q, err := (Tools{a}).IPQuality(context.Background(), ip)
+			q, err := (Tools{a}).IPQuality(p.ctx, ip)
 			ipQualities.Lock()
+			if p.ctx.Err() != nil {
+				if ipQualities.m[ip] == e {
+					delete(ipQualities.m, ip)
+				}
+				ipQualities.Unlock()
+				return
+			}
 			e.done = true
 			if err == nil {
 				e.q = &q
@@ -603,30 +610,61 @@ func (m *mainUI) moveRegion(from, to int) {
 	}
 }
 
-// ctyStart runs the quick checks, the addresses and the sites, once, as
-// they are first shown.
-// coreSettled reports whether the core has run long enough to take
-// connections: one just started may not yet, and every check through it
-// would fail. Until then it asks for a frame once it will have.
-func (m *mainUI) coreSettled() bool {
-	at := m.state.Core.StartedAt
-	if since := time.Since(at); !at.IsZero() && since < coreSettle {
-		if win := m.window(); win != nil && !m.cty.wake.Equal(at) {
-			m.cty.wake = at // one wake for this start, not one a frame
-			time.AfterFunc(coreSettle-since, func() {
-				win.Update(func() { m.ctyStart(m.state.Core.Status == coremgr.StatusRunning) })
-			})
-		}
-		return false
+// Old callbacks must not even clear the next instance's busy indicators.
+// Release those indicators on the UI thread as the old session goes away.
+func (m *mainUI) resetChecks() {
+	h := &m.home
+	h.ipFor, h.sitesTested, h.sitesBusy = 0, false, 0
+	h.ip, h.ipErr, h.ipLoading = nil, "", false
+	h.viewLoading, h.testing, h.loaded = false, false, homeKey{}
+	clear(h.results)
+	clear(h.delays)
+	if h.ipSig != nil {
+		h.ipSig.Set(nil)
+		h.ipErrSig.Set("")
+		h.ipLoadingSig.Set(false)
+		h.sitesBusySig.Set(0)
+		h.viewLoadingSig.Set(false)
+		h.testingSig.Set(false)
+		m.bumpMap(h.resultsVer)
+		m.bumpMap(h.delaysVer)
 	}
-	return true
+	m.dash.autoBusy = false
+	if m.dash.autoBusySig != nil {
+		m.dash.autoBusySig.Set(false)
+	}
+	p := &m.proxies
+	clear(p.testing)
+	clear(p.delays)
+	p.loaded = homeKey{}
+	if p.loadingSig != nil {
+		p.loadingSig.Set(false)
+	}
+	m.bumpMap(p.testingVer)
+	m.bumpMap(p.delaysVer)
+	s := &m.cty
+	if s.speedStop != nil {
+		s.speedStop()
+	}
+	s.speedBusy, s.speedStop = false, nil
+	s.started, s.ipsAsked, s.sitesBusy, s.queue = false, false, false, nil
+	s.exit, s.exitAt = "", homeKey{}
+	clear(s.checking)
+	clear(s.ips)
+	clear(s.rounds)
+	clear(s.landed)
+	s.roundsVer++
+	s.bumpRounds()
+	s.bumpIps()
+	s.bumpUnlocks()
+	s.bumpSpeed()
+	s.bumpExit()
 }
 
+// Full site rounds are opt-in by opening the page or its detail sheet.
+// The home IP card must never schedule these as a side effect of waiting.
 func (m *mainUI) ctyStart(running bool) {
-	if s := &m.cty; running && !s.started {
-		if !m.coreSettled() {
-			return
-		}
+	if s := &m.cty; running && !s.started && m.a.probe() != nil {
 		s.started = true
 		m.loadExitIPs()
 		m.testCtySites()
@@ -636,6 +674,11 @@ func (m *mainUI) ctyStart(running bool) {
 func (m *mainUI) loadExitIPs() {
 	s, a := m.cty.ensure(), m.a
 	win := m.window()
+	p := a.probe()
+	if p == nil || win == nil {
+		return
+	}
+	s.ipsAsked = true
 	for _, v := range exitViews {
 		e := s.ips[v]
 		if e == nil {
@@ -647,10 +690,13 @@ func (m *mainUI) loadExitIPs() {
 		}
 		e.loading = true
 		go func() {
-			ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+			ctx, cancel := context.WithTimeout(p.ctx, 20*time.Second)
 			defer cancel()
 			info, err := (Tools{a}).ExitIP(ctx, v)
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				e.loading = false
 				if err != nil {
 					e.err, e.info = err.Error(), nil
@@ -666,7 +712,8 @@ func (m *mainUI) loadExitIPs() {
 
 func (m *mainUI) testCtySites() {
 	s, a := m.cty.ensure(), m.a
-	if s.sitesBusy {
+	p := a.probe()
+	if s.sitesBusy || p == nil || m.window() == nil {
 		return
 	}
 	s.roundsVer++
@@ -678,7 +725,7 @@ func (m *mainUI) testCtySites() {
 	// answer in seconds and the rest follow.
 	q := &siteQueue{sites: slices.Clone(s.sites), cat: s.cat, region: s.region, favorite: favoriteSet(s.favoriteOrder)}
 	s.queue = q
-	proxy, win := a.proxyURL(), m.window()
+	proxy, win := p.proxy, m.window()
 	// A round lands in the page a few times a second, in batches, rather
 	// than a frame each: with a few dozen sites in flight a round lands every
 	// ten milliseconds or so, and each frame builds every card in view.
@@ -687,6 +734,9 @@ func (m *mainUI) testCtySites() {
 		if done := batch.take(); len(done) > 0 {
 			at := time.Now()
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				s.roundsVer++
 				for _, r := range done {
 					k := len(s.rounds[r.id])
@@ -716,10 +766,10 @@ func (m *mainUI) testCtySites() {
 						return
 					}
 					for range siteRounds {
-						if a.ctx.Err() != nil {
+						if p.ctx.Err() != nil {
 							return
 						}
-						r := tools.TestSite(a.ctx, proxy, st)
+						r := tools.TestSite(p.ctx, proxy, st)
 						d := r.DelayMs
 						if r.Error != "" {
 							d = 0
@@ -732,6 +782,9 @@ func (m *mainUI) testCtySites() {
 		wg.Wait()
 		flush()
 		win.Update(func() {
+			if p.ctx.Err() != nil {
+				return
+			}
 			s.sitesBusy, s.queue = false, nil
 			s.roundsVer++
 			s.bumpRounds()
@@ -824,6 +877,10 @@ func bestRound(r []int) int {
 
 func (m *mainUI) checkUnlock(ids []string) {
 	s, a := m.cty.ensure(), m.a
+	p := a.probe()
+	if p == nil {
+		return
+	}
 	if len(ids) == 0 {
 		for _, u := range s.unlocks {
 			ids = append(ids, u.ID)
@@ -835,7 +892,10 @@ func (m *mainUI) checkUnlock(ids []string) {
 	s.bumpUnlocks()
 	exit, win := s.exit, m.window()
 	go func() {
-		tools.CheckUnlock(a.ctx, a.proxyURL(), ids, a.routeOf, func(u tools.Unlock) {
+		tools.CheckUnlock(p.ctx, p.proxy, ids, p.routeOf, func(u tools.Unlock) {
+			if p.ctx.Err() != nil {
+				return
+			}
 			// The core names the proxy each check went through; if it
 			// could not, the page's exit is the best guess.
 			u.Via = cmp.Or(u.Via, exit)
@@ -847,12 +907,18 @@ func (m *mainUI) checkUnlock(ids []string) {
 				c.Unlock[u.ID] = r
 			})
 			win.Update(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
 				s.results[u.ID] = r
 				delete(s.checking, u.ID)
 				s.bumpUnlocks()
 			})
 		})
 		win.Update(func() {
+			if p.ctx.Err() != nil {
+				return
+			}
 			clear(s.checking)
 			s.bumpUnlocks()
 		})

@@ -80,17 +80,23 @@ func testingGroup(group string) bool {
 // then has the tray show the new delays. A failure is notified. It reports
 // whether the test ran.
 func (a *App) testGroup(group, testURL string) bool {
+	p := a.probe()
+	if p == nil {
+		return false
+	}
 	if _, busy := groupTests.LoadOrStore(group, struct{}{}); busy {
 		return false
 	}
 	if a.tray != nil {
 		a.tray.rebuild() // "testing…"
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(p.ctx, 60*time.Second)
 	_, err := Proxies{a}.GroupDelay(ctx, group, testURL)
 	cancel()
 	groupTests.Delete(group)
-	a.notifyErr("proxies", tr(a, "testDelay"), err)
+	if p.ctx.Err() == nil {
+		a.notifyErr("proxies", tr(a, "testDelay"), err)
+	}
 	if a.tray != nil {
 		a.tray.rebuild()
 	}

@@ -34,13 +34,12 @@ type tailscaleManager struct {
 	a   *App
 	sys *tailnet.System
 
-	mu         sync.Mutex
-	status     coreapi.TailscaleStatus
-	states     map[string]coreapi.TailscaleState // per profile, persisted sealed
-	cancel     context.CancelFunc
-	routingKey string // what the configuration depends on
-	trayKey    string // what the tray menu shows
-	probeOk    bool   // the last status said the control server was reachable
+	mu      sync.Mutex
+	status  coreapi.TailscaleStatus
+	states  map[string]coreapi.TailscaleState // per profile, persisted sealed
+	cancel  context.CancelFunc
+	trayKey string // what the tray menu shows
+	probeOk bool   // the last status said the control server was reachable
 }
 
 func newTailscaleManager(a *App) *tailscaleManager {
@@ -190,12 +189,22 @@ func suffixesOf(s coreapi.TailscaleStatus) []string {
 
 // routing summarizes what of a status the configuration depends on.
 func routing(st config.Settings, s coreapi.TailscaleStatus) string {
-	running := s.BackendState == "Running"
-	key := st.Tailscale.Mode + "|" + st.Tailscale.Active + "|" + s.MagicDNSSuffix + "|" + strings.Join(s.Routes, ",") + "|" + s.Interface
-	if running {
-		key += "|running"
+	t := st.Tailscale
+	switch t.Mode {
+	case "system":
+		if t.Coexist && s.Source == "system" && s.BackendState == "Running" {
+			return "system|" + s.Interface + "|" + s.MagicDNSSuffix
+		}
+	case "embedded":
+		if s.Source == "embedded" {
+			p := t.ActiveProfile()
+			if p.AcceptRoutes && p.RouteSubnets && len(s.Routes) > 0 {
+				return s.MagicDNSSuffix + "|" + strings.Join(s.Routes, ",")
+			}
+			return s.MagicDNSSuffix
+		}
 	}
-	return key
+	return ""
 }
 
 // trayKey is what the tray's Tailscale menu shows of a status.
@@ -217,10 +226,8 @@ func (m *tailscaleManager) setStatus(s coreapi.TailscaleStatus) {
 	st := m.a.settings.Get()
 	saved := m.stateFor(st.Tailscale.Active).Version
 	m.mu.Lock()
+	changed := routing(st, m.status) != routing(st, s)
 	m.status = s
-	key := routing(st, s)
-	changed := key != m.routingKey
-	m.routingKey = key
 	recovered := s.ControlProbe != nil && s.ControlProbe.Reachable && !m.probeOk
 	m.probeOk = s.ControlProbe != nil && s.ControlProbe.Reachable
 	m.mu.Unlock()
@@ -237,7 +244,7 @@ func (m *tailscaleManager) setStatus(s coreapi.TailscaleStatus) {
 		_ = m.a.secrets.Set(triedKeyName(st.Tailscale.Active), "")
 	}
 	if changed {
-		m.a.scheduleApply()
+		m.a.scheduleRoutes()
 	}
 	if (changed || menuChanged) && m.a.tray != nil {
 		go m.a.tray.rebuild()
@@ -298,7 +305,6 @@ func (m *tailscaleManager) settingsChanged(old, cur config.Tailscale) {
 		if old.Active != cur.Active && cur.Mode == "embedded" {
 			m.mu.Lock()
 			m.status = coreapi.TailscaleStatus{Source: "embedded", BackendState: "Starting", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()}
-			m.routingKey = ""
 			m.mu.Unlock()
 		}
 		m.restartWatch()
@@ -320,7 +326,9 @@ func (m *tailscaleManager) restartWatch() {
 	case "system":
 		go m.sys.Watch(ctx, 10*time.Second, m.setStatus)
 	default:
-		m.setStatus(coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()})
+		if m.current().Source != "off" {
+			m.setStatus(coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()})
+		}
 	}
 }
 
@@ -328,6 +336,9 @@ func (m *tailscaleManager) watchEmbedded(ctx context.Context) {
 	for ctx.Err() == nil {
 		if c := m.a.core.Client(); c != nil {
 			_ = c.WatchTailscale(ctx, func(e coreapi.TailscaleEvent) {
+				if ctx.Err() != nil || m.a.core.Client() != c {
+					return
+				}
 				if e.Status != nil {
 					m.setStatus(*e.Status)
 				}

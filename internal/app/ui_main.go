@@ -489,9 +489,15 @@ func (m *mainUI) refresh() {
 	go a.noteHistory(state, pv)
 	win.Update(func() {
 		m.ensure()
-		m.st, m.state, m.pv, m.ts, m.sy = st, state, pv, ts, sy
+		// Refresh jobs may arrive out of order across a restart. Never put
+		// an old ready snapshot back after its session has been revoked.
+		current := a.snapshot()
+		if m.state.Ready && (!current.Ready || current.Core.Session != m.state.Core.Session) {
+			m.resetChecks()
+		}
+		m.st, m.state, m.pv, m.ts, m.sy = st, current, pv, ts, sy
 		m.stSig.Set(st)
-		m.stateSig.Set(state)
+		m.stateSig.Set(current)
 		m.pvSig.Set(pv)
 		m.tsSig.Set(ts)
 		m.sySig.Set(sy)

@@ -268,7 +268,7 @@ func (t *trayUI) build() {
 	items = append(items, mygo.Separator())
 	items = append(items, &mygo.MenuItem{Label: tr(a, "systemProxy"), Type: mygo.MenuItemCheckbox, Checked: st.SystemProxy.Enabled,
 		Click: func(*mygo.MenuItem, *mygo.Window) { go a.toggleSystemProxy("tray") }})
-	items = append(items, &mygo.MenuItem{Label: tunLabel(a, s), Type: mygo.MenuItemCheckbox, Checked: st.Tun.Enabled && s.TunAvailable,
+	items = append(items, &mygo.MenuItem{Label: tunLabel(a, s), Type: mygo.MenuItemCheckbox, Checked: s.Tun,
 		Click: func(*mygo.MenuItem, *mygo.Window) { go a.toggleTun("tray") }})
 	if st.Tailscale.Mode != "off" {
 		items = append(items, t.tailscale())
@@ -281,7 +281,7 @@ func (t *trayUI) build() {
 		item("logsDir", func() { _ = mygo.Shell.OpenPath(a.dirs.Logs) }),
 	}})
 	items = append(items, &mygo.MenuItem{Label: tr(a, "more"), Submenu: []*mygo.MenuItem{
-		item("restartCore", func() { go a.startCore(context.Background()) }),
+		item("restartCore", a.requestRestart),
 		item("reapply", func() {
 			go func() {
 				if err := a.applyConfig(context.Background()); err != nil {

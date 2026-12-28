@@ -256,12 +256,13 @@ func (m *mainUI) chainProbe(r chainRow, snapshot func() *chainSnapshot) {
 			if win == nil || busy.Peek() || m.a.runtimeConfig() != rt {
 				return
 			}
-			c, err := m.a.core.Must()
-			if err != nil {
+			p := m.a.probe()
+			if p == nil {
 				return
 			}
+			c := p.client
 			u, timeout := m.a.testURL("")
-			ctx, stop := context.WithTimeout(m.a.ctx, timeout+time.Second)
+			ctx, stop := context.WithTimeout(p.ctx, timeout+time.Second)
 			cancel = stop
 			busy.Set(true)
 			go func() {
@@ -277,11 +278,11 @@ func (m *mainUI) chainProbe(r chainRow, snapshot func() *chainSnapshot) {
 				}
 				win.Update(func() {
 					defer stop()
-					if ctx.Err() == context.Canceled || m.window() != win {
+					if m.window() != win {
 						return
 					}
 					busy.Set(false)
-					if m.a.runtimeConfig() == rt {
+					if ctx.Err() != context.Canceled && p.ctx.Err() == nil && m.a.runtimeConfig() == rt {
 						delay.Set(d)
 					}
 				})

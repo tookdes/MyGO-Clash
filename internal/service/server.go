@@ -97,10 +97,7 @@ func Run(ctx context.Context, cfg Config) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+PathStatus, func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.status()) })
 	mux.HandleFunc("POST "+PathCoreStart, s.handleStart)
-	mux.HandleFunc("POST "+PathCoreStop, func(w http.ResponseWriter, r *http.Request) {
-		s.stopCore()
-		w.WriteHeader(http.StatusNoContent)
-	})
+	mux.HandleFunc("POST "+PathCoreStop, s.handleStop)
 	mux.HandleFunc("POST "+PathUpdateStage, s.handleUpdateStage)
 	mux.HandleFunc("POST "+PathUpdateApply, s.handleUpdateApply)
 	mux.Handle("/", s.proxy)
@@ -149,6 +146,29 @@ func (s *server) status() Status {
 		}
 	}
 	return st
+}
+
+func (s *server) handleStop(w http.ResponseWriter, r *http.Request) {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	// A missing parameter is the old client's unconditional stop. When
+	// present the PID check and stop must be atomic with respect to Start.
+	if q := r.URL.Query(); q.Has("pid") {
+		pid, err := strconv.Atoi(q.Get("pid"))
+		if err != nil || pid <= 0 {
+			writeError(w, http.StatusBadRequest, errors.New("invalid core PID"))
+			return
+		}
+		if s.status().CorePID != pid {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	s.stopCoreLocked()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {

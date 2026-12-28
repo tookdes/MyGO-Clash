@@ -91,10 +91,18 @@ type App struct {
 	svcUpdating   atomic.Bool  // the service is being updated quietly now
 	coreSeen      atomic.Int32 // the restarts of a crash the user has heard of
 
-	applyMu     sync.Mutex   // one configuration at a time
-	sysproxyMu  sync.Mutex   // one system proxy switch at a time
-	sysApplying atomic.Int32 // in-flight system proxy applies; tray keeps expected state until 0
-	tunApplying atomic.Int32 // in-flight TUN applies/restarts; tray keeps expected state until 0
+	activateMu sync.Mutex // select, apply and possibly restore the previous profile
+	startMu    sync.Mutex // includes launcher selection and service fallback
+	reapply    struct {
+		sync.Mutex
+		timer   *time.Timer
+		profile bool
+	}
+	lastRoutes  appliedRoutes // guarded by applyMu
+	applyMu     sync.Mutex    // one configuration at a time
+	sysproxyMu  sync.Mutex    // one system proxy switch at a time
+	sysApplying atomic.Int32  // in-flight system proxy applies; tray keeps expected state until 0
+	tunApplying atomic.Int32  // in-flight TUN applies/restarts; tray keeps expected state until 0
 
 	lastSysApplied bool
 	lastSysSpec    sysProxySpec
@@ -219,7 +227,6 @@ func (a *App) start() {
 	if !st.SystemProxy.Enabled {
 		go a.clearStaleProxy(st)
 	}
-	go a.et.watch(a.ctx)
 	go a.startCore(context.Background())
 	go a.profiles.RunScheduler(a.ctx, a.onProfileUpdated)
 	go a.background()
@@ -321,8 +328,11 @@ func (a *App) mixedAddr() string {
 	if a.core == nil || a.core.Client() == nil {
 		return ""
 	}
-	st := a.settings.Get()
-	return fmt.Sprintf("127.0.0.1:%d", st.Clash.MixedPort)
+	st := a.snapshot()
+	if !st.Ready || st.MixedPort <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("127.0.0.1:%d", st.MixedPort)
 }
 
 // proxyURL is the proxy for requests that go through the core.
@@ -727,7 +737,7 @@ func (a *App) watchWake() {
 			time.Sleep(3 * time.Second) // let the network stack settle
 			log.Printf("wake: restarting the core to restore TUN")
 			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
-			a.startCore(context.Background())
+			a.requestRestart()
 		}()
 	})
 }

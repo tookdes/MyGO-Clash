@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -87,15 +88,52 @@ func (a *App) launcher(ctx context.Context) coremgr.Launcher {
 	return coremgr.Sidecar{Log: a.coreLog}
 }
 
-// startCore starts (or restarts) the core.
+// Manual clicks are interchangeable while a restart is in flight. Acquire
+// before spawning so a burst cannot queue a string of later restarts.
+func (a *App) requestRestart() {
+	if a.core.State().Status == coremgr.StatusStarting {
+		return
+	}
+	a.tryRestart(func() { a.startCoreLocked(a.ctx) })
+}
+
+func (a *App) tryRestart(start func()) bool {
+	if !a.startMu.TryLock() {
+		return false
+	}
+	go func() {
+		defer a.startMu.Unlock()
+		start()
+	}()
+	return true
+}
+
+// A settings/service change is not just a click: wait, then re-evaluate
+// the launcher against the latest settings instead of dropping the change.
 func (a *App) startCore(ctx context.Context) {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	a.startCoreLocked(ctx)
+}
+
+func (a *App) startCoreLocked(ctx context.Context) {
+	if a.ctx.Err() != nil || ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
 	l := a.launcher(ctx)
 	err := a.core.Start(ctx, l)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return
+	}
 	if err != nil && l.Mode() == "service" {
 		a.notify(Notice{Level: "warning", Message: tr(a, "serviceFallback"), Detail: err.Error(), Action: "repair-service", Page: "settings/network"})
 		err = a.core.Start(ctx, coremgr.Sidecar{Log: a.coreLog})
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		a.notifyErr("", tr(a, "coreStartFailed"), err)
 	}
 }
@@ -104,11 +142,14 @@ func (a *App) onCoreState(s coremgr.State) {
 	a.updateState(func(st *AppState) {
 		st.Core = s
 		st.TunAvailable = s.Privileged || st.Service.Usable()
-		if s.Status != coremgr.StatusRunning {
-			st.Ready = false
+		st.Ready = s.Status == coremgr.StatusRunning
+		if !st.Ready {
 			st.Tun = false
 		}
 	})
+	if s.Status == coremgr.StatusError && s.PID != 0 {
+		return
+	} // rejected config, not a crash
 	switch {
 	case s.Status == coremgr.StatusError && s.Restarts == 1:
 		a.coreSeen.Store(1)
@@ -125,10 +166,7 @@ func (a *App) onCoreState(s coremgr.State) {
 }
 
 func (a *App) onCoreReady(ctx context.Context, c *coreapi.Client) {
-	if a.core.Client() != c {
-		return
-	}
-	if err := a.applyConfig(ctx); err != nil {
+	if err := a.applyTo(ctx, c, false); err != nil && !errors.Is(err, context.Canceled) {
 		a.notifyErr("profiles", tr(a, "applyFailed"), err)
 	}
 }
@@ -208,15 +246,75 @@ func (a *App) dnsOverride(st config.Settings, uid string) bool {
 
 // applyConfig generates the runtime configuration and applies it.
 func (a *App) applyConfig(ctx context.Context) error {
+	return a.applyTo(ctx, nil, false)
+}
+
+// Only status-driven changes may be elided. A user-requested reload must
+// still retry failed providers/downloads even when the YAML is identical.
+type appliedRoutes struct {
+	tailnet  *enhance.Tailnet
+	easyTier *enhance.EasyTier
+}
+
+func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly bool) (result error) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	c := a.core.Control()
+	if initial != nil && (initial != c || a.core.Client() == c) {
+		return nil // superseded, or another apply already configured it
+	}
+	first := a.core.Client() == nil
+	previous := a.snapshot()
+	switching, committed := false, false
+	defer func() {
+		if result == nil || c == nil || a.core.Control() != c {
+			return
+		}
+		// A parse failure on reload leaves the previous configuration alive.
+		// A failed listener check after a commit does not.
+		if first || committed {
+			a.core.Configured(c, result)
+		} else if switching {
+			// Only a definite pre-commit rejection can resume the old
+			// settings. A lost response leaves the listener state unknown.
+			var api *coreapi.APIError
+			if errors.As(result, &api) && api.Status >= 400 && api.Status < 500 {
+				a.mu.Lock()
+				a.state.Tun = previous.Tun
+				a.mu.Unlock()
+				if a.core.Configured(c, nil) {
+					a.watchEasyTier(c)
+				}
+			} else {
+				a.core.Configured(c, result)
+			}
+		}
+		a.updateState(func(s *AppState) { s.ConfigError = result.Error() })
+	}()
 	st := a.settings.Get()
-	rt, err := a.profiles.Generate(ctx, a.inputs(st))
+	in := a.inputs(st)
+	routes := appliedRoutes{in.Tailnet, in.EasyTier}
+	if routesOnly && (first || reflect.DeepEqual(a.lastRoutes, routes) || (in.Base.Tun.Enable && !previous.Tun)) {
+		return nil
+	}
+	if !routesOnly && c != nil {
+		// Generate reads the pending profile changes itself.
+		q := &a.reapply
+		q.Lock()
+		if q.timer != nil && q.profile {
+			q.timer.Stop()
+			q.timer, q.profile = nil, false
+		}
+		q.Unlock()
+	}
+	rt, err := a.profiles.Generate(ctx, in)
 	if err != nil {
 		if errors.Is(err, enhance.ErrMeshConflict) {
 			err = fmt.Errorf("%s: %w", locales.EtConflict(), err)
 		}
-		a.updateState(func(s *AppState) { s.ConfigError = err.Error() })
 		return err
 	}
 	data, err := yamlx.Marshal(rt.Core)
@@ -226,7 +324,6 @@ func (a *App) applyConfig(ctx context.Context) error {
 	et, _ := a.effectiveEasyTier(st)
 	mesh, err := a.et.coreConfig(et)
 	if err != nil {
-		a.updateState(func(s *AppState) { s.ConfigError = err.Error() })
 		return err
 	}
 	req := coreapi.ApplyRequest{Config: string(data), Tailscale: a.ts.coreConfig(st), EasyTier: mesh}
@@ -235,36 +332,61 @@ func (a *App) applyConfig(ctx context.Context) error {
 			req.Sequences = append(req.Sequences, r)
 		}
 	}
-	res, err := a.core.Apply(ctx, req)
-	if err == nil && a.core.State().Features >= coreapi.FeatureLevel && res.MixedPort != st.Clash.MixedPort {
-		err = fmt.Errorf("core mixed port %d is not listening (actual: %d)", st.Clash.MixedPort, res.MixedPort)
-		a.updateState(func(s *AppState) { s.Ready = false })
+	// OnReady regenerates from the latest settings.
+	if c == nil {
+		return nil
 	}
-	if err != nil {
-		if errors.Is(err, coremgr.ErrNotRunning) {
-			return nil // it applies when the core starts
+	profileChanged := previous.ProfileUID != rt.ProfileUID
+	if !first && (profileChanged || previous.MixedPort != st.Clash.MixedPort || previous.Tun != in.Base.Tun.Enable) {
+		if !a.core.BeginSwitch(c) {
+			return context.Canceled
 		}
-		a.updateState(func(s *AppState) { s.ConfigError = err.Error() })
+		switching = true
+	}
+	res, err := a.core.Apply(ctx, c, req)
+	if err != nil {
 		return err
 	}
-	a.mu.Lock()
-	a.runtime = rt
-	a.mu.Unlock()
-	tunOn := false
-	if tun := rt.Core.Map("tun"); tun != nil {
-		tunOn, _ = tun.Bool("enable")
+	committed = true
+	// A confirmed mixed listener is usable independently of TUN. Never
+	// pretend takeover succeeded, but don't revoke the whole proxy API or
+	// silently enable system proxy as a substitute for a missing utun.
+	listenerErr := verifyListeners(ctx, c, res, st.Clash.MixedPort, in.Base.Tun.Enable)
+	if listenerErr != nil && !errors.Is(listenerErr, errTunUnavailable) {
+		return listenerErr
+	}
+	if first || profileChanged {
+		if err := a.restoreSelections(ctx, c, rt.ProfileUID); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	now := time.Now()
-	first := !a.snapshot().Ready
-	a.updateState(func(s *AppState) {
-		s.Ready = true
-		s.ConfigError, s.AppliedAt = "", now
-		s.ProfileUID, s.ProfileName = rt.ProfileUID, rt.ProfileName
-		s.Mode, s.MixedPort, s.Tun = st.Clash.Mode, st.Clash.MixedPort, tunOn
-	})
+	a.mu.Lock()
+	if a.core.Control() != c {
+		a.mu.Unlock()
+		return context.Canceled
+	}
+	a.runtime = rt
+	s := &a.state
+	s.ConfigError, s.AppliedAt = errString(listenerErr), now
+	s.ProfileUID, s.ProfileName = rt.ProfileUID, rt.ProfileName
+	s.Mode, s.MixedPort, s.Tun = st.Clash.Mode, st.Clash.MixedPort, in.Base.Tun.Enable && listenerErr == nil
+	a.mu.Unlock()
+	if !a.core.Configured(c, nil) {
+		return context.Canceled
+	}
+	a.lastRoutes = routes
+	if listenerErr != nil {
+		a.notify(Notice{Level: "warning", Message: listenerErr.Error(), Page: "settings/network"})
+	}
 	if first {
-		a.restoreSelections(ctx)
 		a.ts.coreReady()
+	}
+	if first || switching {
+		a.watchEasyTier(c)
 	}
 	if first || st.SystemProxy.Enabled {
 		if proxyErr := a.applySystemProxy(st); proxyErr != nil {
@@ -289,42 +411,86 @@ func (a *App) applyConfig(ctx context.Context) error {
 	return nil
 }
 
-var reapply struct {
-	sync.Mutex
-	timer *time.Timer
+func (a *App) watchEasyTier(c *coreapi.Client) {
+	if session, owner := a.core.Checks(); session != nil && owner == c {
+		go a.et.watch(session, owner)
+	}
 }
 
-// scheduleApply applies the configuration soon, coalescing bursts of
-// changes into one.
-func (a *App) scheduleApply() {
-	reapply.Lock()
-	defer reapply.Unlock()
-	if reapply.timer != nil {
-		reapply.timer.Stop()
+var errTunUnavailable = errors.New("TUN failed to start; the mixed proxy is still listening")
+
+// Ask the listener, not the input YAML: mihomo logs a failed TUN creation
+// without returning an error from ApplyConfig. Revision 6 already has /configs.
+func verifyListeners(ctx context.Context, c *coreapi.Client, res coreapi.ApplyResponse, port int, tun bool) error {
+	if res.MixedPort != port || port <= 0 {
+		return fmt.Errorf("core mixed port %d is not listening (actual: %d)", port, res.MixedPort)
 	}
-	reapply.timer = time.AfterFunc(300*time.Millisecond, func() {
+	if res.TunEnabled == nil {
+		rc, err := c.Configs(ctx)
+		if err != nil {
+			return fmt.Errorf("check core listeners: %w", err)
+		}
+		if rc.MixedPort != port {
+			return fmt.Errorf("core mixed port changed to %d", rc.MixedPort)
+		}
+		res.TunEnabled = &rc.Tun.Enable
+	}
+	if tun && !*res.TunEnabled {
+		return errTunUnavailable
+	}
+	if *res.TunEnabled != tun {
+		return fmt.Errorf("core TUN requested=%t, active=%t", tun, *res.TunEnabled)
+	}
+	return nil
+}
+
+// Coalesce bursts without letting a status event swallow a profile edit.
+func (a *App) scheduleApply()  { a.queueApply(false) }
+func (a *App) scheduleRoutes() { a.queueApply(true) }
+
+func (a *App) queueApply(routesOnly bool) {
+	q := &a.reapply
+	q.Lock()
+	defer q.Unlock()
+	q.profile = q.profile || !routesOnly
+	if q.timer != nil {
+		q.timer.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(300*time.Millisecond, func() {
+		q.Lock()
+		if q.timer != timer {
+			q.Unlock()
+			return
+		}
+		only := !q.profile
+		q.timer, q.profile = nil, false
+		q.Unlock()
 		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
 		defer cancel()
-		if err := a.applyConfig(ctx); err != nil {
-			if a.rollbackAfter(ctx, err) {
+		if err := a.applyTo(ctx, nil, only); err != nil && !errors.Is(err, context.Canceled) {
+			if !only && a.rollbackAfter(ctx, err) {
 				return
 			}
 			a.notifyErr("profiles", tr(a, "applyFailed"), err)
 		}
 	})
+	q.timer = timer
 }
 
 // restoreSelections selects again what the user selected in the current
 // profile's groups.
-func (a *App) restoreSelections(ctx context.Context) {
-	c := a.core.Client()
+func (a *App) restoreSelections(ctx context.Context, c *coreapi.Client, uid string) error {
 	cur, ok := a.profiles.Current()
-	if c == nil || !ok || len(cur.Selected) == 0 {
-		return
+	if cur.UID != uid {
+		return context.Canceled
+	}
+	if !ok || len(cur.Selected) == 0 {
+		return nil
 	}
 	proxies, err := c.Proxies(ctx)
 	if err != nil {
-		return
+		return fmt.Errorf("restore selections: %w", err)
 	}
 	ordered := map[string]bool{}
 	for _, r := range a.settings.Get().ProxySequences {
@@ -340,8 +506,11 @@ func (a *App) restoreSelections(ctx context.Context) {
 		if !ok || g.Type != "Selector" || g.Now == s.Now || !slices.Contains(g.All, s.Now) {
 			continue
 		}
-		_ = c.SelectProxy(ctx, s.Name, s.Now)
+		if err := c.SelectProxy(ctx, s.Name, s.Now); err != nil {
+			return fmt.Errorf("restore selection %q: %w", s.Name, err)
+		}
 	}
+	return nil
 }
 
 // runtimeConfig returns the configuration last applied.
@@ -480,7 +649,7 @@ func (a *App) background() {
 			lastQuota = time.Now()
 			go a.checkQuotas()
 		}
-		if st.Latency.AutoCheck && time.Since(lastDelay) >= time.Duration(st.Latency.AutoCheckMinutes)*time.Minute {
+		if st.Latency.AutoCheck && a.snapshot().Ready && time.Since(lastDelay) >= time.Duration(st.Latency.AutoCheckMinutes)*time.Minute {
 			lastDelay = time.Now()
 			go a.checkCurrentDelays()
 		}
@@ -497,12 +666,13 @@ func (a *App) background() {
 
 // checkCurrentDelays tests the delay of the proxies selected in groups.
 func (a *App) checkCurrentDelays() {
-	c := a.core.Client()
-	if c == nil {
+	p := a.probe()
+	if p == nil {
 		return
 	}
+	c := p.client
 	st := a.settings.Get()
-	ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(p.ctx, time.Minute)
 	defer cancel()
 	proxies, err := c.Proxies(ctx)
 	if err != nil {
@@ -510,6 +680,9 @@ func (a *App) checkCurrentDelays() {
 	}
 	seen := map[string]bool{}
 	for _, p := range proxies {
+		if ctx.Err() != nil {
+			return
+		}
 		if p.Now == "" || seen[p.Now] {
 			continue
 		}

@@ -37,17 +37,23 @@ func IsNotFound(err error) bool {
 
 // Client talks to a core over its socket.
 type Client struct {
-	addr   string
-	hc     *http.Client
-	stream *http.Client
+	addr     string
+	hc       *http.Client
+	stream   *http.Client
+	lifetime context.Context
+	cancel   context.CancelFunc
 }
 
 // New returns a client of the core serving at addr, a Unix socket path or
 // a named pipe.
 func New(addr string) *Client {
+	lifetime, cancel := context.WithCancel(context.Background())
 	transport := func() *http.Transport {
 		return &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if err := lifetime.Err(); err != nil {
+					return nil, err
+				}
 				return Dial(ctx, addr)
 			},
 			MaxIdleConns:        8,
@@ -57,6 +63,7 @@ func New(addr string) *Client {
 		}
 	}
 	return &Client{
+		lifetime: lifetime, cancel: cancel,
 		addr:   addr,
 		hc:     &http.Client{Transport: transport()},
 		stream: &http.Client{Transport: transport()},
@@ -66,8 +73,12 @@ func New(addr string) *Client {
 // Addr returns the socket the client connects to.
 func (c *Client) Addr() string { return c.addr }
 
-// Close releases idle connections.
+// Close revokes the client, including outstanding calls. Its private
+// socket path may be reused by a completely different core on restart.
 func (c *Client) Close() {
+	if c.cancel != nil {
+		c.cancel()
+	}
 	c.hc.CloseIdleConnections()
 	c.stream.CloseIdleConnections()
 }
@@ -86,6 +97,13 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	if c.lifetime != nil {
+		if err := c.lifetime.Err(); err != nil {
+			return err
+		}
+		detach := context.AfterFunc(c.lifetime, cancel)
+		defer detach()
+	}
 	var rd io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -132,6 +150,16 @@ func readError(resp *http.Response) error {
 // streamLines calls fn with each JSON line a streaming endpoint sends,
 // until ctx ends, the stream ends or fn returns an error.
 func (c *Client) streamLines(ctx context.Context, path string, query url.Values, fn func([]byte) error) error {
+	if c.lifetime != nil {
+		if err := c.lifetime.Err(); err != nil {
+			return err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		detach := context.AfterFunc(c.lifetime, cancel)
+		defer detach()
+	}
 	u := base + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
