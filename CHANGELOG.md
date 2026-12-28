@@ -2,6 +2,14 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.3
+
+- 修复 EasyTier 对端和组网域名在 Fake-IP 白名单、规则模式下解析错误的问题。对端地址分开刷新，短暂的 DNS 故障不再清空其他可用地址。/ Fixes mesh DNS in Fake-IP whitelist and rule modes. Peer addresses refresh independently and survive transient DNS failures.
+- 修复自动路由拆分后代理 TUN 抢占 EasyTier 子网的问题。正常的节点上下线不再触发无关的网卡重建。/ Protects EasyTier subnets from more specific proxy TUN routes without rebuilding the adapter for ordinary peer changes.
+- 修复双组网时系统代理绕过条目丢失的问题。Windows 绕过列表超出预算时会提示未加入的网段。/ Preserves system proxy bypasses when both networks are active. Windows reports networks omitted when the bypass list is too long.
+- 合并连续唤醒事件，修复 Windows 服务停止、异常恢复和 EasyTier 进程启动检查。使用特权服务请手动更新至协议 7。/ Coalesces wake events and fixes Windows service shutdown, recovery and EasyTier startup checks. Privileged service users should update manually to revision 7.
+- 补齐 EasyTier 配置导入和外部核心的多语言提示。/ Completes translations for EasyTier configuration import and the external core.
+
 ## 1.2.5-test.2
 
 - 修复 macOS 上 EasyTier 更新子网时触发 Clash TUN 重建的问题。TUN 启动失败时提示错误，保留已正常监听的混合代理。/ EasyTier subnet updates no longer recreate the Clash TUN on macOS. A TUN startup failure is reported without disabling a working mixed proxy.

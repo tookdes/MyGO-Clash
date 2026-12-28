@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"go4.org/netipx"
 )
 
 // Proxy is a system proxy setting.
@@ -55,6 +58,123 @@ func NetworkBypass(prefixes []string) []string {
 	return windowsNetworks(prefixes)
 }
 
+// Conservative budget for automatic additions. Never truncate user entries.
+const maxWindowsBypassBytes = 1800
+
+var defaultBypassIPv4 = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+}
+
+func inDefaultBypass(goos string, p netip.Prefix) bool {
+	if !p.Addr().Is4() || (goos != "windows" && goos != "darwin" && goos != "linux") {
+		return false
+	}
+	addr := p.Masked().Addr()
+	if goos != "windows" && addr.IsLoopback() {
+		return p.Bits() == 32 && addr == netip.MustParseAddr("127.0.0.1")
+	}
+	for _, def := range defaultBypassIPv4 {
+		if p.Bits() >= def.Bits() && def.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// AppendNetworkBypass also reports complete networks omitted for lack of
+// space. The caller can warn without treating a working proxy as disabled.
+func AppendNetworkBypass(dst, prefixes []string, skipDefault bool) (entries, omitted []string) {
+	return appendNetworkBypassForOS(runtime.GOOS, dst, prefixes, skipDefault)
+}
+
+func appendNetworkBypassForOS(goos string, dst, prefixes []string, skipDefault bool) (entries, omitted []string) {
+	seen := make(map[string]bool, len(dst)+len(prefixes))
+	used := 0
+	for i, s := range dst {
+		seen[s] = true
+		if i > 0 {
+			used++
+		}
+		used += len(s)
+	}
+	if goos != "windows" {
+		for _, raw := range prefixes {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+				if p.Bits() == 0 || (skipDefault && inDefaultBypass(goos, p)) {
+					continue
+				}
+				s := p.Masked().String()
+				if !seen[s] {
+					seen[s] = true
+					dst = append(dst, s)
+				}
+			}
+		}
+		return dst, nil
+	}
+
+	// Policy priority can carve a /24 out of a /10. Both can still be
+	// system bypasses. Reassemble their exact union before expanding any
+	// WinINet wildcards; never round a CIDR out to a wider block.
+	var union netipx.IPSetBuilder
+	for _, raw := range prefixes {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err == nil && p.Addr().Is4() && p.Bits() > 0 && !(skipDefault && inDefaultBypass(goos, p)) {
+			union.AddPrefix(p)
+		}
+	}
+	set, err := union.IPSet()
+	if err != nil {
+		return dst, prefixes
+	}
+	type candidate struct {
+		prefix  netip.Prefix
+		entries []string
+	}
+	var cands []candidate
+	for _, p := range set.Prefixes() {
+		if p.Bits() == 0 {
+			omitted = append(omitted, p.String())
+			continue
+		}
+		cands = append(cands, candidate{prefix: p, entries: windowsPrefix(p)})
+	}
+	// Fit specific host/subnet routes before broad CGNAT/supernet splits.
+	sort.SliceStable(cands, func(i, j int) bool {
+		return len(cands[i].entries) < len(cands[j].entries)
+	})
+	for _, c := range cands {
+		var add []string
+		extra := 0
+		for _, e := range c.entries {
+			if seen[e] {
+				continue
+			}
+			if len(dst)+len(add) > 0 {
+				extra++
+			}
+			extra += len(e)
+			add = append(add, e)
+		}
+		if len(add) == 0 {
+			continue
+		}
+		if used+extra > maxWindowsBypassBytes {
+			omitted = append(omitted, c.prefix.String())
+			continue
+		}
+		for _, e := range add {
+			seen[e] = true
+		}
+		dst = append(dst, add...)
+		used += extra
+	}
+	return dst, omitted
+}
+
 func windowsNetworks(prefixes []string) []string {
 	var out []string
 	for _, raw := range prefixes {
@@ -62,16 +182,23 @@ func windowsNetworks(prefixes []string) []string {
 		if err != nil || !p.Addr().Is4() || p.Bits() == 0 {
 			continue
 		}
-		octets := (p.Bits() + 7) / 8
-		addr := p.Masked().Addr().As4()
-		for range 1 << (8*octets - p.Bits()) {
-			host := netip.AddrFrom4(addr).String()
-			if octets < 4 {
-				host = strings.TrimSuffix(host, strings.Repeat(".0", 4-octets)) + ".*"
-			}
-			out = append(out, host)
-			addr[octets-1]++
+		out = append(out, windowsPrefix(p)...)
+	}
+	return out
+}
+
+func windowsPrefix(p netip.Prefix) []string {
+	octets := (p.Bits() + 7) / 8
+	count := 1 << (8*octets - p.Bits())
+	out := make([]string, 0, count)
+	addr := p.Masked().Addr().As4()
+	for range count {
+		host := netip.AddrFrom4(addr).String()
+		if octets < 4 {
+			host = strings.TrimSuffix(host, strings.Repeat(".0", 4-octets)) + ".*"
 		}
+		out = append(out, host)
+		addr[octets-1]++
 	}
 	return out
 }

@@ -2,6 +2,8 @@ package easynet
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os/exec"
 	"syscall"
 	"unsafe"
@@ -51,8 +53,8 @@ func assignAndResume(job windows.Handle, pid uint32) error {
 	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
 		return err
 	}
-	// os/exec closes the initial thread handle. The suspended process has
-	// just one thread, which we reopen with only the right to resume it.
+	// os/exec closes the primary thread handle. An already-running helper
+	// in the snapshot is not proof that the suspended thread was resumed.
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
 		return err
@@ -64,13 +66,34 @@ func assignAndResume(job windows.Handle, pid uint32) error {
 		if entry.OwnerProcessID != pid {
 			continue
 		}
-		thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
-		if err != nil {
-			return err
+		thread, oerr := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
+		if errors.Is(oerr, windows.ERROR_INVALID_PARAMETER) {
+			continue // the thread exited between snapshot and OpenThread
 		}
-		defer windows.CloseHandle(thread)
-		_, err = windows.ResumeThread(thread)
-		return err
+		if oerr != nil {
+			return oerr
+		}
+		count, resumeErr := windows.ResumeThread(thread)
+		_ = windows.CloseHandle(thread)
+		if resumed, resumeErr := resumedPrimary(count, resumeErr); resumeErr != nil || resumed {
+			return resumeErr
+		}
+	}
+	if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return errors.New("EasyTier: no suspended startup thread found")
 	}
 	return err
+}
+
+// CREATE_SUSPENDED accounts for one suspension only. Do not undo a
+// debugger's or another owner's suspension. Fail startup so startExternal
+// reaps the child instead of reporting a still-suspended process as ready.
+func resumedPrimary(previous uint32, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	if previous > 1 {
+		return false, fmt.Errorf("EasyTier startup thread still suspended (previous count %d)", previous)
+	}
+	return previous == 1, nil
 }

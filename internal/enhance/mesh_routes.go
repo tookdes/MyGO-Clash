@@ -15,8 +15,9 @@ type EasyTier struct {
 	Mode, Zone, Priority string
 	NativePrefix         string
 	Routes               []string
-	// When non-nil, only these fixed routes may alter the TUN. Learned
-	// subnets still participate in conflict resolution and DIRECT rules.
+	PeerHosts            []string
+	// A non-nil list holds stable endpoint exclusions. Learned routes need
+	// an extra exclusion only where the generated TUN would outrank them.
 	TunExclusions []string
 	MagicDNS      bool
 }
@@ -96,12 +97,16 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	// On Darwin a new exclusion tears down the live utun before adding
-	// the replacement's routes. Keep this list independent of peer churn.
-	// Resolve the fixed set separately: combining it with learned CIDRs
-	// first can merge two /24s, or split a system tailnet exclusion.
+	// A new exclusion tears down the live TUN. Keep the fixed set separate
+	// from learned CIDRs: otherwise two /24s may merge, or a system
+	// tailnet exclusion may be split merely because a peer joined.
+	// app.inputs enables auto-redirect on Linux only. nftables must
+	// exclude the whole effective set, not only the fixed peer endpoints.
+	tun := cfg.Map("tun")
+	redirect, _ := tun.Bool("auto-redirect")
+	stable := e.TunExclusions != nil && !redirect
 	exclusions := et
-	if e.TunExclusions != nil {
+	if stable {
 		fixed := e
 		fixed.Routes, fixed.NativePrefix = e.TunExclusions, ""
 		var fixedTS []string
@@ -133,6 +138,10 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	// EasyTier runs its own OS TUN, so its traffic goes DIRECT.
 	target := "DIRECT"
 	var rules []any
+	for _, h := range e.PeerHosts {
+		rules = append(rules, "DOMAIN,"+h+","+target)
+		meshRealIP(cfg.Map("dns"), h)
+	}
 	if e.MagicDNS {
 		rules = append(rules, "DOMAIN-SUFFIX,"+e.Zone+","+target)
 		if d := cfg.Map("dns"); d != nil {
@@ -143,12 +152,9 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 				return nil, fmt.Errorf("%w: DNS policy %s", ErrMeshConflict, key)
 			}
 			pol.Set(key, ns)
-			if d.String("fake-ip-filter-mode") != "whitelist" {
-				addUnique(d, "fake-ip-filter", key)
-			}
+			meshRealIP(d, key)
 		}
 	}
-	tun := cfg.Map("tun")
 	active, _ := tun.Bool("enable")
 	for _, s := range et {
 		rules = append(rules, "IP-CIDR,"+s+","+target+",no-resolve")
@@ -156,6 +162,11 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	if active {
 		for _, s := range exclusions {
 			addUnique(tun, "route-exclude-address", s)
+		}
+		if stable && len(et) > 0 {
+			if err := protectMeshRoutes(cfg, e.Routes, et); err != nil {
+				return nil, err
+			}
 		}
 	}
 	ApplySeq(cfg, "rules", SeqPatch{Prepend: rules})

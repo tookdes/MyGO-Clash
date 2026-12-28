@@ -2,14 +2,9 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"net"
 	"net/netip"
-	"net/url"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +25,7 @@ type easyTierManager struct {
 	mu             sync.RWMutex
 	profile, iface string
 	snapshot       coreapi.EasyTierStatus
+	dns            peerDNSCache
 	owner          *coreapi.Client // external observations belong to one core
 }
 
@@ -118,6 +114,10 @@ func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig
 // Keep the native subnet separate from remote advertisements. Peers in
 // that subnet do not change the routing configuration as they come and go.
 func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
+	return meshWithDNS(e, st, nil, nil)
+}
+
+func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache, refresh context.Context) *enhance.EasyTier {
 	if e.Mode != "system" && e.Mode != "external" {
 		return nil
 	}
@@ -127,29 +127,30 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 		// those must bypass the core's TUN even while the EasyTier core is
 		// still starting: otherwise its STUN and connector traffic is
 		// hijacked onto the proxy TUN, NAT mapping breaks and it can only
-		// fall back to a relay.
-		p := e.ActiveProfile()
-		out.Routes = append(out.Routes, peerPublicAddrs(p.ConfigTOML)...)
-		if info, err := easynet.InspectConfig(p.ConfigTOML); err == nil && info.Flags.NoTUN {
+		// fall back to a relay. Domain peer hosts also bypass Fake-IP so
+		// easytier-core dials the real endpoint rather than 198.18.x.y.
+		info, err := easynet.InspectConfig(e.ActiveProfile().ConfigTOML)
+		if err != nil {
+			return nil
+		}
+		out.Routes, out.PeerHosts = dns.endpoints(info, refresh)
+		if info.Flags.NoTUN {
 			// No OS route to the virtual network exists in this mode.
-			if len(out.Routes) == 0 {
+			if len(out.Routes) == 0 && len(out.PeerHosts) == 0 {
 				return nil
 			}
 			out.MagicDNS = false
 			return out
 		}
 	}
-	if runtime.GOOS == "darwin" {
-		// EasyTier installs its own more-specific OS routes. A status poll
-		// must never tear down mihomo's default routes. Only configured
-		// peer endpoints are known before the first TUN starts. Keep the
-		// empty slice non-nil even with no configured public endpoints.
-		out.TunExclusions = append([]string{}, out.Routes...)
-	}
+	// Preserve stable exclusions across status polls. ApplyMesh adds an
+	// exception where a Windows/macOS TUN route would outrank the OS route.
+	// Linux AutoRedirect needs all effective subnets excluded from nftables.
+	out.TunExclusions = append([]string{}, out.Routes...)
 	if st.Source != e.Mode || st.BackendState != "Running" {
 		slices.Sort(out.Routes)
 		out.Routes = slices.Compact(out.Routes)
-		if e.Mode == "external" && len(out.Routes) > 0 {
+		if e.Mode == "external" && (len(out.Routes) > 0 || len(out.PeerHosts) > 0) {
 			return out
 		}
 		return nil
@@ -182,104 +183,12 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 	return out
 }
 
-// peerAddrCache caches the resolved public addresses of the external core's
-// peers, keyed by the config.toml they came from, so the every-5-seconds
-// watch does not re-resolve the same DNS names.
-var peerAddrCache struct {
-	sync.Mutex
-	key   string
-	addrs []string
+// cachedRoutes never starts or waits on DNS, even on a cold cache.
+func (m *easyTierManager) cachedRoutes(e config.EasyTier) *enhance.EasyTier {
+	return m.routesWithDNS(e, nil)
 }
 
-// peerPublicAddrs extracts the [[peer]] URIs from an easytier-core config
-// and resolves their hosts to public IPv4 /32s for route exclusion.
-func peerPublicAddrs(toml string) []string {
-	toml = strings.TrimSpace(toml)
-	if toml == "" {
-		return nil
-	}
-	sum := sha256.Sum256([]byte(toml))
-	key := hex.EncodeToString(sum[:])
-	peerAddrCache.Lock()
-	if peerAddrCache.key == key {
-		out := peerAddrCache.addrs
-		peerAddrCache.Unlock()
-		return out
-	}
-	peerAddrCache.Unlock()
-
-	addrs := resolvePeerAddrs(toml)
-
-	peerAddrCache.Lock()
-	peerAddrCache.key, peerAddrCache.addrs = key, addrs
-	peerAddrCache.Unlock()
-	return addrs
-}
-
-func resolvePeerAddrs(toml string) []string {
-	var out []string
-	info, err := easynet.InspectConfig(toml)
-	if err != nil {
-		return nil
-	}
-	add := func(ip netip.Addr) {
-		if easynet.IsOverlayIPv4(ip) {
-			out = append(out, ip.String()+"/32")
-		}
-	}
-	for _, peer := range append(info.Peer, info.Peers...) {
-		u, err := url.Parse(peer.URI)
-		if err != nil || u.Hostname() == "" || strings.EqualFold(u.Hostname(), "localhost") {
-			continue
-		}
-		if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
-			add(ip)
-			continue
-		}
-		for _, raw := range directLookup(u.Hostname()) {
-			ip, _ := netip.ParseAddr(raw)
-			add(ip)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-// directLookup resolves names over public DNS, bypassing the core's TUN and
-// its fake-ip or DNS hijack, so peer addresses come back as their real
-// public IPs. It tries several public resolvers in case one is blocked.
-var directDNS = []string{"223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53", "1.1.1.1:53"}
-
-func directLookup(host string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	for _, server := range directDNS {
-		server := server
-		r := &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				d := net.Dialer{Timeout: 2 * time.Second}
-				return d.DialContext(ctx, "udp", server)
-			},
-		}
-		ips, err := r.LookupIPAddr(ctx, host)
-		if err != nil {
-			continue
-		}
-		var out []string
-		for _, ip := range ips {
-			if ip4 := ip.IP.To4(); ip4 != nil {
-				out = append(out, ip4.String())
-			}
-		}
-		if len(out) > 0 {
-			return out
-		}
-	}
-	return nil
-}
-
-func (m *easyTierManager) routes(e config.EasyTier) *enhance.EasyTier {
+func (m *easyTierManager) routesWithDNS(e config.EasyTier, refresh context.Context) *enhance.EasyTier {
 	if m == nil {
 		return nil
 	}
@@ -292,7 +201,7 @@ func (m *easyTierManager) routes(e config.EasyTier) *enhance.EasyTier {
 	if e.Mode == "external" && owner != nil && owner != m.a.core.Control() {
 		st = coreapi.EasyTierStatus{}
 	}
-	return meshInput(e, st)
+	return meshWithDNS(e, st, &m.dns, refresh)
 }
 
 // Only watch after the host has applied the initial configuration. On
@@ -300,6 +209,11 @@ func (m *easyTierManager) routes(e config.EasyTier) *enhance.EasyTier {
 func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	// Compare consecutive observations, not two cache reads in the same tick:
+	// a concurrent runtime preview may already have refreshed the cache.
+	m.a.applyMu.Lock()
+	previous := m.a.lastRoutes.easyTier
+	m.a.applyMu.Unlock()
 	for ctx.Err() == nil {
 		settings := m.a.settings.Get()
 		e, blocked := m.a.effectiveEasyTier(settings)
@@ -323,8 +237,10 @@ func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 		if ctx.Err() != nil {
 			return
 		}
-		if observed && reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) {
-			before := m.routes(e)
+		if !reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) {
+			continue
+		}
+		if observed {
 			m.mu.Lock()
 			if ctx.Err() != nil {
 				m.mu.Unlock()
@@ -332,9 +248,12 @@ func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 			}
 			m.profile, m.iface, m.snapshot, m.owner = e.Active, e.Interface, st, owner
 			m.mu.Unlock()
-			if after := m.routes(e); !reflect.DeepEqual(before, after) {
-				m.a.scheduleRoutes()
-			}
+		}
+		// DNS recovery is independent of transient status RPC failures.
+		after := m.routesWithDNS(e, ctx)
+		if ctx.Err() == nil && reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) && !reflect.DeepEqual(previous, after) {
+			previous = after
+			m.a.scheduleRoutes()
 		}
 		select {
 		case <-ctx.Done():

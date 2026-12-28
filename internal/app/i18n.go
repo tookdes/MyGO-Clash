@@ -43,6 +43,7 @@ var messages = map[string]string{
 	"updateReady":       "MyGO-Clash %s is installed: restart to use it",
 	"modeFailed":        "Could not switch the mode",
 	"sysproxyFailed":    "Could not set the system proxy",
+	"bypassLimit":       "System proxy bypass list too long. These networks were left out:",
 	"guardStopped":      "The system proxy guard stopped after repeated failures",
 	"hotkeyFailed":      "Could not register the shortcut",
 	"invalidProfile":    "The profile is invalid",

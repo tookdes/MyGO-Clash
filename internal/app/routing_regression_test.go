@@ -3,12 +3,16 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
 
+	mihomo "github.com/metacubex/mihomo/config"
+	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/mygo-clash/mygo-clash/internal/cloudsync"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
@@ -16,6 +20,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
+	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
 func TestMeshNativePrefixAndPeerChurn(t *testing.T) {
@@ -91,6 +96,67 @@ func TestEasyTierExternalProxyBypass(t *testing.T) {
 	}
 	if !slices.Contains(want.Bypass, sysproxy.NetworkBypass([]string{"10.21.1.0/24"})[0]) || !slices.Contains(want.Bypass, "*.et.net") {
 		t.Fatal(want.Bypass)
+	}
+	st.Tailscale.Mode, st.Tailscale.Coexist, st.EasyTier.Coexist = "system", true, true
+	a.ts = &tailscaleManager{a: a, status: coreapi.TailscaleStatus{Source: "system", BackendState: "Running"}}
+	if err := a.applySystemProxy(st); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(want.Bypass, "*.et.net") || !slices.Contains(want.Bypass, "*.ts.net") || !slices.Contains(want.Bypass, sysproxy.NetworkBypass([]string{"10.21.1.0/24"})[0]) {
+		t.Fatalf("coexistence lost one network: %v", want.Bypass)
+	}
+	if runtime.GOOS == "windows" {
+		if slices.Contains(want.Bypass, enhance.TailnetIPv4) || !slices.Contains(want.Bypass, "100.64.*") {
+			t.Fatalf("Windows system proxy bypass should translate Tailscale CIDR: %v", want.Bypass)
+		}
+	}
+}
+
+func TestEasyTierDesktopTunStableAndPeerDomainFakeIP(t *testing.T) {
+	cfgTemplate := func(et enhance.EasyTier) (*yamlx.Map, LC.Tun) {
+		cfg := yamlx.MapOf(
+			"dns", yamlx.MapOf("enable", true, "enhanced-mode", "fake-ip", "fake-ip-filter", []any{"*.lan"}),
+			"tun", yamlx.MapOf("enable", true, "auto-route", true, "route-exclude-address", []any{"203.0.113.0/24"}),
+			"rules", []any{"MATCH,PROXY"},
+		)
+		if _, err := enhance.ApplyMesh(cfg, nil, et); err != nil {
+			t.Fatal(err)
+		}
+		data, err := yamlx.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := mihomo.UnmarshalRawConfig(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg, LC.Tun{Enable: true, RouteExcludeAddress: raw.Tun.RouteExcludeAddress}
+	}
+	e := config.EasyTier{Mode: "external", Active: "lab", MagicDNS: true, Profiles: []config.EasyTierProfile{{ID: "lab", ConfigTOML: "ipv4 = '10.31.0.2/24'\n[[peer]]\nuri = 'tcp://198.51.100.15:11010'\n[[peer]]\nuri = 'tcp://peer.example.invalid:11010'"}}}
+	initMesh := meshInput(e, coreapi.EasyTierStatus{})
+	cfg0, tun0 := cfgTemplate(*initMesh)
+	if !slices.Contains(cfg0.Slice("rules"), any("DOMAIN,peer.example.invalid,DIRECT")) {
+		t.Fatalf("missing peer host DIRECT rule: %v", cfg0.Slice("rules"))
+	}
+	if !slices.Contains(cfg0.Map("dns").Slice("fake-ip-filter"), any("peer.example.invalid")) {
+		t.Fatalf("missing peer host fake-ip-filter: %v", cfg0.Map("dns").Slice("fake-ip-filter"))
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		return
+	}
+	running := meshInput(e, coreapi.EasyTierStatus{
+		Source: "external", BackendState: "Running", IPv4: "10.31.0.2",
+		NativePrefix: "10.31.0.0/24", Routes: []string{"192.168.10.0/24"},
+		Peers: []coreapi.EasyTierPeer{{IPv4: "10.32.0.5"}},
+	})
+	_, tun1 := cfgTemplate(*running)
+	tun0.Sort()
+	tun1.Sort()
+	if !tun0.Equal(tun1) {
+		t.Fatalf("EasyTier status poll recreated live TUN: %v -> %v", tun0.RouteExcludeAddress, tun1.RouteExcludeAddress)
+	}
+	if slices.ContainsFunc(tun1.RouteExcludeAddress, func(p netip.Prefix) bool { return p == netip.MustParsePrefix("10.31.0.0/24") }) {
+		t.Fatalf("dynamic subnet polluted static TUN exclusions: %v", tun1.RouteExcludeAddress)
 	}
 }
 

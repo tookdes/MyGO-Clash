@@ -138,12 +138,8 @@ func applyTailnetDNS(cfg *yamlx.Map, t Tailnet) {
 	}
 	// Tailnet names resolve to their real addresses, which the IP rules
 	// route, rather than to fake ones.
-	if mode := dns.String("enhanced-mode"); mode == "" || mode == "fake-ip" {
-		var filters []any
-		for _, s := range suffixes(t) {
-			filters = append(filters, "+."+s)
-		}
-		addUnique(dns, "fake-ip-filter", filters...)
+	for _, s := range suffixes(t) {
+		meshRealIP(dns, "+."+s)
 	}
 }
 

@@ -114,6 +114,8 @@ type App struct {
 	win         *mygo.Window
 	lightTimer  *time.Timer
 	lightID     uint64
+	wakeTimer   *time.Timer
+	wakeID      uint64
 	quitting    bool
 	cleaned     bool
 	released    bool // the system proxy is off for good
@@ -699,6 +701,10 @@ func (a *App) cleanup() {
 	a.mu.Lock()
 	done := a.cleaned
 	a.cleaned, a.quitting = true, true
+	if a.wakeTimer != nil {
+		a.wakeTimer.Stop()
+		a.wakeTimer = nil
+	}
 	a.mu.Unlock()
 	if done {
 		return
@@ -726,18 +732,43 @@ var errNotReady = errors.New("the app is starting")
 
 // watchWake restores TUN after the computer wakes: the device and its
 // routes often do not survive sleep, so the core starts again, and lays
-// them out once more.
+// them out once more. Coalesce bursts (such as Windows Modern Standby).
 func (a *App) watchWake() {
-	mygo.Power.OnResume(func() {
+	mygo.Power.OnResume(a.scheduleWake)
+}
+
+func (a *App) scheduleWake() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.quitting || a.ctx.Err() != nil {
+		return
+	}
+	if a.wakeTimer != nil {
+		a.wakeTimer.Stop()
+	}
+	a.wakeID++
+	id := a.wakeID
+	a.wakeTimer = time.AfterFunc(3*time.Second, func() {
+		if !a.claimWake(id) {
+			return
+		}
 		st := a.settings.Get()
 		if !st.Tun.Enabled || a.core.State().Status != coremgr.StatusRunning {
 			return
 		}
-		go func() {
-			time.Sleep(3 * time.Second) // let the network stack settle
-			log.Printf("wake: restarting the core to restore TUN")
-			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
-			a.requestRestart()
-		}()
+		log.Printf("wake: restarting the core to restore TUN")
+		a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
+		a.requestRestart()
 	})
+}
+
+// Stop cannot recall a timer callback already waiting on mu.
+func (a *App) claimWake(id uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.wakeTimer == nil || id != a.wakeID {
+		return false
+	}
+	a.wakeTimer = nil
+	return !a.quitting && a.ctx.Err() == nil
 }

@@ -36,7 +36,7 @@ uri = 'tcp://198.51.100.15:11010'`}}}
 		in := a.inputs(st)
 		in.Base.Tun.Enable = true
 		in.Base.Tun.DNSMode = "native"
-		in.EasyTier = a.et.routes(st.EasyTier)
+		in.EasyTier = a.et.cachedRoutes(st.EasyTier)
 		rt, err := a.profiles.Generate(t.Context(), in)
 		if err != nil {
 			t.Fatal(err)

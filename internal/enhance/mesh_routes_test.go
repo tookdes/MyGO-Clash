@@ -52,6 +52,20 @@ func TestMeshConflictIsExplicit(t *testing.T) {
 	}
 }
 
+func TestMeshAutoRedirectExcludesLearnedSubnets(t *testing.T) {
+	cfg := yamlx.MapOf("tun", yamlx.MapOf("enable", true, "auto-route", true, "auto-redirect", true))
+	et := EasyTier{Mode: "external", Routes: []string{"10.40.0.0/16", "192.0.2.4/32"}, TunExclusions: []string{"192.0.2.4/32"}}
+	if _, err := ApplyMesh(cfg, nil, et); err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Map("tun").Slice("route-exclude-address")
+	for _, p := range et.Routes {
+		if !slices.Contains(got, any(p)) {
+			t.Fatalf("auto-redirect would intercept %s: %v", p, got)
+		}
+	}
+}
+
 func TestMeshRejectsDangerousOverrides(t *testing.T) {
 	for _, route := range []string{"0.0.0.0/0", "127.0.0.1/32", "not a subnet"} {
 		if _, _, err := MeshPrefixes(nil, EasyTier{Routes: []string{route}}); err == nil {

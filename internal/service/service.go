@@ -56,7 +56,9 @@ const (
 // and removes plaintext runtime configs. An older service cannot do this.
 // Revision 6 supervises EasyTier across host crashes, reports the native
 // subnet and preserves sequence routing on reload.
-const Revision = 6
+// Revision 7 verifies Windows EasyTier thread startup and installs SCM
+// recovery actions. An older service cannot acquire them from a GUI update.
+const Revision = 7
 
 // Status describes the service.
 type Status struct {

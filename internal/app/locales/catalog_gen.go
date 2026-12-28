@@ -13,7 +13,7 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hant"
 )
 
-//go:embed [a-z]*.json
+//go:embed *.json
 var files embed.FS
 
 // Catalog holds the messages in en, the source language, and ar, de, es,
@@ -4057,13 +4057,13 @@ func (msgs Messages) EtDiscard() string {
 	return Catalog.Format(msgs.locale, "etDiscard", nil)
 }
 
-// EtEmpty says "Add a profile to configure the embedded node."
+// EtEmpty says "Add a profile or import a config.toml for the external core."
 // in the language the app shows.
 func EtEmpty() string {
 	return Catalog.Say("etEmpty", nil)
 }
 
-// EtEmpty says "Add a profile to configure the embedded node."
+// EtEmpty says "Add a profile or import a config.toml for the external core."
 // in the language of msgs.
 func (msgs Messages) EtEmpty() string {
 	return Catalog.Format(msgs.locale, "etEmpty", nil)
@@ -4129,6 +4129,78 @@ func (msgs Messages) EtHostname() string {
 	return Catalog.Format(msgs.locale, "etHostname", nil)
 }
 
+// EtImport says "Import config file"
+// in the language the app shows.
+func EtImport() string {
+	return Catalog.Say("etImport", nil)
+}
+
+// EtImport says "Import config file"
+// in the language of msgs.
+func (msgs Messages) EtImport() string {
+	return Catalog.Format(msgs.locale, "etImport", nil)
+}
+
+// EtImportAction says "Import"
+// in the language the app shows.
+func EtImportAction() string {
+	return Catalog.Say("etImportAction", nil)
+}
+
+// EtImportAction says "Import"
+// in the language of msgs.
+func (msgs Messages) EtImportAction() string {
+	return Catalog.Format(msgs.locale, "etImportAction", nil)
+}
+
+// EtImportHint says "Paste your EasyTier config.toml. Save the profile to apply it with the external core."
+// in the language the app shows.
+func EtImportHint() string {
+	return Catalog.Say("etImportHint", nil)
+}
+
+// EtImportHint says "Paste your EasyTier config.toml. Save the profile to apply it with the external core."
+// in the language of msgs.
+func (msgs Messages) EtImportHint() string {
+	return Catalog.Format(msgs.locale, "etImportHint", nil)
+}
+
+// EtImportLabel says "config.toml"
+// in the language the app shows.
+func EtImportLabel() string {
+	return Catalog.Say("etImportLabel", nil)
+}
+
+// EtImportLabel says "config.toml"
+// in the language of msgs.
+func (msgs Messages) EtImportLabel() string {
+	return Catalog.Format(msgs.locale, "etImportLabel", nil)
+}
+
+// EtImported says "EasyTier config imported"
+// in the language the app shows.
+func EtImported() string {
+	return Catalog.Say("etImported", nil)
+}
+
+// EtImported says "EasyTier config imported"
+// in the language of msgs.
+func (msgs Messages) EtImported() string {
+	return Catalog.Format(msgs.locale, "etImported", nil)
+}
+
+// EtImportTitle says "Import from an EasyTier config"
+// in the language the app shows.
+func EtImportTitle() string {
+	return Catalog.Say("etImportTitle", nil)
+}
+
+// EtImportTitle says "Import from an EasyTier config"
+// in the language of msgs.
+func (msgs Messages) EtImportTitle() string {
+	return Catalog.Format(msgs.locale, "etImportTitle", nil)
+}
+
 // EtInterface says "Network interface"
 // in the language the app shows.
 func EtInterface() string {
@@ -4177,6 +4249,66 @@ func (msgs Messages) EtManual() string {
 	return Catalog.Format(msgs.locale, "etManual", nil)
 }
 
+// EtModeExternal says "External core"
+// in the language the app shows.
+func EtModeExternal() string {
+	return Catalog.Say("etModeExternal", nil)
+}
+
+// EtModeExternal says "External core"
+// in the language of msgs.
+func (msgs Messages) EtModeExternal() string {
+	return Catalog.Format(msgs.locale, "etModeExternal", nil)
+}
+
+// EtConfigToml says "config.toml"
+// in the language the app shows.
+func EtConfigToml() string {
+	return Catalog.Say("etConfigToml", nil)
+}
+
+// EtConfigToml says "config.toml"
+// in the language of msgs.
+func (msgs Messages) EtConfigToml() string {
+	return Catalog.Format(msgs.locale, "etConfigToml", nil)
+}
+
+// EtConfigTomlHint says "The official easytier-core config, kept verbatim: WebSocket peers, a real TUN device, encryption and every flag are p…"
+// in the language the app shows.
+func EtConfigTomlHint() string {
+	return Catalog.Say("etConfigTomlHint", nil)
+}
+
+// EtConfigTomlHint says "The official easytier-core config, kept verbatim: WebSocket peers, a real TUN device, encryption and every flag are p…"
+// in the language of msgs.
+func (msgs Messages) EtConfigTomlHint() string {
+	return Catalog.Format(msgs.locale, "etConfigTomlHint", nil)
+}
+
+// EtRpcPortal says "RPC portal"
+// in the language the app shows.
+func EtRpcPortal() string {
+	return Catalog.Say("etRpcPortal", nil)
+}
+
+// EtRpcPortal says "RPC portal"
+// in the language of msgs.
+func (msgs Messages) EtRpcPortal() string {
+	return Catalog.Format(msgs.locale, "etRpcPortal", nil)
+}
+
+// EtRpcPortalHint says "Leave blank for the default 127.0.0.1:15888. Pick another port only if the EasyTier GUI still occupies it."
+// in the language the app shows.
+func EtRpcPortalHint() string {
+	return Catalog.Say("etRpcPortalHint", nil)
+}
+
+// EtRpcPortalHint says "Leave blank for the default 127.0.0.1:15888. Pick another port only if the EasyTier GUI still occupies it."
+// in the language of msgs.
+func (msgs Messages) EtRpcPortalHint() string {
+	return Catalog.Format(msgs.locale, "etRpcPortalHint", nil)
+}
+
 // EtName says "Profile name"
 // in the language the app shows.
 func EtName() string {
@@ -4201,13 +4333,37 @@ func (msgs Messages) EtNetwork() string {
 	return Catalog.Format(msgs.locale, "etNetwork", nil)
 }
 
-// EtOff says "EasyTier is off. Choose Embedded to join a network, or System to inspect a local client."
+// EtNodeUp says "Node up, waiting for peers"
+// in the language the app shows.
+func EtNodeUp() string {
+	return Catalog.Say("etNodeUp", nil)
+}
+
+// EtNodeUp says "Node up, waiting for peers"
+// in the language of msgs.
+func (msgs Messages) EtNodeUp() string {
+	return Catalog.Format(msgs.locale, "etNodeUp", nil)
+}
+
+// EtNoPeers says "No peers joined yet — check the network name, secret and peer URLs."
+// in the language the app shows.
+func EtNoPeers() string {
+	return Catalog.Say("etNoPeers", nil)
+}
+
+// EtNoPeers says "No peers joined yet — check the network name, secret and peer URLs."
+// in the language of msgs.
+func (msgs Messages) EtNoPeers() string {
+	return Catalog.Format(msgs.locale, "etNoPeers", nil)
+}
+
+// EtOff says "EasyTier is off. Choose External core to join a network or Installed app to check your local client."
 // in the language the app shows.
 func EtOff() string {
 	return Catalog.Say("etOff", nil)
 }
 
-// EtOff says "EasyTier is off. Choose Embedded to join a network, or System to inspect a local client."
+// EtOff says "EasyTier is off. Choose External core to join a network or Installed app to check your local client."
 // in the language of msgs.
 func (msgs Messages) EtOff() string {
 	return Catalog.Format(msgs.locale, "etOff", nil)

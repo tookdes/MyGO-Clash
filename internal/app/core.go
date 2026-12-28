@@ -218,7 +218,8 @@ func (a *App) inputs(st config.Settings) profiles.Inputs {
 		base.CORSPrivateNetwork = c.Controller.AllowPrivateNetwork
 	}
 	et, _ := a.effectiveEasyTier(st)
-	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st), EasyTier: a.et.routes(et)}
+	mesh := a.et.cachedRoutes(et)
+	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st), EasyTier: mesh}
 	cur, _ := a.profiles.Current()
 	if a.dnsOverride(st, cur.UID) {
 		if m, err := yamlx.Parse([]byte(st.DNS.Config)); err == nil {
@@ -257,6 +258,14 @@ type appliedRoutes struct {
 }
 
 func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly bool) (result error) {
+	// Resolve new peer names before serializing configuration changes. The
+	// watcher refreshes route-only updates. Re-read settings under the lock:
+	// a slow lookup must never apply a superseded network or profile.
+	if !routesOnly && ctx.Err() == nil && (initial == nil || a.core.Control() == initial) {
+		if et, _ := a.effectiveEasyTier(a.settings.Get()); et.Mode == "external" {
+			a.et.routesWithDNS(et, ctx)
+		}
+	}
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
 	if ctx.Err() != nil {

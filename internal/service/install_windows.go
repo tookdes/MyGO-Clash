@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
@@ -60,30 +61,55 @@ func install(cfg Config) error {
 		return err
 	}
 	defer m.Disconnect()
-	if s, err := m.OpenService(p.Label); err == nil {
-		stopAndWait(s)
-		_ = s.Delete()
-		s.Close()
-		time.Sleep(time.Second) // the SCM deletes asynchronously
+	if err := removeService(m, p.Label); err != nil {
+		return err
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	if err := copyExecutable(exe, p.Bin); err != nil {
+	if err := retryWindowsBusy(func() error { return copyExecutable(exe, p.Bin) }); err != nil {
 		return err
 	}
-	s, err := m.CreateService(p.Label, p.Bin, mgr.Config{
-		DisplayName: "MyGO-Clash Service",
-		Description: "Runs the MyGO-Clash core with the privileges TUN mode needs.",
-		StartType:   mgr.StartAutomatic,
-	}, "service", "run", "--name", cfg.Slug, "--owner", cfg.Owner)
+	var s *mgr.Service
+	err = retryWindowsBusy(func() error {
+		var cerr error
+		s, cerr = m.CreateService(p.Label, p.Bin, mgr.Config{
+			DisplayName: "MyGO-Clash Service",
+			Description: "Runs the MyGO-Clash core with the privileges TUN mode needs.",
+			StartType:   mgr.StartAutomatic,
+		}, "service", "run", "--name", cfg.Slug, "--owner", cfg.Owner)
+		return cerr
+	})
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	_ = s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: 2 * time.Second}}, 86400)
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
+	}, 86400); err != nil {
+		return fmt.Errorf("configure service recovery: %w", err)
+	}
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		return fmt.Errorf("configure service failure handling: %w", err)
+	}
 	return s.Start()
+}
+
+func retryWindowsBusy(fn func() error) error {
+	var err error
+	for range 20 {
+		err = fn()
+		if err == nil || (!errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) &&
+			!errors.Is(err, windows.ERROR_SHARING_VIOLATION) &&
+			!errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
+			return err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return err
 }
 
 func uninstall(slug string) error {
@@ -93,28 +119,66 @@ func uninstall(slug string) error {
 		return err
 	}
 	defer m.Disconnect()
-	if s, err := m.OpenService(p.Label); err == nil {
-		stopAndWait(s)
-		_ = s.Delete()
-		s.Close()
+	if err := removeService(m, p.Label); err != nil {
+		return err
 	}
-	time.Sleep(time.Second)
-	_ = os.RemoveAll(filepath.Dir(p.Bin))
-	_ = os.RemoveAll(filepath.Dir(p.Home))
-	return nil
+	if err := retryWindowsBusy(func() error { return os.RemoveAll(filepath.Dir(p.Bin)) }); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Dir(p.Home))
 }
 
-func stopAndWait(s *mgr.Service) {
-	status, err := s.Control(0x00000001) // SERVICE_CONTROL_STOP
-	if err != nil {
-		return
+func removeService(m *mgr.Mgr, name string) error {
+	var s *mgr.Service
+	err := retryWindowsBusy(func() error {
+		var err error
+		s, err = m.OpenService(name)
+		return err
+	})
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil
 	}
-	for i := 0; i < 50 && status.State != 1; i++ { // SERVICE_STOPPED
-		time.Sleep(100 * time.Millisecond)
-		if status, err = s.Query(); err != nil {
-			return
+	if err != nil {
+		return fmt.Errorf("open service %s: %w", name, err)
+	}
+	defer s.Close()
+	return stopAndDelete(s, time.Sleep)
+}
+
+type installedService interface {
+	Control(svc.Cmd) (svc.Status, error)
+	Query() (svc.Status, error)
+	Delete() error
+}
+
+func stopAndDelete(s installedService, sleep func(time.Duration)) error {
+	status, stopErr := s.Control(svc.Stop)
+	// A failed stop may just mean the service is already stopping or stopped.
+	if stopErr != nil {
+		var err error
+		status, err = s.Query()
+		if err != nil {
+			return fmt.Errorf("query service after failed stop: %w", err)
+		}
+		if status.State != svc.Stopped && status.State != svc.StopPending {
+			return fmt.Errorf("stop service: %w", stopErr)
 		}
 	}
+	for i := 0; status.State != svc.Stopped; i++ {
+		if i == 120 {
+			return fmt.Errorf("timeout waiting for service to stop (state %d)", status.State)
+		}
+		sleep(100 * time.Millisecond)
+		var err error
+		status, err = s.Query()
+		if err != nil {
+			return fmt.Errorf("query service during stop: %w", err)
+		}
+	}
+	if err := s.Delete(); err != nil {
+		return fmt.Errorf("delete service: %w", err)
+	}
+	return nil
 }
 
 var (

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -340,6 +341,8 @@ func (a *App) installServiceForTun() {
 }
 
 type sysProxySpec struct {
+	// Diagnostic only: a change here must not cause another WinINet write.
+	omitted       []string
 	want          sysproxy.Proxy
 	pacScript     string
 	guard         bool
@@ -422,21 +425,36 @@ func (a *App) applySystemProxy(st config.Settings) error {
 			want.Bypass = append(want.Bypass, b)
 		}
 	}
-	if st.Tailscale.Mode == "system" && st.Tailscale.Coexist {
-		want.Bypass = append(want.Bypass, "*.ts.net", "100.64.0.0/10")
+	var meshCIDRs []string
+	var tailnet *enhance.Tailnet
+	if a.ts != nil {
+		tailnet = a.ts.tailnet(st)
 	}
 	et, _ := a.effectiveEasyTier(st)
-	if mesh := a.et.routes(et); mesh != nil {
-		var tailnet *enhance.Tailnet
-		if a.ts != nil {
-			tailnet = a.ts.tailnet(st)
+	mesh := a.et.cachedRoutes(et)
+	// Independent of the mesh routing decision: a conflict or a temporarily
+	// unavailable status snapshot cannot revoke the system client's bypass.
+	if st.Tailscale.Mode == "system" && st.Tailscale.Coexist {
+		if !slices.Contains(want.Bypass, "*.ts.net") {
+			want.Bypass = append(want.Bypass, "*.ts.net")
 		}
-		if _, routes, err := enhance.MeshPrefixes(tailnet, *mesh); err == nil {
-			want.Bypass = append(want.Bypass, sysproxy.NetworkBypass(routes)...)
-			if mesh.MagicDNS {
-				want.Bypass = append(want.Bypass, "*."+mesh.Zone)
+		meshCIDRs = append(meshCIDRs, enhance.TailnetIPv4, enhance.TailnetIPv6)
+	}
+	if mesh != nil {
+		if _, routes, err := enhance.MeshPrefixes(tailnet, *mesh); err != nil {
+			// ApplyMesh reports the actual conflict to the user. Don't
+			// bypass an unapproved EasyTier route on an older live config.
+			log.Printf("system proxy: skipping conflicting EasyTier routes: %v", err)
+		} else {
+			meshCIDRs = append(meshCIDRs, routes...)
+			if z := "*." + mesh.Zone; mesh.MagicDNS && !slices.Contains(want.Bypass, z) {
+				want.Bypass = append(want.Bypass, z)
 			}
 		}
+	}
+	var omitted []string
+	if !sp.PAC {
+		want.Bypass, omitted = sysproxy.AppendNetworkBypass(want.Bypass, meshCIDRs, sp.UseDefaultBypass)
 	}
 	if sp.PAC {
 		url, err := a.pac.Serve(sysproxy.RenderPAC(sp.PACScript, sp.Host, st.Clash.MixedPort))
@@ -445,13 +463,17 @@ func (a *App) applySystemProxy(st config.Settings) error {
 		}
 		want.PAC = url
 	}
+	previousOmissions := a.lastSysSpec.omitted
 	spec := sysProxySpec{
+		omitted:       omitted,
 		want:          want,
 		pacScript:     sp.PACScript,
 		guard:         sp.Guard,
 		guardInterval: sp.GuardInterval,
 	}
 	if a.lastSysApplied && a.snapshot().SystemProxy && sysProxySpecEqual(a.lastSysSpec, spec) {
+		a.lastSysSpec.omitted = omitted
+		a.warnBypass(previousOmissions, omitted)
 		return nil
 	}
 	a.guard.Stop()
@@ -472,6 +494,7 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	if err != nil {
 		return err
 	}
+	a.warnBypass(previousOmissions, omitted)
 	if sp.Guard && a.setSysProxy == nil {
 		a.guard.OnFix = func() { log.Printf("the system proxy was changed; set it again") }
 		a.guard.OnFail = func(err error) {
@@ -482,6 +505,18 @@ func (a *App) applySystemProxy(st config.Settings) error {
 		a.guard.Stop()
 	}
 	return nil
+}
+
+func (a *App) warnBypass(previous, omitted []string) {
+	if len(omitted) == 0 || slices.Equal(previous, omitted) {
+		return
+	}
+	detail := strings.Join(omitted, ", ")
+	log.Printf("system proxy: bypass budget exceeded; omitted networks: %s", detail)
+	if len(omitted) > 3 {
+		detail = strings.Join(omitted[:3], ", ") + " …"
+	}
+	a.notify(Notice{Level: "warning", Message: tr(a, "bypassLimit"), Detail: detail, Page: "settings/network"})
 }
 
 func errString(err error) string {
