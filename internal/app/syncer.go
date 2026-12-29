@@ -1009,7 +1009,12 @@ func (a *App) localBackups() []cloudsync.BackupInfo {
 		}
 		out = append(out, cloudsync.BackupInfo{Name: e.Name(), Size: fi.Size(), Created: t, Device: dev})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Created.Equal(out[j].Created) {
+			return out[i].Name > out[j].Name
+		}
+		return out[i].Created.After(out[j].Created)
+	})
 	return out
 }
 
@@ -1020,17 +1025,40 @@ func (a *App) createLocalBackup() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return a.saveLocalBackup(snap)
+}
+
+func (a *App) saveLocalBackup(snap cloudsync.Snapshot) (string, error) {
+	a.backupMu.Lock()
+	defer a.backupMu.Unlock()
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return "", err
 	}
-	name := cloudsync.BackupName(snap.Created, a.syncer.deviceName())
+	// Manual, scheduled and pre-update backups can land in the same second.
+	base := cloudsync.BackupName(snap.Created, a.syncer.deviceName())
+	name := base
+	for i := 1; ; i++ {
+		_, err := os.Lstat(filepath.Join(a.dirs.Backups, name))
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		name = fmt.Sprintf("%s_%06d.bin", strings.TrimSuffix(base, ".bin"), i)
+	}
 	if err := a.sealer.WriteFile(filepath.Join(a.dirs.Backups, name), data, localBackupLabel); err != nil {
 		return "", err
 	}
 	keep := a.settings.Get().Backup.Keep
-	for i, b := range a.localBackups() {
-		if i >= keep {
+	// Never prune the snapshot just created, even after a clock rollback.
+	for _, b := range a.localBackups() {
+		if b.Name == name {
+			continue
+		}
+		keep--
+		if keep <= 0 {
 			_ = os.Remove(filepath.Join(a.dirs.Backups, b.Name))
 		}
 	}

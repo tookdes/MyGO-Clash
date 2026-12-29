@@ -8,9 +8,41 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/cloudsync"
+	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/paths"
 )
+
+func TestSameSecondBackupRetention(t *testing.T) {
+	a, _ := newSyncTestApp(t)
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.Backup.Keep = 2 }); err != nil {
+		t.Fatal(err)
+	}
+	snap := cloudsync.Snapshot{Created: time.Unix(1000000000, 0), Version: "first"}
+	one, err := a.saveLocalBackup(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Version = "second"
+	two, err := a.saveLocalBackup(snap)
+	if err != nil || one == two {
+		t.Fatal("overwrote earlier backup", err)
+	}
+	if old, err := a.readLocalBackup(one); err != nil || old.Version != "first" {
+		t.Fatal(old, err)
+	}
+	snap.Created = snap.Created.Add(-time.Hour)
+	snap.Version = "newest"
+	three, err := a.saveLocalBackup(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.readLocalBackup(three); err != nil || got.Version != "newest" || len(a.localBackups()) != 2 {
+		t.Fatal("retention deleted new backup after clock rollback", got, err)
+	}
+}
 
 func TestBackupFailureDoesNotMarkUpdateComplete(t *testing.T) {
 	c := &updateChecker{file: filepath.Join(t.TempDir(), "check.json"), backedUp: "old"}
