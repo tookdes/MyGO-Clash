@@ -386,6 +386,9 @@ func waitHealthy(ctx context.Context, c *coreapi.Client, proc Process) (coreapi.
 
 // supervise restarts the core when it dies, with a growing delay.
 func (m *Manager) supervise(ctx context.Context, gen int) {
+	// Only retry cleanup of an instance that passed launch health checks.
+	// A failed Start may instead have returned an unowned process guard.
+	var retryDone <-chan struct{}
 	for {
 		m.mu.Lock()
 		proc := m.proc
@@ -407,8 +410,8 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			case <-health.C:
 				c := m.Control()
 				if c == nil {
-					if proc == nil {
-						break watch // never started: retry
+					if proc == nil || (retryDone != nil && done == retryDone) {
+						break watch // never started, or retry one bounded Stop per tick
 					}
 					continue
 				}
@@ -431,7 +434,7 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 		health.Stop()
 		m.lifecycle.Lock()
 		m.mu.Lock()
-		if gen != m.gen || !m.wantRun || ctx.Err() != nil {
+		if gen != m.gen || !m.wantRun || ctx.Err() != nil || (m.proc != nil && m.proc.Done() != done) {
 			m.mu.Unlock()
 			m.lifecycle.Unlock()
 			return
@@ -454,9 +457,13 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			m.setState(func(s *State) {
 				s.Status, s.Error, s.Privileged = StatusError, err.Error(), false
 			})
+			if client != nil && proc.PID() > 0 {
+				retryDone = done
+			}
 			m.lifecycle.Unlock()
-			continue // no control client: watch only for exit or cancellation
+			continue
 		}
+		retryDone = nil
 		m.mu.Lock()
 		m.restarts++
 		n := m.restarts

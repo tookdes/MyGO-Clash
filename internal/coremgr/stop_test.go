@@ -199,6 +199,103 @@ func TestLostServiceStartResponse(t *testing.T) {
 	}
 }
 
+type recoveringService struct {
+	status  service.Status
+	stops   int
+	fail    bool
+	replace bool
+}
+
+func (s *recoveringService) StartCore(context.Context, service.StartRequest) (service.Status, error) {
+	return s.status, nil
+}
+func (s *recoveringService) Status(context.Context) (service.Status, error) { return s.status, nil }
+func (s *recoveringService) StopCore(_ context.Context, pid int) error {
+	if pid != 42 {
+		panic("wrong PID")
+	}
+	s.stops++
+	if s.fail {
+		return context.DeadlineExceeded
+	}
+	if s.replace {
+		s.status.CorePID = 99
+	}
+	if s.status.CorePID == pid {
+		s.status = service.Status{}
+	}
+	return nil // also a successful no-op for a different PID
+}
+
+func TestSuperviseFailedStop(t *testing.T) {
+	for _, scenario := range []string{"recover", "manual stop", "replacement", "service restart", "stop no-op"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &recoveringService{status: service.Status{PID: 7, StartedAt: time.Now(), CoreRunning: true, CorePID: 42}, fail: true}
+				proc, err := (ServiceLauncher{Client: s}).Start(t.Context(), coreapi.Bootstrap{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := proc.(*serviceProc)
+				ctx, cancel := context.WithCancel(t.Context())
+				c := coreapi.New("")
+				c.Close() // Health fails locally without dialing
+				starts := 0
+				m := &Manager{Bootstrap: fakeBoot, proc: p, client: c, wantRun: true, cancel: cancel,
+					launcher: fakeLaunch(func() (Process, error) {
+						starts++
+						return nil, errors.New("replacement attempted")
+					})}
+				defer func() {
+					cancel()
+					synctest.Wait()
+					p.finish(nil)
+				}()
+				go m.supervise(ctx, 0)
+				advance := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+				advance(39 * time.Second)
+				if s.stops != 1 || starts != 0 || m.Control() != nil || m.State().Status != StatusError {
+					t.Fatalf("stops=%d starts=%d state=%+v", s.stops, starts, m.State())
+				}
+				switch scenario {
+				case "recover":
+					advance(10 * time.Second)
+					if s.stops != 2 || starts != 0 || exited(p) {
+						t.Fatalf("while stalled: stops=%d starts=%d", s.stops, starts)
+					}
+					s.fail = false
+					advance(3 * time.Second)
+					if s.stops != 3 || starts != 1 || !exited(p) {
+						t.Fatalf("after recovery: stops=%d starts=%d", s.stops, starts)
+					}
+				case "manual stop":
+					m.Stop(t.Context())
+					s.fail = false
+					advance(time.Minute)
+					if s.stops != 2 || starts != 0 {
+						t.Fatalf("after Stop: stops=%d starts=%d", s.stops, starts)
+					}
+				case "replacement", "service restart", "stop no-op":
+					s.fail = false
+					wantStops := 1
+					switch scenario {
+					case "replacement":
+						s.status.CorePID = 99
+					case "service restart":
+						s.status.StartedAt = time.Now()
+					case "stop no-op":
+						s.replace, wantStops = true, 2
+					}
+					advance(time.Minute)
+					if starts != 0 || exited(p) || s.stops != wantStops || !s.status.CoreRunning {
+						t.Fatalf("replacement not protected: starts=%d stops=%d status=%+v", starts, s.stops, s.status)
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestFailedLaunchRetainsProcess(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failed, denied := errors.New("bootstrap failed"), errors.New("kill denied")
