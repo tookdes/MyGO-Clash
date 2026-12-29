@@ -89,8 +89,8 @@ func (c change) owns(v value) bool {
 	return v == c.Written || (c.Prior != nil && v == *c.Prior)
 }
 
-// A bypass-only edit must not strand applications on a dead local port.
-// All routing fields still have to match. Keep the user's new exceptions.
+// Bypass, auto-detect and stale inactive WinINet fields must not strand
+// applications on a dead local port. All active routes must still match.
 func (c change) restoreValue(cur value) (value, bool) {
 	if c.owns(cur) {
 		return c.Original, true
@@ -103,11 +103,26 @@ func (c change) restoreValue(cur value) (value, bool) {
 			match := *v
 			// INTERNET_PER_CONN_FLAGS also carries an independent auto-detect
 			// setting. Never leave the local endpoint behind for such an edit.
-			const autoDetect uint32 = 0x8
+			const manual, pac, autoDetect uint32 = 0x2, 0x4, 0x8
+			// A partial LAN write may leave the previous, disabled string
+			// in the OS. It does not change where requests are routed.
+			switch v.Flags & (manual | pac) {
+			case manual:
+				match.PAC = cur.PAC
+			case pac:
+				match.Server = cur.Server
+			}
 			match.Bypass = cur.Bypass
 			match.Flags = (match.Flags &^ autoDetect) | (cur.Flags & autoDetect)
 			if match == cur {
 				out := c.Original
+				// Never activate an edited, inactive endpoint upon release.
+				if cur.PAC != v.PAC && out.Flags&pac == 0 {
+					out.PAC = cur.PAC
+				}
+				if cur.Server != v.Server && out.Flags&manual == 0 {
+					out.Server = cur.Server
+				}
 				if cur.Bypass != v.Bypass {
 					out.Bypass = cur.Bypass
 				}

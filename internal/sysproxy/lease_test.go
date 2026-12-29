@@ -147,6 +147,58 @@ func TestLeaseProtectsBeforeWritingAndRetries(t *testing.T) {
 	}
 }
 
+type partialLAN struct {
+	*fakeOS
+	want, observed value
+	afterWrite     error
+}
+
+func (b *partialLAN) plan(target, value, Proxy) (value, error) { return b.want, nil }
+func (b *partialLAN) write(k target, v value) error {
+	if v == b.want {
+		b.current[k] = b.observed
+		return b.afterWrite
+	}
+	return b.fakeOS.write(k, v)
+}
+
+func TestLeasePartialLANWriteMustNotLoseOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		original, want, observed value
+	}{
+		{"inactive PAC", value{Flags: 5, PAC: "http://corp/pac"}, value{Flags: 3, Server: "127.0.0.1:7897"}, value{Flags: 3, Server: "127.0.0.1:7897", PAC: "http://corp/pac"}},
+		{"inactive server", value{Flags: 3, Server: "corp:8080"}, value{Flags: 5, PAC: "http://localhost/pac"}, value{Flags: 5, PAC: "http://localhost/pac", Server: "corp:8080"}},
+	} {
+		for _, writeErr := range []error{nil, errors.New("interrupted")} {
+			t.Run(tc.name, func(t *testing.T) {
+				l, b := fakeLease(t)
+				k := target{Field: "LAN"}
+				b.keys = []target{k}
+				b.current[k] = tc.original
+				l.os = &partialLAN{b, tc.want, tc.observed, writeErr}
+				if err := l.Set(Proxy{Enabled: true}); err == nil {
+					t.Fatal("partial result was accepted")
+				}
+				if b.current[k] != tc.original {
+					t.Fatalf("rollback abandoned a local endpoint: %+v", b.current[k])
+				}
+				// Also cover an inactive-field edit after a successful switch.
+				b.current[k] = tc.observed
+				c := change{Target: k, Written: tc.want, Original: tc.original}
+				if err := l.restore([]change{c}); err != nil || b.current[k] != tc.original {
+					t.Fatal("lost route on release", err, b.current[k])
+				}
+				external := tc.observed
+				external.Flags = 7 // both endpoints now enabled by someone else
+				if _, owned := c.restoreValue(external); owned {
+					t.Fatal("claimed an external routing change")
+				}
+			})
+		}
+	}
+}
+
 func TestLeaseExternalAutoDetectAndNormalizedBypass(t *testing.T) {
 	l, b := fakeLease(t)
 	k := target{Field: "LAN"}
