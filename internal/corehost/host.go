@@ -480,7 +480,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 			}
 		}()
 	}
-	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings, MixedPort: mixed, TunEnabled: &tunEnabled})
+	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings, MixedPort: mixed, TunEnabled: &tunEnabled, Mode: tunnel.Mode().String()})
 }
 
 // bindTailscale swaps the placeholder outbound of the tailnet, a reject

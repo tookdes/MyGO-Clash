@@ -227,8 +227,9 @@ func (t *trayUI) rebuild() {
 func (t *trayUI) build() {
 	a := t.a
 	st := a.settings.Get()
-	s := a.snapshot()
 	view := t.view()
+	s := a.snapshot()
+	selected := s.modeForUI(st.Clash.Mode)
 	node := leafNode(view, s.Mode)
 	t.mu.Lock()
 	t.menuKey = menuKey(s)
@@ -245,13 +246,13 @@ func (t *trayUI) build() {
 	modes := []*mygo.MenuItem{}
 	for _, m := range []string{"rule", "global", "direct"} {
 		mode := m
-		modes = append(modes, &mygo.MenuItem{Label: tr(a, m), Type: mygo.MenuItemRadio, Checked: st.Clash.Mode == m,
+		modes = append(modes, &mygo.MenuItem{Label: tr(a, m), Type: mygo.MenuItemRadio, Checked: selected == m,
 			Click: func(*mygo.MenuItem, *mygo.Window) { go a.setMode("tray", mode) }})
 	}
 	if st.Tray.InlineModes {
 		items = append(items, modes...)
 	} else {
-		items = append(items, &mygo.MenuItem{Label: tr(a, "mode") + ": " + tr(a, st.Clash.Mode), Submenu: modes})
+		items = append(items, &mygo.MenuItem{Label: tr(a, "mode") + ": " + tr(a, selected), Submenu: modes})
 	}
 
 	if st.Tray.Groups != "off" {
@@ -274,7 +275,7 @@ func (t *trayUI) build() {
 		items = append(items, t.tailscale())
 	}
 	items = append(items, mygo.Separator())
-	items = append(items, item("copyEnv", func() { mygo.Clipboard.WriteText(envCommand(a.settings.Get())) }))
+	items = append(items, item("copyEnv", func() { AppService{a}.CopyEnv() }))
 	items = append(items, &mygo.MenuItem{Label: tr(a, "openDir"), Submenu: []*mygo.MenuItem{
 		item("dataDir", func() { _ = mygo.Shell.OpenPath(a.dirs.Data) }),
 		item("coreDir", func() { _ = mygo.Shell.OpenPath(a.dirs.Core) }),

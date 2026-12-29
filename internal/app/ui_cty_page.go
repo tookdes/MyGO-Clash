@@ -113,15 +113,13 @@ func (m *mainUI) connectivityView() {
 	}
 	c.Post(func() {
 		st := m.stateRead()
-		cfg := m.settingsRead()
 		running := st.Core.Status == coremgr.StatusRunning
-		updateExit(homeKey{m.runtime, m.selection, running, cfg.Clash.Mode}, homeKey{})
+		updateExit(homeKey{m.runtime, m.selection, running, m.modeRead()}, homeKey{})
 		m.ctyStart(running)
 	})
 	ui.Watch(func() homeKey {
 		st := m.stateRead()
-		cfg := m.settingsRead()
-		return homeKey{m.runtimeSig.Get(), m.selectionSig.Get(), st.Core.Status == coremgr.StatusRunning, cfg.Clash.Mode}
+		return homeKey{m.runtimeSig.Get(), m.selectionSig.Get(), st.Core.Status == coremgr.StatusRunning, m.modeRead()}
 	}, updateExit)
 	ui.Watch(func() uint64 { return m.stateRead().Core.Session }, func(_, _ uint64) {
 		m.ctyStart(runningFn())

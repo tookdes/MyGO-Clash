@@ -637,7 +637,7 @@ func (m *mainUI) watchDash(c *ui.Context) {
 	c.Post(func() { m.loadDash(c) })
 	ui.Watch(func() homeKey {
 		ready := m.stateRead().Ready
-		mode := m.settingsRead().Clash.Mode
+		mode := m.modeRead()
 		return homeKey{m.runtimeSig.Get(), m.selectionSig.Get(), ready, mode}
 	}, func(_, _ homeKey) {
 		m.loadDash(c)
@@ -664,7 +664,7 @@ func (m *mainUI) loadDash(c *ui.Context) {
 	h, a := &m.home, m.a
 	h.ensure()
 	ready := m.state.Ready
-	mode := m.st.Clash.Mode
+	mode := m.state.modeForUI(m.st.Clash.Mode)
 	if key := (homeKey{m.runtime, m.selection, ready, mode}); key != h.loaded && !h.viewLoading {
 		h.loaded = key
 		if p := a.probe(); ready && p != nil {
@@ -881,17 +881,7 @@ func (m *mainUI) compassTile(t ui.Element) {
 	}
 	modes := func() {
 		// How the traffic is routed, which was a tile of its own.
-		modeKeys := []string{"rule", "global", "direct"}
-		curFn := func() int { return slices.Index(modeKeys, m.settingsRead().Clash.Mode) }
-		m.segmented("mode", curFn, func(i int) {
-			if i >= 0 && i < len(modeKeys) && modeKeys[i] != m.st.Clash.Mode {
-				md := modeKeys[i]
-				st := m.st
-				st.Clash.Mode = md // at once; the settings confirm
-				m.setSettings(st)
-				m.run(locales.CommonFailed(), func() error { return Core{a}.SetMode(context.Background(), md) }, nil)
-			}
-		}, locales.ModeRule, locales.ModeGlobal, locales.ModeDirect)
+		m.modeSwitch()
 	}
 	t.Children(func() {
 		ui.DynamicOn(sideFn, func(side bool) {
@@ -994,7 +984,7 @@ func (m *mainUI) exitTile(t ui.Element) {
 	d.ensure()
 	modeKeyFn := func() string {
 		s := m.stateRead()
-		mode := m.settingsRead().Clash.Mode
+		mode := m.modeRead()
 		_ = h.viewSig.Get()
 		g, _ := m.heroGroup()
 		switch {
@@ -1223,7 +1213,7 @@ func (m *mainUI) exitTile(t ui.Element) {
 // one in use sliding to the one chosen.
 func (m *mainUI) modeTile(t ui.Element) {
 	a := m.a
-	curFn := func() string { return m.settingsRead().Clash.Mode }
+	curFn := m.modeRead
 	t.Style(style.Padding(12), style.Gap(4))
 	thumb := segThumb{t.ID()}
 	t.Children(func() {
@@ -1274,9 +1264,6 @@ func (m *mainUI) modeTile(t ui.Element) {
 					m.openSheet("mode")
 					return
 				}
-				st := m.st
-				st.Clash.Mode = md // at once; the settings confirm
-				m.setSettings(st)
 				m.run(locales.CommonFailed(), func() error { return Core{a}.SetMode(context.Background(), md) }, nil)
 			})
 		}
@@ -1367,7 +1354,7 @@ func (m *mainUI) routesTile(t ui.Element) {
 		exit, cc string
 		delay    int
 	}
-	quiet := ui.AnimateTo(func() float32 { return map[bool]float32{true: 0.45, false: 1}[m.settingsRead().Clash.Mode != "rule"] }, ui.Animation{Duration: 250 * time.Millisecond, NonMotion: true})
+	quiet := ui.AnimateTo(func() float32 { return map[bool]float32{true: 0.45, false: 1}[m.modeRead() != "rule"] }, ui.Animation{Duration: 250 * time.Millisecond, NonMotion: true})
 	t.Style(style.Padding(10), style.Gap(6), ui.LiveOpacity(quiet))
 	t.Children(func() {
 		ui.Show(func() bool { return len(groupsMemo.Get()) == 0 }, func() {
@@ -1871,7 +1858,7 @@ func (m *mainUI) heroGroup() (*ProxyGroup, map[string]*ProxyGroup) {
 	}
 	if v.Global != nil {
 		byName[v.Global.Name] = v.Global
-		if m.st.Clash.Mode == "global" {
+		if m.state.modeForUI(m.st.Clash.Mode) == "global" {
 			return v.Global, byName
 		}
 	}
@@ -2087,7 +2074,7 @@ func (m *mainUI) routePills() {
 		delay    int
 	}
 	ui.Show(func() bool { return len(groupsMemo.Get()) > 0 }, func() {
-		quiet := ui.AnimateTo(func() float32 { return map[bool]float32{true: 0.45, false: 1}[m.settingsRead().Clash.Mode != "rule"] }, ui.Animation{Duration: 250 * time.Millisecond, NonMotion: true})
+		quiet := ui.AnimateTo(func() float32 { return map[bool]float32{true: 0.45, false: 1}[m.modeRead() != "rule"] }, ui.Animation{Duration: 250 * time.Millisecond, NonMotion: true})
 		// The pills keep their lines whole: the board makes the tile as tall
 		// as they wrap to, three lines at most, and any further line is left out whole.
 		row := ui.Row().Key("routes").Style(

@@ -97,6 +97,7 @@ type ApplyRequest struct {
 
 // ApplyResponse reports how applying went.
 type ApplyResponse struct {
+	Mode       string   `json:"mode,omitempty"` // observed tunnel mode; absent on older cores
 	MixedPort  int      `json:"mixedPort"`
 	TunEnabled *bool    `json:"tunEnabled,omitempty"` // nil on older services; read /configs instead
 	ConfigHash string   `json:"configHash"`

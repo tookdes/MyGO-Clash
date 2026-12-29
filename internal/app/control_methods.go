@@ -739,13 +739,21 @@ func ctlMode(ctx context.Context, a *App, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains([]string{"rule", "global", "direct"}, args.Mode) {
+	if !validMode(args.Mode) {
 		return nil, fmt.Errorf("mode is rule, global or direct, not %q", args.Mode)
+	}
+	// Control requests target the running core, not the next startup.
+	if !a.snapshot().Ready {
+		return nil, coremgr.ErrNotRunning
 	}
 	if err := (Core{a}).SetMode(ctx, args.Mode); err != nil {
 		return nil, err
 	}
-	return map[string]string{"mode": args.Mode}, nil
+	s := a.snapshot()
+	if !s.Ready {
+		return nil, coremgr.ErrNotRunning
+	}
+	return map[string]string{"mode": s.Mode}, nil
 }
 
 // --- rules, logs, Tailscale, the core

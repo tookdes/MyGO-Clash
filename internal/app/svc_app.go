@@ -98,7 +98,13 @@ func (s AppService) CopyText(text string) { mygo.Clipboard.WriteText(text) }
 
 // EnvCommand returns the shell command that points programs at the proxy,
 // for the shell of the settings.
-func (s AppService) EnvCommand() string { return envCommand(s.a.settings.Get()) }
+func (s AppService) EnvCommand() string {
+	st, state := s.a.settings.Get(), s.a.snapshot()
+	if state.Ready && state.MixedPort > 0 {
+		st.Clash.MixedPort = state.MixedPort
+	}
+	return envCommand(st)
+}
 
 func envCommand(st config.Settings) string {
 	host := st.SystemProxy.Host
@@ -122,7 +128,7 @@ func envCommand(st config.Settings) string {
 
 // CopyEnv copies the environment command.
 func (s AppService) CopyEnv() string {
-	cmd := envCommand(s.a.settings.Get())
+	cmd := s.EnvCommand()
 	mygo.Clipboard.WriteText(cmd)
 	return cmd
 }

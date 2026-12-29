@@ -784,7 +784,7 @@ func (m *mainUI) takeoverWays() {
 // one in use is in the accent's soft fill; a press uses another.
 func (m *mainUI) modeCards() {
 	a := m.a
-	curFn := func() string { return m.settingsRead().Clash.Mode }
+	curFn := m.modeRead
 	m.panelLabel(locales.HomeMode)
 	ui.Row().Style(style.Gap(10), style.Wrap(true)).Children(func() {
 		for _, md := range []string{"rule", "global", "direct"} {
@@ -839,9 +839,6 @@ func (m *mainUI) modeCards() {
 			})
 			b.OnClick(func() {
 				if !onFn() {
-					st := m.st
-					st.Clash.Mode = md // at once; the settings confirm
-					m.setSettings(st)
 					m.run(locales.CommonFailed(), func() error { return Core{a}.SetMode(context.Background(), md) }, nil)
 				}
 			})
@@ -2055,7 +2052,7 @@ func (m *mainUI) corePanel() {
 				}
 				return locales.CoreSidecar()
 			}, "")
-			m.badge(func() string { return m.T("mode." + m.settingsRead().Clash.Mode) }, "info")
+			m.badge(func() string { return m.T("mode." + m.modeRead()) }, "info")
 			ui.Show(func() bool { return m.stateRead().Core.PID != 0 }, func() {
 				m.badge(func() string { return fmt.Sprintf("PID %d", m.stateRead().Core.PID) }, "")
 			})

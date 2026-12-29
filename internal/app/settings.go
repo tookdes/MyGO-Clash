@@ -216,6 +216,34 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 	return errors.Join(errs...)
 }
 
+func validMode(mode string) bool {
+	return mode == "rule" || mode == "global" || mode == "direct"
+}
+
+// While offline, the controls edit the mode for the next start. Once ready,
+// only the running core can confirm a change, not a successful settings save.
+func (s AppState) modeForUI(saved string) string {
+	if s.Ready && validMode(s.Mode) {
+		return s.Mode
+	}
+	return saved
+}
+
+func (a *App) requestMode(ctx context.Context, mode string) error {
+	if !validMode(mode) {
+		return errors.New("invalid proxy mode")
+	}
+	old, cur, err := a.settings.Update(func(s *config.Settings) { s.Clash.Mode = mode })
+	if err != nil {
+		return err
+	}
+	if old.Clash.Mode == cur.Clash.Mode {
+		// An earlier request may have only reached the settings file.
+		return a.patchMode(ctx)
+	}
+	return a.settingsChanged(ctx, old, cur)
+}
+
 // patchMode switches the mode of the running core without a reload.
 func (a *App) patchMode(ctx context.Context) error {
 	// A concurrent first apply may already have read the previous mode.
@@ -227,23 +255,45 @@ func (a *App) patchMode(ctx context.Context) error {
 	if c == nil || a.snapshot().Mode == mode {
 		return nil
 	}
-	if err := c.PatchGeneral(ctx, coreapi.GeneralPatch{Mode: mode}); err != nil {
+	observed := mode
+	err := c.PatchGeneral(ctx, coreapi.GeneralPatch{Mode: mode})
+	if err != nil {
+		// A missing response isn't a rejection. Check the same session once;
+		// never promote an unconfirmed setting when the read also fails.
+		var api *coreapi.APIError
+		if ctx.Err() != nil || (errors.As(err, &api) && api.Status >= 400 && api.Status < 500) {
+			return err
+		}
+		check, cancel := context.WithTimeout(ctx, time.Second)
+		rc, readErr := c.Configs(check)
+		cancel()
+		if readErr != nil || !validMode(rc.Mode) {
+			return err
+		}
+		observed = rc.Mode
+	}
+	confirmed := false
+	a.updateState(func(s *AppState) {
+		if s.Ready && a.core.Client() == c {
+			s.Mode, confirmed = observed, true
+		}
+	})
+	if !confirmed {
+		return context.Canceled
+	}
+	if observed != mode {
 		return err
 	}
 	if a.settings.Get().AutoCloseConnections {
 		_ = c.CloseAllConnections(ctx)
 	}
-	if a.core.Client() != c {
-		return context.Canceled
-	}
-	a.updateState(func(s *AppState) { s.Mode = mode })
 	return nil
 }
 
 // setMode switches the mode, from the tray, a shortcut or the panel, the
 // source.
 func (a *App) setMode(source, mode string) {
-	if _, err := a.updateSettings(from(context.Background(), source), func(s *config.Settings) { s.Clash.Mode = mode }); err != nil {
+	if err := a.requestMode(from(context.Background(), source), mode); err != nil {
 		a.notifyErr("", tr(a, "modeFailed"), err)
 	}
 }

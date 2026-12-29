@@ -13,7 +13,6 @@ import (
 	"github.com/egoist/mygo"
 
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
-	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -135,7 +134,7 @@ func (s Proxies) View(ctx context.Context) (ProxiesView, error) {
 	if err != nil {
 		return ProxiesView{}, err
 	}
-	v := ProxiesView{Mode: s.a.settings.Get().Clash.Mode, Groups: []ProxyGroup{}, Proxies: []ProxyItem{}, Providers: []ProviderView{}}
+	v := ProxiesView{Groups: []ProxyGroup{}, Proxies: []ProxyItem{}, Providers: []ProviderView{}}
 	var order []string
 	if rt := s.a.runtimeConfig(); rt != nil {
 		for _, g := range rt.Core.Slice("proxy-groups") {
@@ -177,6 +176,10 @@ func (s Proxies) View(ctx context.Context) (ProxiesView, error) {
 		}
 		sort.Slice(v.Providers, func(i, j int) bool { return v.Providers[i].Name < v.Providers[j].Name })
 	}
+	if s.a.core.Client() != c {
+		return ProxiesView{}, context.Canceled
+	}
+	v.Mode = s.a.snapshot().Mode
 	return v, nil
 }
 
@@ -538,8 +541,7 @@ func (s Core) Restart(ctx context.Context) error {
 
 // SetMode switches the mode: rule, global or direct.
 func (s Core) SetMode(ctx context.Context, mode string) error {
-	_, err := s.a.updateSettings(from(ctx, "window"), func(st *config.Settings) { st.Clash.Mode = mode })
-	return err
+	return s.a.requestMode(from(ctx, "window"), mode)
 }
 
 // Reapply generates and applies the configuration again.

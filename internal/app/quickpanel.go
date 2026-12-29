@@ -300,14 +300,15 @@ func (p *quickPanel) load(win *mygo.Window) {
 	if win == nil {
 		return
 	}
-	st, state, ts, pv := p.a.settings.Get(), p.a.snapshot(), p.a.ts.current(), p.a.profilesView()
+	st, ts, pv := p.a.settings.Get(), p.a.ts.current(), p.a.profilesView()
 	win.Update(func() {
 		p.ensure()
+		state := p.a.snapshot() // a queued load can cross a successful switch
 		p.st, p.state, p.ts = st, state, ts
 		p.stSig.Set(st)
 		p.stateSig.Set(state)
 		p.tsSig.Set(ts)
-		p.selected = slices.Index([]string{"rule", "global", "direct"}, st.Clash.Mode)
+		p.selected = slices.Index([]string{"rule", "global", "direct"}, state.modeForUI(st.Clash.Mode))
 		p.selectedSig.Set(p.selected)
 		if !p.sysSw.busy() {
 			p.sysOn = state.SystemProxy
@@ -761,8 +762,6 @@ func (p *quickPanel) view() {
 					if p.selectedSig.Peek() == i {
 						return
 					}
-					p.selected = i
-					p.selectedSig.Set(i)
 					go a.setMode("quick panel", mode)
 				})
 			}

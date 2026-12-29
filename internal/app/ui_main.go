@@ -243,6 +243,10 @@ func (m *mainUI) settingsRead() config.Settings {
 	return m.st
 }
 
+func (m *mainUI) modeRead() string {
+	return m.stateRead().modeForUI(m.settingsRead().Clash.Mode)
+}
+
 func (m *mainUI) stateRead() AppState {
 	if m.stateSig != nil {
 		return m.stateSig.Get()

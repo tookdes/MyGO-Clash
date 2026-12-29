@@ -216,9 +216,7 @@ func (m *mainUI) banner(tone string, text any, action func()) {
 // depend on it.
 func (m *mainUI) modeSwitch() {
 	modes := []string{"rule", "global", "direct"}
-	m.segmented("mode", func() int { return slices.Index(modes, m.settingsRead().Clash.Mode) }, func(i int) {
-		m.st.Clash.Mode = modes[i] // at once; the settings confirm
-		m.stSig.Set(m.st)
+	m.segmented("mode", func() int { return slices.Index(modes, m.modeRead()) }, func(i int) {
 		m.run(locales.CommonFailed(), func() error { return Core{m.a}.SetMode(context.Background(), modes[i]) }, nil)
 	}, locales.ModeRule, locales.ModeGlobal, locales.ModeDirect)
 }
@@ -236,7 +234,7 @@ func (m *mainUI) proxiesView() {
 		m.modeSwitch()
 	})
 
-	modeFn := func() string { return m.settingsRead().Clash.Mode }
+	modeFn := m.modeRead
 	runningFn := func() bool { return m.stateRead().Core.Status == coremgr.StatusRunning }
 
 	groupsMemo := ui.NewMemoFunc(func() []*ProxyGroup {

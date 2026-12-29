@@ -388,7 +388,11 @@ func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly b
 	s := &a.state
 	s.ConfigError, s.AppliedAt = errString(listenerErr), now
 	s.ProfileUID, s.ProfileName = rt.ProfileUID, rt.ProfileName
-	s.Mode, s.MixedPort, s.Tun = st.Clash.Mode, st.Clash.MixedPort, in.Base.Tun.Enable && listenerErr == nil
+	s.MixedPort, s.Tun = st.Clash.MixedPort, in.Base.Tun.Enable && listenerErr == nil
+	s.Mode = res.Mode
+	if !validMode(s.Mode) {
+		s.Mode = st.Clash.Mode // older cores acknowledged the full configuration only
+	}
 	a.mu.Unlock()
 	if !a.core.Configured(c, nil) {
 		return context.Canceled
