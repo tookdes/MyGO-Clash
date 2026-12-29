@@ -42,6 +42,27 @@ func validateUIDs(old, next []Profile) error {
 	return nil
 }
 
+// ValidateSync checks the whole incoming set before a single item is
+// published. commitLocked still checks the live index at each write.
+func (m *Manager) ValidateSync(items []Profile, remove []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := validateUIDs(m.index.Items, items); err != nil {
+		return err
+	}
+	for _, uid := range remove {
+		if !validUID(uid) || globalItem(uid) {
+			return fmt.Errorf("invalid deletion of %q", uid)
+		}
+	}
+	for _, p := range items {
+		if i := m.find(p.UID); i >= 0 && m.index.Items[i].IsProfile() != p.IsProfile() {
+			return fmt.Errorf("cannot change the kind of %q", p.UID)
+		}
+	}
+	return nil
+}
+
 func uidKey(uid string) string {
 	return strings.ToUpper(strings.ToLower(norm.NFD.String(uid)))
 }

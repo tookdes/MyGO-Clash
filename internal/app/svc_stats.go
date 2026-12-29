@@ -421,20 +421,31 @@ func (a *App) ownUsageSnapshot() ([]byte, time.Time) {
 
 // readRemoteUsage returns the files of the other devices' statistics, by
 // sync path.
-func (a *App) readRemoteUsage() map[string][]byte {
+func (a *App) readRemoteUsage() (map[string][]byte, error) {
 	out := map[string][]byte{}
-	entries, _ := os.ReadDir(a.remoteUsageDir())
+	entries, err := os.ReadDir(a.remoteUsageDir())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	me := a.syncer.deviceID()
 	for _, e := range entries {
-		id := strings.TrimSuffix(e.Name(), ".json")
-		if e.IsDir() || id == me || !strings.HasSuffix(e.Name(), ".json") {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || id == me {
 			continue
 		}
-		if data, err := os.ReadFile(filepath.Join(a.remoteUsageDir(), e.Name())); err == nil {
-			out[usagePrefix+id] = data
+		if !e.Type().IsRegular() {
+			return nil, errors.New("invalid remote statistics file")
 		}
+		data, err := os.ReadFile(filepath.Join(a.remoteUsageDir(), e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if !json.Valid(data) || len(data) == 0 || data[0] != '{' {
+			return nil, errors.New("invalid remote statistics")
+		}
+		out[usagePrefix+id] = data
 	}
-	return out
+	return out, nil
 }
 
 // clearRemoteUsage forgets the other devices' statistics, when this one
@@ -445,11 +456,29 @@ func (a *App) clearRemoteUsage() {
 	}
 }
 
+func validateRemoteUsage(id string, data []byte) error {
+	if id == "" || strings.ContainsAny(id, `/\.:`) || !filepath.IsLocal(id+".json") {
+		return fmt.Errorf("invalid device %q", id)
+	}
+	if data == nil {
+		return nil
+	}
+	var r remoteStats
+	if err := json.Unmarshal(data, &r); err != nil {
+		return err
+	}
+	if len(r.Usage) == 0 || r.Usage[0] != '{' {
+		return errors.New("invalid remote statistics")
+	}
+	_, err := usage.ParseCompact(r.Usage)
+	return err
+}
+
 // writeRemoteUsage keeps another device's statistics from sync; nil
 // deletes them.
 func (a *App) writeRemoteUsage(id string, data []byte) error {
-	if id == "" || strings.ContainsAny(id, `/\.`) {
-		return fmt.Errorf("invalid device %q", id)
+	if err := validateRemoteUsage(id, data); err != nil {
+		return err
 	}
 	path := filepath.Join(a.remoteUsageDir(), id+".json")
 	if data == nil {
@@ -457,13 +486,6 @@ func (a *App) writeRemoteUsage(id string, data []byte) error {
 			return err
 		}
 		return nil
-	}
-	var r remoteStats
-	if err := json.Unmarshal(data, &r); err != nil {
-		return err
-	}
-	if _, err := usage.ParseCompact(r.Usage); err != nil {
-		return err
 	}
 	if err := secure.WriteFileAtomic(path, data, 0o600); err != nil {
 		log.Printf("keep the statistics of %s: %v", id, err)

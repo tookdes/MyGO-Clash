@@ -532,6 +532,21 @@ type itemFile struct {
 	Content []byte           `json:"content"`
 }
 
+// Older items may not record a size, and extensions can be deliberately
+// empty. A profile, however, must always have a body.
+func (it itemFile) valid(uid string) bool {
+	if uid == "" || it.Meta.UID != uid || (it.Meta.Size != 0 && it.Meta.Size != len(it.Content)) {
+		return false
+	}
+	switch it.Meta.Type {
+	case profiles.TypeLocal, profiles.TypeRemote:
+		return len(bytes.TrimSpace(it.Content)) > 0
+	case profiles.TypeMerge, profiles.TypeScript, profiles.TypeRules, profiles.TypeGroups, profiles.TypeProxies:
+		return true
+	}
+	return false
+}
+
 func canonical(v any) []byte {
 	data, _ := json.Marshal(v)
 	var m any
@@ -609,10 +624,15 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 		for _, p := range b.Index.Items {
 			order = append(order, p.UID)
 			path, content := itemPrefix+p.UID, b.Contents[p.UID]
+			// Export tolerates a missing file. Never publish that as an edit
+			// or let an incomplete backup displace a good one.
+			if !(itemFile{Meta: p, Content: content}).valid(p.UID) {
+				return nil, fmt.Errorf("incomplete profile content: %s", p.UID)
+			}
 			// Reuse the exact wire bytes for a metadata-only refresh. This also
 			// works for old vaults without an object rewrite on upgrade.
 			var prior itemFile
-			if raw := base[path]; p.Type == profiles.TypeRemote && len(raw) > 0 && json.Unmarshal(raw, &prior) == nil && p.SameSyncProperties(prior.Meta) && bytes.Equal(content, prior.Content) {
+			if raw := base[path]; p.Type == profiles.TypeRemote && len(raw) > 0 && json.Unmarshal(raw, &prior) == nil && prior.valid(p.UID) && p.SameSyncProperties(prior.Meta) && bytes.Equal(content, prior.Content) {
 				out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0)}
 				continue
 			}
@@ -631,7 +651,11 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 		// unchanged here unless this device wrote it.
 		data, updated := s.a.ownUsageSnapshot()
 		out[usagePrefix+s.a.syncer.deviceID()] = cloudsync.Item{Data: data, Modified: updated}
-		for p, data := range s.a.readRemoteUsage() {
+		others, err := s.a.readRemoteUsage()
+		if err != nil {
+			return nil, err // an unreadable mirror is not a remote deletion
+		}
+		for p, data := range others {
 			out[p] = cloudsync.Item{Data: data, Modified: mtime}
 		}
 	}
@@ -649,48 +673,38 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 	// Decode every item before writing, and defer destructive operations
 	// until all replacements have committed. Map iteration order is random.
 	items := make(map[string]itemFile)
+	var incoming []profiles.Profile
+	settingsPatch := map[string]any{}
+	var key *sharedKey
 	for path, data := range changes {
-		if data == nil {
-			continue
-		}
 		switch {
 		case strings.HasPrefix(path, itemPrefix):
 			uid := strings.TrimPrefix(path, itemPrefix)
+			if data == nil {
+				remove = append(remove, uid)
+				continue
+			}
 			var it itemFile
-			if json.Unmarshal(data, &it) != nil || it.Meta.UID != uid || uid == "" || it.Meta.Type == "" {
+			if json.Unmarshal(data, &it) != nil || !it.valid(uid) {
 				return errors.New("invalid profile in sync or backup")
 			}
 			items[uid] = it
-		case path == pathOrder:
+			incoming = append(incoming, it.Meta)
+		case path == pathOrder && data != nil:
 			if err := json.Unmarshal(data, &order); err != nil || order == nil {
 				return errors.New("invalid profile order")
 			}
-		}
-	}
-	settingsPatch := map[string]any{}
-	for path, data := range changes {
-		switch {
 		case path == pathSettings && data != nil:
 			var m map[string]any
-			if err := json.Unmarshal(data, &m); err != nil {
-				errs = append(errs, err)
-				continue
+			if err := json.Unmarshal(data, &m); err != nil || m == nil {
+				return errors.New("invalid settings in sync or backup")
 			}
-			stripRemoteLANListener(m)
-			// Never let a legacy or foreign vault overwrite device secrets or
-			// masquerade as a local backup. encoding/json folds field names.
-			for key := range m {
-				if strings.EqualFold(key, "easyTier") || strings.EqualFold(key, "proxySequences") ||
-					(key != "proxyChains" && strings.EqualFold(key, "proxyChains")) {
-					delete(m, key)
-				}
-			}
+			stripDeviceSettings(m)
 			if raw, exists := m["proxyChains"]; exists {
 				b, _ := json.Marshal(raw)
 				var remote []config.ProxyChain
 				if err := json.Unmarshal(b, &remote); err != nil {
-					errs = append(errs, err)
-					continue
+					return err
 				}
 				m["proxyChains"] = mergeGlobalChains(s.a.settings.Get().ProxyChains, remote)
 			}
@@ -701,19 +715,10 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 				return errors.New("invalid Tailscale settings")
 			}
 			mergeSyncable(settingsPatch, map[string]any{"tailscale": m})
-		case path == pathTSKey:
-			if data == nil {
-				errs = append(errs, s.a.secrets.Set(secretTSAuthKey, ""))
-				continue
-			}
-			var k sharedKey
-			if err := json.Unmarshal(data, &k); err != nil || k.Key == "" {
+		case path == pathTSKey && data != nil:
+			if err := json.Unmarshal(data, &key); err != nil || key == nil || key.Key == "" {
 				return errors.New("invalid shared key")
 			}
-			if err := s.a.secrets.Set(secretTSAuthKey, string(canonical(k))); err != nil {
-				return err
-			}
-			s.a.ts.autoLogin(s.a.ts.current())
 		case path == pathDNS && data != nil:
 			var d *config.DNS
 			if err := json.Unmarshal(data, &d); err != nil || d == nil {
@@ -722,14 +727,47 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 			settingsPatch["dns"] = *d
 		case strings.HasPrefix(path, usagePrefix):
 			if id := strings.TrimPrefix(path, usagePrefix); id != s.a.syncer.deviceID() {
+				if err := validateRemoteUsage(id, data); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if len(incoming)+len(remove) > 0 {
+		if err := s.a.profiles.ValidateSync(incoming, remove); err != nil {
+			return err
+		}
+	}
+	if local != nil {
+		local.patch(settingsPatch)
+	}
+	var patch []byte
+	if len(settingsPatch) > 0 {
+		var err error
+		patch, err = json.Marshal(settingsPatch)
+		if err != nil {
+			return err
+		}
+		if err := s.a.settings.ValidatePatch(patch); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for path, data := range changes {
+		switch {
+		case path == pathTSKey && key != nil:
+			if err := s.a.secrets.Set(secretTSAuthKey, string(canonical(key))); err != nil {
+				return err
+			}
+			s.a.ts.autoLogin(s.a.ts.current())
+		case strings.HasPrefix(path, usagePrefix) && data != nil:
+			if id := strings.TrimPrefix(path, usagePrefix); id != s.a.syncer.deviceID() {
 				errs = append(errs, s.a.writeRemoteUsage(id, data))
 			}
-		case strings.HasPrefix(path, itemPrefix):
+		case strings.HasPrefix(path, itemPrefix) && data != nil:
 			uid := strings.TrimPrefix(path, itemPrefix)
-			if data == nil {
-				remove = append(remove, uid)
-				continue
-			}
 			it := items[uid]
 			// The same subscription added on two devices twice exists twice
 			// in the vault. Keep one, the same one everywhere, by the winner
@@ -738,6 +776,12 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 			if it.Meta.Type == profiles.TypeRemote {
 				if url := strings.TrimSpace(it.Meta.URL); url != "" {
 					dups := s.a.profiles.SameURL(url, uid)
+					// A tombstone cannot win: restore may replace a newer
+					// local subscription with an older one under a different UID.
+					dups = slices.DeleteFunc(dups, func(d profiles.Profile) bool {
+						data, changed := changes[itemPrefix+d.UID]
+						return changed && data == nil
+					})
 					winner := it.Meta
 					for _, d := range dups {
 						winner = profiles.SameURLWinner(winner, d)
@@ -758,13 +802,27 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	if local != nil {
-		local.patch(settingsPatch)
-	}
-	if len(settingsPatch) > 0 {
-		data, _ := json.Marshal(settingsPatch)
-		if _, err := s.a.changeSettings(from(ctx, "sync"), data); err != nil {
+	if patch != nil {
+		if _, err := s.a.changeSettings(from(ctx, "sync"), patch); err != nil {
 			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for path, data := range changes {
+		if data != nil {
+			continue
+		}
+		if path == pathTSKey {
+			if err := s.a.secrets.Set(secretTSAuthKey, ""); err != nil {
+				return err
+			}
+		}
+		if id, ok := strings.CutPrefix(path, usagePrefix); ok && id != s.a.syncer.deviceID() {
+			if err := s.a.writeRemoteUsage(id, nil); err != nil {
+				return err
+			}
 		}
 	}
 	for _, d := range duplicates {
@@ -818,25 +876,37 @@ func mergeGlobalChains(local, remote []config.ProxyChain) []config.ProxyChain {
 	return append(out, globals...)
 }
 
-// Old snapshots can still include the listener switch. Match encoding/json's
-// case folding and ignore a null parent, which would reset the local switch
-// along with the rest of Clash under JSON merge patch semantics.
-func stripRemoteLANListener(settings map[string]any) {
+// Mirror the outgoing device boundaries on input too. A null parent would
+// reset local switches under JSON merge patch, even without an enabled key.
+func stripDeviceSettings(settings map[string]any) {
 	for key, value := range settings {
-		if !strings.EqualFold(key, "clash") {
+		if slices.ContainsFunc(deviceKeys, func(k string) bool { return strings.EqualFold(key, k) }) ||
+			strings.EqualFold(key, "tailscale") || (key != "proxyChains" && strings.EqualFold(key, "proxyChains")) {
+			delete(settings, key)
+			continue
+		}
+		var fields []string
+		switch {
+		case strings.EqualFold(key, "clash"):
+			fields = []string{"allowLan", "interface"}
+		case strings.EqualFold(key, "tun"):
+			fields = []string{"enabled", "device"}
+		case strings.EqualFold(key, "systemProxy"):
+			fields = []string{"enabled"}
+		default:
 			continue
 		}
 		if value == nil {
 			delete(settings, key)
 			continue
 		}
-		if clash, ok := value.(map[string]any); ok {
-			for field := range clash {
-				if strings.EqualFold(field, "allowLan") {
-					delete(clash, field)
+		if group, ok := value.(map[string]any); ok {
+			for field := range group {
+				if slices.ContainsFunc(fields, func(f string) bool { return strings.EqualFold(f, field) }) {
+					delete(group, field)
 				}
 			}
-			if len(clash) == 0 {
+			if len(group) == 0 {
 				delete(settings, key)
 			}
 		}
@@ -860,7 +930,8 @@ func (s appSource) Merge(path string, base, local, remote []byte, preferRemote b
 		// the same content, and differ only in what the fetch reports (when
 		// it ran, the traffic counted). There is nothing to choose between,
 		// so merge the metadata; contents that differ are a real conflict.
-		if !bytes.Equal(l.Content, r.Content) {
+		uid := strings.TrimPrefix(path, itemPrefix)
+		if !l.valid(uid) || !r.valid(uid) || !bytes.Equal(l.Content, r.Content) {
 			return nil, false
 		}
 		return cloudsync.MergeJSON(base, local, remote, preferRemote)
@@ -874,7 +945,7 @@ func (s appSource) Merge(path string, base, local, remote []byte, preferRemote b
 		if !ok || json.Unmarshal(merged, &settings) != nil || settings == nil {
 			return nil, false
 		}
-		stripRemoteLANListener(settings)
+		stripDeviceSettings(settings)
 		return canonical(settings), true
 	case pathDNS, pathTailscale:
 		return cloudsync.MergeJSON(base, local, remote, preferRemote)
@@ -889,8 +960,8 @@ func (s appSource) KeepBoth(ctx context.Context, path string, remote []byte, dev
 		return "", fmt.Errorf("%s cannot be kept twice", path)
 	}
 	var it itemFile
-	if err := json.Unmarshal(remote, &it); err != nil {
-		return "", err
+	if json.Unmarshal(remote, &it) != nil || !it.valid(uid) {
+		return "", errors.New("invalid profile in sync conflict")
 	}
 	meta := it.Meta
 	meta.UID = uid + "c" + strings.ToLower(base64.RawURLEncoding.EncodeToString(secure.RandomBytes(3)))
@@ -964,6 +1035,10 @@ func (a *App) restoreSnapshot(ctx context.Context, snap cloudsync.Snapshot) erro
 	}
 	changes := map[string][]byte{}
 	for p, d := range snap.Files {
+		// Only a sync delta can contain tombstones, never a backup.
+		if len(d) == 0 {
+			return errors.New("empty file in backup")
+		}
 		changes[p] = d
 	}
 	// Profiles the backup does not have are deleted.

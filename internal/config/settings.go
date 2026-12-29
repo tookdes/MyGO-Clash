@@ -1194,30 +1194,44 @@ func (s *Store) update(fn func(*Settings) error) (old, cur Settings, err error) 
 	return old, next.Clone(), nil
 }
 
+// ValidatePatch checks the same merge and normalization as Patch without
+// publishing anything. A sync batch can reject bad settings before it
+// touches other files. Patch still rechecks against the latest settings.
+func (s *Store) ValidatePatch(patch []byte) error {
+	next := s.Get()
+	sequences := next.ProxySequences
+	if err := applyPatch(&next, patch); err != nil {
+		return err
+	}
+	return next.normalize(sequences)
+}
+
 // Patch applies a JSON merge patch (RFC 7396) of the settings.
 func (s *Store) Patch(patch []byte) (old, cur Settings, err error) {
-	var p any
+	return s.update(func(st *Settings) error { return applyPatch(st, patch) })
+}
+
+func applyPatch(st *Settings, patch []byte) error {
+	var p map[string]any
 	if err := json.Unmarshal(patch, &p); err != nil {
-		return Settings{}, Settings{}, fmt.Errorf("the patch is not JSON: %w", err)
+		return fmt.Errorf("invalid settings patch: %w", err)
 	}
-	if _, ok := p.(map[string]any); !ok {
-		return Settings{}, Settings{}, errors.New("the settings patch must be a JSON object")
+	if p == nil {
+		return errors.New("the settings patch must be a JSON object")
 	}
-	return s.update(func(st *Settings) error {
-		var doc any
-		data, _ := json.Marshal(st)
-		_ = json.Unmarshal(data, &doc)
-		doc = MergePatch(doc, upgradeTailscalePatch(p, st.Tailscale))
-		merged, _ := json.Marshal(doc)
-		next := Defaults()
-		next.DNS.Profiles = nil
-		next.Hotkeys.Bindings = nil
-		if err := json.Unmarshal(merged, &next); err != nil {
-			return err
-		}
-		*st = next
-		return nil
-	})
+	var doc any
+	data, _ := json.Marshal(st)
+	_ = json.Unmarshal(data, &doc)
+	doc = MergePatch(doc, upgradeTailscalePatch(p, st.Tailscale))
+	merged, _ := json.Marshal(doc)
+	next := Defaults()
+	next.DNS.Profiles = nil
+	next.Hotkeys.Bindings = nil
+	if err := json.Unmarshal(merged, &next); err != nil {
+		return err
+	}
+	*st = next
+	return nil
 }
 
 // Replace sets all the settings, as restoring a backup does.
