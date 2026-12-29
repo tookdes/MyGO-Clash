@@ -1,0 +1,41 @@
+# Windows 与 macOS 桌面稳定性验证
+
+代码版本 `7430df09a60fbbe761335a3210f6028173997cf6`，应用 `1.2.5-test.5`，服务 Revision 8。Windows amd64，Go 1.27.3、Bun 1.4.3、MyGo v1.0.0-beta.16、Mihomo v1.19.36。所有测试使用临时数据、模拟后端或本地测试服务器，不使用用户的实际配置、订阅或云端流量。
+
+## 空闲连接记账
+
+在同一台 Intel Core Ultra 7 270K Plus Windows 主机，以 `GOMAXPROCS=24` 比较原 `usage.Store.Observe` 与新实现。两组各三轮，表内为中位数。基准代码见 `internal/usage/observe_bench_test.go`。快照在循环外构造，连接 ID 固定，首帧预热；不含网络请求、JSON 解码、Geo、界面渲染、真实进程占用与写盘。
+
+| 空闲连接 | 原耗时 ns/帧 | 新耗时 ns/帧 | 原分配 B/帧 | 新分配 B/帧 | 分配次数/帧 |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 5,289 | 2,158 | 9,008 | 0 | 8 → 0 |
+| 1,000 | 81,169 | 26,717 | 153,088 | 0 | 12 → 0 |
+| 5,000 | 366,378 | 178,701 | 612,065 | 0 | 36 → 0 |
+
+`0 B/帧` 是预热后该函数在上述输入下的堆分配量，不是整个客户端零开销。5,000 连接耗时中位数约下降 51.2%，不等于整机 CPU 降幅。跨帧记账模拟中原逻辑把预期上行 10、下行 20 记为 21 和 38；修复后符合预期。原有单次写入失败的脏标记重试测试在改动前已经通过，本轮另增加了并发落盘与清空的串行保护。
+
+复测（PowerShell，变量仅用于当前进程）：
+
+```powershell
+go env GOCACHE GOTMPDIR
+$env:GOMAXPROCS='24'
+go test ./internal/usage -run '^$' -bench '^BenchmarkObserveIdle$' -benchmem -benchtime=400ms -count=3
+```
+
+## 测试范围
+
+- Windows：`go test -count=1 ./...` 与 `go test -tags=with_gvisor -count=1 ./...` 均通过。分别统计 `-json` 中带 Test 字段的结果：363 个顶层测试通过，连同子测试共 477 项通过，0 失败、2 跳过（`TestOnboardingShots`、`TestLandingFilm`，可选素材输出）。不将两套相同用例重复累加。普通及 `with_gvisor` 两套 `go vet ./...` 通过。
+- 强制故障：WebDAV 条件请求与冲突用例各 100 轮通过；进程退出、替换、服务失联、索引失败、同名冲突、代理归属、统计重试等选定用例 50 轮通过。复现详情见[故障矩阵](../audit/desktop-stability.md)。
+- macOS：设置 `GOOS=darwin`、`GOARCH=arm64`、`CGO_ENABLED=0` 后普通及 `with_gvisor` 两套全仓 `go vet` 通过。Windows 上的交叉构建不运行 macOS 测试，不能代替原生验收。Windows 当前无可用 GCC，`go test -race` 无法编译，未安装新工具链。
+- 同一干净代码提交，`bun run build -platform 'windows/amd64,darwin/arm64' -skip-installer -skip-dmg -skip-notarize` 生成生产模式测试包。`go version -m` 核对架构、`with_gvisor`、版本控制提交及 `vcs.modified=false`。Windows 检查 PE 架构、版本、签名状态；Mac 检查 Mach-O arm64、应用包元数据、15 个本地化目录及 ZIP 内执行位。已校验 ZIP CRC、逐文件 SHA-256 和复制前后 SHA-256。未签署在线更新、未推送或发布。
+
+| 本地测试 ZIP | 字节 | SHA-256 |
+|---|---:|---|
+| `MyGO-Clash-v1.2.5-test.5-win-x64-7430df0.zip` | 55,754,908 | `f8e1d2cd3d2381700d2e51982f862a0558ab989390ac9a97245540fcfc83695c` |
+| `MyGO-Clash-v1.2.5-test.5-macos-arm64-7430df0.zip` | 56,246,273 | `eb20ca8364fe26bc6dbc11531f9d63e5bfbc9d11e27df293b544a9b7a0996580` |
+
+Windows EXE 无 Authenticode 签名；macOS `.app` 没有 Developer ID 签名和公证。Mac ZIP 只包含完整应用包，不含会访问上游的安装脚本。应用未改原更新源和验证公钥。
+
+## 未测项目与复测条件
+
+在隔离的 Windows、Apple Silicon 机器上，统一 Mihomo 版本、规则、节点、日志级别和合成连接负载，分别测裸核、基线与新包。拆分 GUI、核心、服务及可选组网进程，记录空闲、托盘、轻量、反复开关窗口 100 次及 24/72 小时后的私有内存、CPU、句柄、线程和首帧延迟。Windows 可使用 `tools/observe-windows.ps1` 只读采样。实际运行、原生竞态检测、系统代理与 TUN 故障演练、跨版本升级回退均需另行验证，暂无这些数据。
