@@ -460,6 +460,47 @@ type step struct {
 	data   []byte // what to push (push, merge) or what was pulled
 }
 
+// A 304 is an idle-sync optimization, not a safe basis for writes. Some
+// WebDAV servers derive their ETag from just mtime and size, so consecutive
+// revisions can share a tag. Fetch the current body in the same request if
+// local changes, maintenance or a pending conflict could lead to a write.
+func (e *Engine) idleManifest(hashes map[string]string) bool {
+	m := e.Cache.remote.m
+	if e.Cache.remote.etag == "" || len(e.State.Resolutions) > 0 || len(e.State.Conflicts) > 0 {
+		return false
+	}
+	me, known := m.Devices[e.State.DeviceID]
+	now := e.now()
+	if !known || !me.sameInfo(e.self(me, true, now)) || now.Sub(me.LastSync) >= time.Hour || now.Sub(e.State.LastGC) >= 24*time.Hour {
+		return false
+	}
+	if _, removed := m.Removed[e.State.DeviceID]; removed {
+		return false
+	}
+	// All wanted live entries must match the local snapshot and base. A
+	// deletion or a newly selected category must not look like an idle run.
+	for p, hash := range hashes {
+		if b, ok := e.State.Base[p]; !ok || b.Deleted || b.Hash != hash {
+			return false
+		}
+	}
+	for p, b := range e.State.Base {
+		if _, ok := hashes[p]; ok == b.Deleted {
+			return false
+		}
+		r, ok := m.Entries[p]
+		if !ok || !r.Clock.Equal(b.Clock) || r.Deleted != b.Deleted || r.Hash != b.Hash {
+			return false
+		}
+	}
+	for p := range m.Entries {
+		if _, ok := e.State.Base[p]; !ok && (e.Wanted == nil || e.Wanted(p)) {
+			return false
+		}
+	}
+	return true
+}
+
 // Sync runs one sync.
 func (e *Engine) Sync(ctx context.Context) (Report, error) {
 	start := time.Now()
@@ -493,7 +534,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 
 	for attempt := 0; attempt < 4; attempt++ {
 		rep = Report{Retries: attempt}
-		rm, err := e.readManifest(ctx, attempt == 0)
+		rm, err := e.readManifest(ctx, attempt == 0 && e.idleManifest(hashes))
 		if errors.Is(err, errSealed) || (err == nil && rm.exists && rm.m.KeyID != "" && rm.m.KeyID != e.Keys.ID) {
 			// Another device may have replaced the key.
 			followed, ferr := e.follow(ctx, local)
@@ -795,14 +836,14 @@ func (e *Engine) conflict(p string, lp *Item, r Entry, conflicts *[]Conflict) ac
 func (e *Engine) download(ctx context.Context, en Entry) ([]byte, error) {
 	data, _, err := e.Client.Get(ctx, e.p("objects", en.Hash+".bin"))
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", en.Hash[:8], err)
+		return nil, fmt.Errorf("download %.8s: %w", en.Hash, err)
 	}
 	plain, err := e.Keys.Open(data, en.Hash)
 	if err != nil {
 		return nil, err
 	}
 	if e.Keys.Hash(plain) != en.Hash {
-		return nil, fmt.Errorf("the object %s does not match its name", en.Hash[:8])
+		return nil, fmt.Errorf("the object %.8s does not match its name", en.Hash)
 	}
 	return plain, nil
 }

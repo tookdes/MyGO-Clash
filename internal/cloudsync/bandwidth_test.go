@@ -62,6 +62,34 @@ func TestUnchangedConflictDoesNotDownloadAgain(t *testing.T) {
 	}
 }
 
+func TestReusedManifestETagCannotOverwriteRemoteEdit(t *testing.T) {
+	s := newServer(t, true)
+	a := newDevice(t, s, "a", "", "ask")
+	b := newDevice(t, s, "b", "", "ask")
+	const p = "profile/x"
+	a.src.set(p, "initial")
+	a.sync(t)
+	b.sync(t)
+	a.src.set(p, "remote")
+	a.sync(t)
+	// Equal mtime and size can result in an unchanged ETag even after a
+	// write. Give b the actual server tag on its stale cached manifest.
+	b.eng.Cache.remote.etag = a.eng.Cache.remote.etag
+	if b.eng.Cache.remote.etag == "" || b.eng.Cache.remote.m.Seq >= a.eng.Cache.remote.m.Seq {
+		t.Fatal("test did not create a stale cache")
+	}
+	b.src.set(p, "local")
+	r := b.sync(t)
+	if len(r.Conflicts) != 1 || len(r.Pushed) != 0 {
+		t.Fatalf("stale cache hid remote edit: %+v", r)
+	}
+	c := newDevice(t, s, "c", "", "ask")
+	c.sync(t)
+	if c.src.get(p) != "remote" || b.src.get(p) != "local" {
+		t.Fatal("conflicting content was overwritten")
+	}
+}
+
 func TestConditionalManifestStillChecksLocalEdits(t *testing.T) {
 	s := newServer(t, true)
 	a := newDevice(t, s, "a", "test-passphrase", "ask")
