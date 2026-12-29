@@ -1,12 +1,28 @@
 # 桌面稳定性：故障、回归用例与验收边界
 
-基线 `3ed8e94` → 测试构建 `7430df09a60fbbe761335a3210f6028173997cf6`。分支 `overhaul/desktop-stability`，应用版本仍为 `1.2.5-test.5`，服务 Revision 8。研究证据见[分组索引](../research/README.md)。
+基线 `3ed8e94` → 首轮测试构建 `7430df0` → 第二轮测试构建 `e9b272b419e6d17ba908c942108927d1ecb331fe`。分支 `overhaul/desktop-stability`，应用版本仍为 `1.2.5-test.5`，服务 Revision 8。研究证据见[分组索引](../research/README.md)。
 
 ## 先读结论
 
 这是本地测试候选，不是上线验收。Windows 已运行模拟故障及全仓测试，macOS ARM64 已交叉构建和静态检查。没有写真实系统代理、TUN、DNS、浏览器策略或安装服务；没有使用用户订阅或真实 WebDAV。未做实际 GUI、系统重启、睡眠唤醒、跨版本升级或长稳实验。不能据此宣称客户端绝不会断网、不会丢数据或已达到裸核资源水平。
 
-## 问题和回归入口
+## 第二轮：按五项要求复测
+
+1. **网络恢复**：系统代理恢复失败后，从 1 秒起退避重试，最长间隔 1 分钟；重新接管后旧任务失效。端口连续修改时只指向已确认监听的端口。仪表盘在系统代理与 TUN 之间切换，先验证新路径，再撤旧路径。Windows 部分写入留下非活动字段时仍能恢复；macOS 识别到服务 UUID 后按 UUID 跟随改名，不因同名而覆盖另一服务。无法确认的旧目标保留记录；新目标查不到 UUID 时才允许唯一名称回退。服务失联、拒停或被替换时，不凭旧 PID 强停或启动第二个内核。
+   - `app.TestProxyRestoreRetryWhileOffline`、`TestProxySwitchUsesLastVerifiedPort`、`TestTakeoverKeepsWorkingRouteUntilReplacementConfirmed`；`sysproxy.TestLeasePartialLANWriteMustNotLoseOwnership`、`TestLeaseRenamedServiceAndReusedName`、`TestLeaseUnconfirmedServiceDoesNotBlockOthers`；`coremgr.TestSuperviseFailedStop`。
+2. **数据保护**：同步和恢复在写入前检查整批设置、订阅正文及已声明长度、UID 冲突、统计数据与删除指令。不同 UID 指向同一 URL 的备份先保住替代项，再删旧项。损坏的统计镜像不能当删除，旧同步数据不能改变本机代理、TUN 和监听接口。缺少长度的旧记录和等长损坏不能仅靠长度校验发现；预检也不能代替跨文件断电事务。
+   - `app.TestSyncRejectsDamagedProfileBodies`、`TestSyncChecksWholeBatchBeforeReplacingProfile`、`TestSyncRejectsInvalidSiblingBeforeWriting`、`TestSyncDoesNotChangeLocalTakeover`、`TestSyncUnreadableUsageIsNotADeletion`、`TestRestoreSameURLReplacement`、`TestBackupFailureDoesNotMarkUpdateComplete`。
+3. **闲置开销**：主窗口隐藏时撤销其流量、内存、连接三路订阅，暂停已关闭连接的定时刷新，释放非手动暂停的活动连接快照。后台记账和独立订阅者继续运行。日志列表卸载时只清理自身引用；静默日志级别不连接内核日志流。保留非静默日志历史，不据此推算进程内存降幅。
+   - `app.TestHiddenWindowReleasesStreams`（单次切换 100 轮）、`TestHiddenWindowKeepsAccountingAndResumesAtLatest`、`TestLogListIdle`、`TestSilentLogLevelDoesNotDial`。
+4. **实际状态**：原版在内核拒绝切换后，主窗口、快捷面板、托盘及控制命令的再次请求都未重发，代理组却显示新模式。现在从运行状态读选中项，明确拒绝时保留原模式；响应不明且请求仍有效时，限时 1 秒向同一内核读回，失败不报成功。旧内核未返回模式时沿用已确认应用的配置。离线界面可编辑下次启动偏好，离线控制请求不谎报切换成功。复制环境命令使用已确认端口。没有为外部控制器变更增加常驻轮询，外部更改仍可能延迟反映。
+   - `app.TestRejectedModeCanBeRetried`、`TestModeReadbackAfterLostReply`、`TestAmbiguousModeFailureNeverAssumesSuccess`、`TestModeRetryAfterUnreadableResponse`、`TestOfflineModeRequest`、`TestRunningModeControls`、`TestEnvCommandUsesConfirmedPort`。
+5. **自动回归**：私有命名管道或 Unix 套接字模拟内核，不接入真实服务。Windows 全仓普通及 `with_gvisor` 两套分别通过 398 个顶层测试，含子测试 546 项；37 个重点测试打乱顺序后各重复 20 轮。完整边界及包摘要见[验证记录](../benchmarks/desktop-stability.md)。
+
+下图来自 MyGo 离屏测试器，使用实际的模式分段控件和仪表盘卡片，不是原生桌面实机截图。两边均模拟保存了 Global，但内核仍运行 Rule。
+
+![模式切换被拒时，浅色和深色控件修复前后对比](mode-recovery.png)
+
+## 首轮问题和回归入口
 
 以下测试名均可用 `go test ./internal/<包> -run '^测试名$' -count=1` 单独复测。`app` 使用模拟代理或回环 `httptest`，`service`、`coremgr` 使用假进程/虚拟时间，`sysproxy` 使用模拟后端和命令输出。
 
@@ -15,7 +31,7 @@
 | 代理关闭报错后，偏好已关，第二次关闭被跳过，托盘甚至反向开启 | 四入口复现。失败保留最近确认值、错误和待恢复责任。显式开关可重试，不用再反复切偏好 | `app.TestDisableProxyFailurePreservesStateAndRetries`、`TestReleaseSystemRetriesPendingRestore` |
 | 内核停止、换端口失败，系统仍指向旧监听 | 异步释放前再次核对就绪状态，避免迟到的崩溃事件关闭新会话；已确认端口切换但系统写失败时先恢复原网络 | `app.TestOfflineProxyRecoveryAndLateCrash`、`TestFailedProxyPortChangeRestoresOriginalNetwork` |
 | 其它客户端或用户后来改了代理 | WinINet LAN 记录原标志、协议串、PAC、绕过；macOS 按服务和协议记录。外部改路由不覆盖，Windows 只改绕过或自动检测时保留改动。守护关闭时常规刷新不抢回代理 | `sysproxy.TestLeaseReopenModeSwitchAndExternalEdit`、`TestLeaseExternalAutoDetectAndNormalizedBypass`、`app.TestObserveExternalProxyWithoutRetaking` |
-| 部分写入、读回不符、记录损坏 | 写前保存加密记录；逐项目验证、逆序回滚；仅失败项待重试。macOS 单条命令 3 秒，每批 8 秒，失败回滚另给一批预算；明确不存在的服务与临时读取失败分开 | `sysproxy.TestLeaseProtectsBeforeWritingAndRetries`、`TestLeaseRemovedServiceIsNotTransientFailure`、`TestNetworkSetupValues` |
+| 部分写入、读回不符、记录损坏 | 写前保存加密记录；逐项目验证、逆序回滚；仅失败项待重试。macOS 单条命令 3 秒，每批 8 秒，失败回滚另给一批预算；服务名丢失且无法确认身份时保留恢复记录 | `sysproxy.TestLeaseProtectsBeforeWritingAndRetries`、`TestLeaseMissingLegacyServiceStaysPending`、`TestNetworkSetupValues` |
 | 退出卡死、服务启动响应丢失后重复拉起 | 退出后才交还 PID；服务优雅等待 5 秒，强杀后最多再等 1 秒。未确认退出禁止替换或自更新，服务失联不等于进程死亡 | `coremgr.TestSidecarStopBounded`、`TestReplacementWaitsForExit`、`TestLostServiceStartResponse`、`service.TestUnconfirmedCoreExit` |
 | 索引保存失败仍删除订阅正文和旧版 | 在基线复现本地删除、同步删除及墓碑错误。候选索引成功后才清理、通知；创建、编辑、回滚失败时尝试还原旧文件。拒绝大小写/规范化冲突和全局扩展别名 | `profiles.TestDeleteIndexFailure`、`TestFailedWritesLeaveStoreUnchanged`、`TestUIDCollisionBeforeWriteOrCleanup`、`TestGlobalUIDReservations` |
 | 损坏的同步状态被当作新设备覆盖 | 仅确实缺失时新建；读写失败隔离，保留原文件，显示错误并停止出站，修复后需重启。账号变更与在途操作互斥，失败尝试回滚 | `app.TestSyncStateUnreadable`、`TestSyncStateWriteFailure`、`TestSyncAccountCannotChangeDuringOperation`、`TestSyncAccountSettingsRollback` |
