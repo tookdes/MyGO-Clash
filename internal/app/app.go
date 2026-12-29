@@ -105,6 +105,7 @@ type App struct {
 	tunApplying atomic.Int32  // in-flight TUN applies/restarts; tray keeps expected state until 0
 
 	lastSysApplied bool
+	proxyPending   bool // a failed restore must be retried even after saving "off"
 	lastSysSpec    sysProxySpec
 	setSysProxy    func(sysproxy.Proxy) error // test seam for sysproxy.Set; nil uses sysproxy.Set
 

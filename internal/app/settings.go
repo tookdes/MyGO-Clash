@@ -241,19 +241,31 @@ func (a *App) setMode(source, mode string) {
 }
 
 // setSystemProxy sets the system proxy on or off, from source.
-func (a *App) setSystemProxy(source string, on bool) {
-	wasOn := a.settings.Get().SystemProxy.Enabled
-	cur, err := a.updateSettings(from(context.Background(), source), func(s *config.Settings) { s.SystemProxy.Enabled = on })
-	if err == nil && wasOn == on && a.snapshot().SystemProxyError != "" {
-		err = a.applySystemProxy(cur)
-	}
+func (a *App) requestSystemProxy(ctx context.Context, on bool) (config.Settings, error) {
+	old, cur, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Enabled = on })
 	if err != nil {
+		return old, err
+	}
+	if old.SystemProxy.Enabled == on {
+		// A failed OS write left the preference saved. Explicit retries must
+		// not depend on another preference change (in either direction).
+		return cur, a.applySystemProxy(cur)
+	}
+	return cur, a.settingsChanged(ctx, old, cur)
+}
+
+func (a *App) setSystemProxy(source string, on bool) {
+	if _, err := a.requestSystemProxy(from(context.Background(), source), on); err != nil {
 		a.notifyErr("settings/network", tr(a, "sysproxyFailed"), err)
 	}
 }
 
 // toggleSystemProxy turns the system proxy on or off, from source.
 func (a *App) toggleSystemProxy(source string) {
+	if s := a.snapshot(); s.SystemProxyError != "" {
+		a.setSystemProxy(source, !s.SystemProxy)
+		return
+	}
 	if _, err := a.updateSettings(from(context.Background(), source), func(s *config.Settings) { s.SystemProxy.Enabled = !s.SystemProxy.Enabled }); err != nil {
 		a.notifyErr("settings/network", tr(a, "sysproxyFailed"), err)
 	}
@@ -393,8 +405,11 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	sp := st.SystemProxy
 	if !sp.Enabled {
 		a.guard.Stop()
-		if !a.snapshot().SystemProxy && (!a.lastSysApplied || !a.lastSysSpec.want.Enabled) {
+		if !a.snapshot().SystemProxy && (!a.lastSysApplied || !a.lastSysSpec.want.Enabled) && !a.proxyPending {
 			a.pac.Close()
+			if a.snapshot().SystemProxyError != "" {
+				a.updateState(func(s *AppState) { s.SystemProxyError = "" })
+			}
 			return nil
 		}
 		err := a.sysproxySet(sysproxy.Proxy{Enabled: false})
@@ -405,8 +420,11 @@ func (a *App) applySystemProxy(st config.Settings) error {
 		} else {
 			a.lastSysApplied = false
 		}
+		a.proxyPending = err != nil
 		a.updateState(func(s *AppState) {
-			s.SystemProxy = false
+			if err == nil {
+				s.SystemProxy = false
+			}
 			s.SystemProxyError = errString(err)
 		})
 		return err
@@ -487,8 +505,13 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	} else {
 		a.lastSysApplied = false
 	}
+	if err == nil {
+		a.proxyPending = false
+	}
 	a.updateState(func(s *AppState) {
-		s.SystemProxy = err == nil
+		if err == nil {
+			s.SystemProxy = true
+		}
 		s.SystemProxyError = errString(err)
 	})
 	if err != nil {

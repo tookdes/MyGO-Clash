@@ -266,7 +266,7 @@ func (t *trayUI) build() {
 	}
 	items = append(items, t.profiles())
 	items = append(items, mygo.Separator())
-	items = append(items, &mygo.MenuItem{Label: tr(a, "systemProxy"), Type: mygo.MenuItemCheckbox, Checked: st.SystemProxy.Enabled,
+	items = append(items, &mygo.MenuItem{Label: tr(a, "systemProxy"), Type: mygo.MenuItemCheckbox, Checked: s.SystemProxy,
 		Click: func(*mygo.MenuItem, *mygo.Window) { go a.toggleSystemProxy("tray") }})
 	items = append(items, &mygo.MenuItem{Label: tunLabel(a, s), Type: mygo.MenuItemCheckbox, Checked: s.Tun,
 		Click: func(*mygo.MenuItem, *mygo.Window) { go a.toggleTun("tray") }})

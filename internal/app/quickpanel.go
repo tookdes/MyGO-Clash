@@ -310,7 +310,7 @@ func (p *quickPanel) load(win *mygo.Window) {
 		p.selected = slices.Index([]string{"rule", "global", "direct"}, st.Clash.Mode)
 		p.selectedSig.Set(p.selected)
 		if !p.sysSw.busy() {
-			p.sysOn = st.SystemProxy.Enabled && state.SystemProxyError == ""
+			p.sysOn = state.SystemProxy
 			p.sysOnSig.Set(p.sysOn)
 		}
 		if !p.tunSw.busy() {

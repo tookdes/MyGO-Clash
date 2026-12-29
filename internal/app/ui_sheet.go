@@ -693,10 +693,19 @@ func (m *mainUI) takeoverWays() {
 			})
 		})
 	}
-	sysSw := ui.NewSignal(ui.Untrack(m.settingsRead).SystemProxy.Enabled)
-	ui.Watch(func() bool { return m.settingsRead().SystemProxy.Enabled }, func(v, _ bool) { sysSw.Set(v) })
-	tunSw := ui.NewSignal(ui.Untrack(m.settingsRead).Tun.Enabled)
-	ui.Watch(func() bool { return m.settingsRead().Tun.Enabled }, func(v, _ bool) { tunSw.Set(v) })
+	sysSw := ui.NewSignal(ui.Untrack(m.stateRead).SystemProxy)
+	ui.Watch(func() bool { return m.stateRead().SystemProxy }, func(v, _ bool) { sysSw.Set(v) })
+	tunSw := ui.NewSignal(ui.Untrack(m.stateRead).Tun)
+	ui.Watch(func() bool { return m.stateRead().Tun }, func(v, _ bool) { tunSw.Set(v) })
+	// A rejected switch may leave the observed boolean unchanged. Reset
+	// the optimistic control too, even when no watch callback fires.
+	ui.Watch(func() string { return h.busySig.Get() }, func(v, _ string) {
+		if v == "" {
+			state := ui.Untrack(m.stateRead)
+			sysSw.Set(state.SystemProxy)
+			tunSw.Set(state.Tun)
+		}
+	})
 	ui.Row().Style(style.Gap(12), style.Wrap(true)).Children(func() {
 		sysDescFn := func() string {
 			s := m.stateRead()

@@ -702,7 +702,7 @@ func ctlSysProxy(ctx context.Context, a *App, raw json.RawMessage) (any, error) 
 	if args.On == nil {
 		return nil, errors.New("on is required")
 	}
-	if _, err := a.updateSettings(ctx, func(s *config.Settings) { s.SystemProxy.Enabled = *args.On }); err != nil {
+	if _, err := a.requestSystemProxy(ctx, *args.On); err != nil {
 		return nil, err
 	}
 	s := a.snapshot()

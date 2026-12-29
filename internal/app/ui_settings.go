@@ -926,8 +926,8 @@ func (m *mainUI) networkTab() {
 			ui.Show(func() bool { return s.busySig.Get() == "sys" }, func() {
 				ui.Spinner()
 			}, func() {
-				sw := ui.NewSignal(ui.Untrack(func() bool { return m.settingsRead().SystemProxy.Enabled }))
-				ui.Watch(func() bool { return m.settingsRead().SystemProxy.Enabled }, setVal(sw))
+				sw := ui.NewSignal(ui.Untrack(m.stateRead).SystemProxy)
+				ui.Watch(func() bool { return m.stateRead().SystemProxy }, setVal(sw))
 				ui.Switch(sw, "").Key("sw").Label(locales.SettingsSystemProxy).OnChange(func() {
 					v := sw.Peek()
 					s.setBusy("sys")
