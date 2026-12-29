@@ -61,8 +61,9 @@ type App struct {
 	core     *coremgr.Manager
 	coreLog  *logx.RotatingFile
 
-	guard sysproxy.Guard
-	pac   sysproxy.PACServer
+	guard      sysproxy.Guard
+	proxyLease *sysproxy.Lease
+	pac        sysproxy.PACServer
 
 	traffic  *hub[coreapi.Traffic]
 	memory   *hub[coreapi.Memory]
@@ -227,7 +228,7 @@ func (a *App) start() {
 	a.registerHotkeys(st)
 	a.watchWake()
 	a.watchWiFi()
-	if !st.SystemProxy.Enabled {
+	if a.proxyLease != nil || !st.SystemProxy.Enabled {
 		go a.clearStaleProxy(st)
 	}
 	go a.startCore(context.Background())
@@ -276,6 +277,7 @@ func (a *App) init() error {
 	if a.sealer, err = secure.Open(a.name, data); err != nil {
 		return fmt.Errorf("open the key store: %w", err)
 	}
+	a.proxyLease = sysproxy.NewLease(data, a.sealer)
 	log.Printf("secrets are kept in %s", a.sealer.Keyring().Name())
 	if a.secrets, err = secure.OpenSecrets(filepath.Join(data, "secrets.bin"), a.sealer); err != nil {
 		return err
@@ -640,17 +642,23 @@ func (a *App) releaseSystem() {
 	done := a.released
 	a.released = true
 	a.mu.Unlock()
-	if done {
-		return
-	}
 	a.sysproxyMu.Lock()
 	defer a.sysproxyMu.Unlock()
+	if done && !a.proxyPending {
+		return
+	}
 	a.guard.Stop()
-	a.pac.Close()
-	if a.settings.Get().SystemProxy.Enabled || a.snapshot().SystemProxy {
-		if err := a.sysproxySet(sysproxy.Proxy{Enabled: false}); err != nil {
-			log.Printf("turn the system proxy off: %v", err)
+	if a.proxyLease != nil || a.snapshot().SystemProxy || a.proxyPending {
+		err := a.sysproxySet(sysproxy.Proxy{})
+		a.proxyPending = err != nil
+		if err != nil {
+			log.Printf("restore the system proxy: %v", err)
 		}
+	}
+	a.pac.Close()
+	// Only the first call owns browser cleanup. Simulations never touch it.
+	if done || a.setSysProxy != nil {
+		return
 	}
 	if err := webrtc.Apply(webrtc.Unset, filepath.Join(a.dirs.Data, "webrtc-policy.json")); err != nil {
 		log.Printf("webrtc policy: %v", err)
@@ -661,6 +669,27 @@ func (a *App) releaseSystem() {
 // when it could not quit properly (killed, or the power cut): with the
 // app's proxy off, nothing would listen there.
 func (a *App) clearStaleProxy(st config.Settings) {
+	a.sysproxyMu.Lock()
+	defer a.sysproxyMu.Unlock()
+	if a.isReleased() || a.snapshot().SystemProxy {
+		return
+	}
+	if a.proxyLease != nil {
+		if a.snapshot().Ready && a.settings.Get().SystemProxy.Enabled {
+			return
+		}
+		// Only a sealed record proves ownership, never a matching port or
+		// a PAC path that might belong to a different client.
+		if err := a.sysproxySet(sysproxy.Proxy{}); err != nil {
+			a.proxyPending = true
+			a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
+			log.Printf("restore the system proxy: %v", err)
+		}
+		return
+	}
+	if a.setSysProxy != nil || a.settings.Get().SystemProxy.Enabled {
+		return
+	}
 	sys, err := sysproxy.Get()
 	if err != nil || !sys.Enabled || !ours(sys, st) {
 		return

@@ -242,6 +242,11 @@ type Guard struct {
 
 // Watch starts guarding want every interval; it replaces a previous watch.
 func (g *Guard) Watch(want Proxy, interval time.Duration) {
+	g.WatchWith(want, interval, Set)
+}
+
+// WatchWith keeps automatic repairs on the same backup path as user actions.
+func (g *Guard) WatchWith(want Proxy, interval time.Duration, write func(Proxy) error) {
 	if interval <= 0 {
 		g.Stop()
 		return
@@ -264,7 +269,7 @@ func (g *Guard) Watch(want Proxy, interval time.Duration) {
 				return
 			case <-t.C:
 			}
-			changed, err := g.reconcile(ctx, want, Get, Set)
+			changed, err := g.reconcile(ctx, want, Get, write)
 			if ctx.Err() != nil {
 				return
 			}

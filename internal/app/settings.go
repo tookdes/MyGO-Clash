@@ -356,7 +356,6 @@ type sysProxySpec struct {
 	// Diagnostic only: a change here must not cause another WinINet write.
 	omitted       []string
 	want          sysproxy.Proxy
-	pacScript     string
 	guard         bool
 	guardInterval int
 }
@@ -366,23 +365,61 @@ func sysProxySpecEqual(a, b sysProxySpec) bool {
 		a.want.Host == b.want.Host &&
 		a.want.Port == b.want.Port &&
 		a.want.PAC == b.want.PAC &&
-		slices.Equal(a.want.Bypass, b.want.Bypass) &&
-		a.pacScript == b.pacScript &&
-		a.guard == b.guard &&
-		a.guardInterval == b.guardInterval
+		slices.Equal(a.want.Bypass, b.want.Bypass)
 }
 
 func (a *App) sysproxySet(want sysproxy.Proxy) error {
 	if a.setSysProxy != nil {
 		return a.setSysProxy(want)
 	}
-	return sysproxy.Set(want)
+	return a.proxyLease.Set(want)
 }
 
 func (a *App) isReleased() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.released
+}
+
+// suspendProxyIfOffline restores the user's network without changing the
+// preference. The next verified listener will reapply it. Recheck after
+// acquiring the lock so a late failure event cannot undo a newer session.
+func (a *App) suspendProxyIfOffline() {
+	a.sysproxyMu.Lock()
+	defer a.sysproxyMu.Unlock()
+	st := a.snapshot()
+	if a.isReleased() || st.Ready || (!st.SystemProxy && !a.proxyPending) {
+		return
+	}
+	if err := a.disableSystemProxy(); err != nil {
+		log.Printf("restore proxy while core is unavailable: %v", err)
+	}
+}
+
+// Caller holds sysproxyMu. Keep the PAC alive if the OS still points at it.
+func (a *App) disableSystemProxy() error {
+	a.guard.Stop()
+	if !a.snapshot().SystemProxy && (!a.lastSysApplied || !a.lastSysSpec.want.Enabled) && !a.proxyPending {
+		a.pac.Close()
+		if a.snapshot().SystemProxyError != "" {
+			a.updateState(func(s *AppState) { s.SystemProxyError = "" })
+		}
+		return nil
+	}
+	err := a.sysproxySet(sysproxy.Proxy{})
+	if err == nil {
+		a.pac.Close()
+		a.lastSysSpec = sysProxySpec{}
+	}
+	a.lastSysApplied = err == nil
+	a.proxyPending = err != nil
+	a.updateState(func(s *AppState) {
+		if err == nil {
+			s.SystemProxy = false
+		}
+		s.SystemProxyError = errString(err)
+	})
+	return err
 }
 
 // applySystemProxy sets the system's proxy as the settings say, and
@@ -404,30 +441,7 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	}
 	sp := st.SystemProxy
 	if !sp.Enabled {
-		a.guard.Stop()
-		if !a.snapshot().SystemProxy && (!a.lastSysApplied || !a.lastSysSpec.want.Enabled) && !a.proxyPending {
-			a.pac.Close()
-			if a.snapshot().SystemProxyError != "" {
-				a.updateState(func(s *AppState) { s.SystemProxyError = "" })
-			}
-			return nil
-		}
-		err := a.sysproxySet(sysproxy.Proxy{Enabled: false})
-		if err == nil {
-			a.pac.Close()
-			a.lastSysSpec = sysProxySpec{want: sysproxy.Proxy{Enabled: false}}
-			a.lastSysApplied = true
-		} else {
-			a.lastSysApplied = false
-		}
-		a.proxyPending = err != nil
-		a.updateState(func(s *AppState) {
-			if err == nil {
-				s.SystemProxy = false
-			}
-			s.SystemProxyError = errString(err)
-		})
-		return err
+		return a.disableSystemProxy()
 	}
 	if a.core != nil && (a.core.Client() == nil || !a.snapshot().Ready || a.snapshot().MixedPort != st.Clash.MixedPort) {
 		// The proxy goes on once the core runs: until then it would break
@@ -485,12 +499,14 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	spec := sysProxySpec{
 		omitted:       omitted,
 		want:          want,
-		pacScript:     sp.PACScript,
 		guard:         sp.Guard,
 		guardInterval: sp.GuardInterval,
 	}
 	if a.lastSysApplied && a.snapshot().SystemProxy && sysProxySpecEqual(a.lastSysSpec, spec) {
-		a.lastSysSpec.omitted = omitted
+		if a.lastSysSpec.guard != spec.guard || a.lastSysSpec.guardInterval != spec.guardInterval {
+			a.watchSystemProxy(spec)
+		}
+		a.lastSysSpec = spec
 		a.warnBypass(previousOmissions, omitted)
 		return nil
 	}
@@ -507,6 +523,8 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	}
 	if err == nil {
 		a.proxyPending = false
+	} else if a.proxyLease != nil {
+		a.proxyPending = true // a partial write may have a pending rollback
 	}
 	a.updateState(func(s *AppState) {
 		if err == nil {
@@ -518,16 +536,20 @@ func (a *App) applySystemProxy(st config.Settings) error {
 		return err
 	}
 	a.warnBypass(previousOmissions, omitted)
-	if sp.Guard && a.setSysProxy == nil {
+	a.watchSystemProxy(spec)
+	return nil
+}
+
+func (a *App) watchSystemProxy(spec sysProxySpec) {
+	if spec.guard && a.setSysProxy == nil {
 		a.guard.OnFix = func() { log.Printf("the system proxy was changed; set it again") }
 		a.guard.OnFail = func(err error) {
 			a.notify(Notice{Level: "warning", Message: tr(a, "guardStopped"), Detail: err.Error(), Page: "settings/network"})
 		}
-		a.guard.Watch(want, time.Duration(sp.GuardInterval)*time.Second)
+		a.guard.WatchWith(spec.want, time.Duration(spec.guardInterval)*time.Second, a.sysproxySet)
 	} else {
 		a.guard.Stop()
 	}
-	return nil
 }
 
 func (a *App) warnBypass(previous, omitted []string) {

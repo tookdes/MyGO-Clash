@@ -110,14 +110,33 @@ func setPAC(url string) error { return apply(proxyTypeDirect|proxyTypeAutoProxyU
 func setDirect() error { return apply(proxyTypeDirect, "", "", "") }
 
 func get() (Proxy, error) {
-	p, err := queryLAN(perConnFlagsUI)
+	v, err := (lanBackend{}).read(target{})
+	if err != nil {
+		return Proxy{}, err
+	}
+	return lanProxy(v.Flags, v.Server, v.Bypass, v.PAC), nil
+}
+
+type lanBackend struct{}
+
+func nativeBackend() backend                       { return lanBackend{} }
+func (lanBackend) targets(Proxy) ([]target, error) { return []target{{Field: "LAN"}}, nil }
+func (lanBackend) read(target) (value, error) {
+	v, err := queryLAN(perConnFlagsUI)
 	if err != nil {
 		return queryLAN(perConnFlags)
 	}
-	return p, nil
+	return v, nil
 }
+func (lanBackend) plan(_ target, _ value, p Proxy) (value, error) {
+	if p.PAC != "" {
+		return value{Flags: proxyTypeDirect | proxyTypeAutoProxyURL, PAC: p.PAC}, nil
+	}
+	return value{Flags: proxyTypeDirect | proxyTypeProxy, Server: p.Server(), Bypass: strings.Join(p.Bypass, ";")}, nil
+}
+func (lanBackend) write(_ target, v value) error { return apply(v.Flags, v.Server, v.Bypass, v.PAC) }
 
-func queryLAN(flagOption uint32) (Proxy, error) {
+func queryLAN(flagOption uint32) (value, error) {
 	opts := newLANOptions(flagOption)
 	list := perConnOptionList{optionCount: 4, options: opts}
 	list.size = uint32(unsafe.Sizeof(list))
@@ -129,10 +148,10 @@ func queryLAN(flagOption uint32) (Proxy, error) {
 		}
 	}
 	if r == 0 {
-		return Proxy{}, fmt.Errorf("querying LAN proxy option %d: %w", list.optionError, err)
+		return value{}, fmt.Errorf("querying LAN proxy option %d: %w", list.optionError, err)
 	}
-	return lanProxy(uint32(opts.flags), windows.UTF16PtrToString(opts.text[0].value),
-		windows.UTF16PtrToString(opts.text[1].value), windows.UTF16PtrToString(opts.text[2].value)), nil
+	return value{Flags: uint32(opts.flags), Server: windows.UTF16PtrToString(opts.text[0].value),
+		Bypass: windows.UTF16PtrToString(opts.text[1].value), PAC: windows.UTF16PtrToString(opts.text[2].value)}, nil
 }
 
 func lanProxy(flags uint32, server, bypass, pac string) Proxy {

@@ -3,12 +3,14 @@ package sysproxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // DefaultBypass is what skips the proxy on macOS.
@@ -18,14 +20,46 @@ var DefaultBypass = []string{
 
 const networksetup = "/usr/sbin/networksetup"
 
+func nativeBackend() backend {
+	// Bound the whole multi-service operation, not just a single command.
+	// Lease serializes operations, so its current context is not shared.
+	b := &networkBackend{}
+	b.begin = func() func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		b.run = func(args ...string) (string, error) { return networkCommand(ctx, args...) }
+		b.services = func() ([]string, error) { return services(ctx) }
+		return cancel
+	}
+	return b
+}
+
+func networkCommand(parent context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, networksetup, args...)
+	cmd.WaitDelay = 300 * time.Millisecond
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("networksetup %s: %w", args[0], ctx.Err())
+	}
+	if err != nil || bytes.Contains(out, []byte("** Error:")) {
+		// Do not put raw proxy URLs or credentials in logs or notifications.
+		if bytes.Contains(out, []byte("requires admin")) || bytes.Contains(out, []byte("privileges")) {
+			return "", errors.New("macOS refused to change the proxy; an administrator may need to allow it")
+		}
+		return "", fmt.Errorf("networksetup %s failed", args[0])
+	}
+	return string(out), nil
+}
+
 // services lists the enabled network services (Wi-Fi, Ethernet, ...).
-func services() ([]string, error) {
-	out, err := exec.Command(networksetup, "-listallnetworkservices").Output()
+func services(ctx context.Context) ([]string, error) {
+	out, err := networkCommand(ctx, "-listallnetworkservices")
 	if err != nil {
 		return nil, fmt.Errorf("networksetup: %w", err)
 	}
 	var list []string
-	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc := bufio.NewScanner(strings.NewReader(out))
 	first := true
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -38,6 +72,9 @@ func services() ([]string, error) {
 		}
 		list = append(list, line)
 	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
 	if len(list) == 0 {
 		return nil, errors.New("no network service is enabled")
 	}
@@ -46,7 +83,7 @@ func services() ([]string, error) {
 
 // forEach runs fn for every service at once and joins their errors.
 func forEach(fn func(svc string) error) error {
-	list, err := services()
+	list, err := services(context.Background())
 	if err != nil {
 		return err
 	}
@@ -66,15 +103,8 @@ func forEach(fn func(svc string) error) error {
 }
 
 func run(args ...string) error {
-	out, err := exec.Command(networksetup, args...).CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if strings.Contains(msg, "requires admin") || strings.Contains(msg, "privileges") {
-			return fmt.Errorf("macOS refused to change the proxy (%s); an administrator may need to allow it", msg)
-		}
-		return fmt.Errorf("%v: %s", err, msg)
-	}
-	return nil
+	_, err := networkCommand(context.Background(), args...)
+	return err
 }
 
 func setManual(p Proxy) error {
@@ -139,7 +169,9 @@ func setDirect() error {
 // get reads the proxy the system uses now, with scutil, which reports the
 // settings of the primary service.
 func get() (Proxy, error) {
-	out, err := exec.Command("/usr/sbin/scutil", "--proxy").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--proxy").Output()
 	if err != nil {
 		return Proxy{}, err
 	}

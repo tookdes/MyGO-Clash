@@ -26,6 +26,51 @@ func proxySwitchApp(t *testing.T, set func(sysproxy.Proxy) error) *App {
 	return a
 }
 
+func TestOfflineProxyRecoveryAndLateCrash(t *testing.T) {
+	var on, off int
+	a := proxySwitchApp(t, func(p sysproxy.Proxy) error {
+		if p.Enabled {
+			on++
+		} else {
+			off++
+		}
+		return nil
+	})
+	a.setSystemProxy("quick panel", true)
+	a.suspendProxyIfOffline()
+	if !a.settings.Get().SystemProxy.Enabled || a.snapshot().SystemProxy || off != 1 {
+		t.Fatal("did not restore while preserving intent")
+	}
+	a.updateState(func(s *AppState) { s.Ready = true })
+	if err := a.applySystemProxy(a.settings.Get()); err != nil {
+		t.Fatal(err)
+	}
+	a.suspendProxyIfOffline()
+	if !a.snapshot().SystemProxy || off != 1 || on != 2 {
+		t.Fatal("stale crash disconnected a ready session")
+	}
+}
+
+func TestReleaseSystemRetriesPendingRestore(t *testing.T) {
+	var off int
+	a := proxySwitchApp(t, func(p sysproxy.Proxy) error {
+		if !p.Enabled {
+			off++
+			if off == 1 {
+				return errors.New("busy")
+			}
+		}
+		return nil
+	})
+	a.setSystemProxy("quick panel", true)
+	a.releaseSystem()
+	a.releaseSystem()
+	a.releaseSystem()
+	if off != 2 || a.proxyPending {
+		t.Fatalf("restores=%d pending=%v", off, a.proxyPending)
+	}
+}
+
 func TestDisableProxyFailurePreservesStateAndRetries(t *testing.T) {
 	for _, via := range []string{"quick panel", "tray", "window", "agent"} {
 		t.Run(via, func(t *testing.T) {

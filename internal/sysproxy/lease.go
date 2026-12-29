@@ -1,0 +1,280 @@
+package sysproxy
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+
+	"github.com/mygo-clash/mygo-clash/internal/secure"
+)
+
+// A native value is deliberately not Proxy: the latter loses the WinINet
+// bitmask, protocol-specific servers and inactive fields. On macOS each
+// network service and protocol is a separate unit of ownership.
+type target struct{ Service, Field string }
+type value struct {
+	Flags               uint32 // raw WinINet flags, including auto-detect
+	Port                int    // per-protocol port on macOS
+	Server, Bypass, PAC string
+}
+type change struct {
+	Target            target
+	Original, Written value
+	// A crash while changing modes may leave either of these two values.
+	Prior *value `json:",omitempty"`
+}
+
+type backend interface {
+	targets(Proxy) ([]target, error)
+	read(target) (value, error)
+	plan(target, value, Proxy) (value, error)
+	write(target, value) error
+}
+
+// Lease stores a write-ahead record local to the OS user. It is never a
+// settings or backup item. Release is idempotent, including after a crash.
+type Lease struct {
+	mu     sync.Mutex
+	path   string
+	sealer *secure.Sealer
+	os     backend
+}
+
+func NewLease(dir string, s *secure.Sealer) *Lease {
+	b := nativeBackend()
+	if b == nil {
+		return nil
+	}
+	return &Lease{path: filepath.Join(dir, "system-proxy.bin"), sealer: s, os: b}
+}
+
+const leaseLabel = "system-proxy/v1/" + runtime.GOOS
+
+func (l *Lease) load() ([]change, error) {
+	buf, err := l.sealer.ReadFile(l.path, leaseLabel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read local proxy backup: %w", err)
+	}
+	var changes []change
+	if err = json.Unmarshal(buf, &changes); err != nil || len(changes) == 0 {
+		return nil, errors.New("invalid local proxy backup")
+	}
+	return changes, nil
+}
+
+func (l *Lease) save(changes []change) error {
+	if len(changes) == 0 {
+		err := os.Remove(l.path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	buf, err := json.Marshal(changes)
+	if err != nil {
+		return err
+	}
+	return l.sealer.WriteFile(l.path, buf, leaseLabel)
+}
+
+func (c change) owns(v value) bool {
+	return v == c.Written || (c.Prior != nil && v == *c.Prior)
+}
+
+// A bypass-only edit must not strand applications on a dead local port.
+// All routing fields still have to match. Keep the user's new exceptions.
+func (c change) restoreValue(cur value) (value, bool) {
+	if c.owns(cur) {
+		return c.Original, true
+	}
+	if c.Target.Field == "LAN" {
+		for _, v := range []*value{&c.Written, c.Prior} {
+			if v == nil {
+				continue
+			}
+			match := *v
+			match.Bypass = cur.Bypass
+			if match == cur {
+				out := c.Original
+				out.Bypass = cur.Bypass
+				return out, true
+			}
+		}
+	}
+	return value{}, false
+}
+
+var errExternalChange = errors.New("system proxy changed externally; leaving it untouched")
+
+// Set serializes the guard with the ordinary switches. An explicit guard
+// repair captures any new external value as the new restoration point.
+func (l *Lease) Set(p Proxy) error {
+	if l == nil {
+		return Set(p)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, ok := l.os.(*networkBackend); ok && b.begin != nil {
+		end := b.begin()
+		defer end()
+	}
+	old, err := l.load()
+	if err != nil {
+		return err
+	}
+	if !p.Enabled {
+		return l.restore(old)
+	}
+	keys, err := l.os.targets(p)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return errors.New("no proxy target available")
+	}
+	index := make(map[target]int, len(old))
+	for i, c := range old {
+		index[c.Target] = i
+	}
+	next := append([]change(nil), old...)
+	type step struct {
+		key      target
+		from, to value
+	}
+	var steps []step
+	for _, k := range keys {
+		cur, err := l.os.read(k)
+		if err != nil {
+			return err
+		}
+		want, err := l.os.plan(k, cur, p)
+		if err != nil {
+			return err
+		}
+		c := change{Target: k, Original: cur, Written: want}
+		if i, ok := index[k]; ok {
+			if original, owned := old[i].restoreValue(cur); owned {
+				c.Original = original
+				if cur != want {
+					c.Prior = &cur
+				}
+			}
+			next[i] = c
+		} else if cur != want {
+			next = append(next, c)
+		}
+		if cur != want {
+			steps = append(steps, step{k, cur, want})
+		}
+	}
+	if len(steps) == 0 {
+		return nil
+	}
+	if err = l.save(next); err != nil {
+		return fmt.Errorf("save local proxy backup: %w", err)
+	}
+	for i, s := range steps {
+		attempted, err := l.replace(s.key, s.from, s.to)
+		if err != nil {
+			// A setter can fail after the OS has already changed. Include
+			// that step, but never roll back an intervening external edit.
+			// Give rollback a fresh, bounded command budget. The original
+			// operation may have exhausted its deadline midway through.
+			if b, ok := l.os.(*networkBackend); ok && b.begin != nil {
+				defer b.begin()()
+			}
+			var rollback error
+			if !attempted {
+				i--
+			}
+			for j := i; j >= 0; j-- {
+				r := steps[j]
+				rollback = errors.Join(rollback, l.undo(r.key, r.to, r.from))
+			}
+			if rollback == nil {
+				rollback = l.save(old)
+			}
+			return errors.Join(err, rollback)
+		}
+	}
+	// Once a switch commits, a later change back to the previous endpoint
+	// is external, not a second endpoint we may silently take down.
+	dirty := false
+	for i := range next {
+		if next[i].Prior != nil && slices.Contains(keys, next[i].Target) {
+			next[i].Prior = nil
+			dirty = true
+		}
+	}
+	if dirty {
+		return l.save(next)
+	}
+	return nil
+}
+
+// Recheck immediately before writing; verify the observed result rather
+// than publishing an optimistic success from the OS call alone.
+func (l *Lease) replace(k target, from, to value) (attempted bool, err error) {
+	cur, err := l.os.read(k)
+	if err != nil {
+		return false, err
+	}
+	if cur != from {
+		return false, errExternalChange
+	}
+	return true, l.writeVerified(k, to)
+}
+
+func (l *Lease) writeVerified(k target, to value) error {
+	if err := l.os.write(k, to); err != nil {
+		return err
+	}
+	got, err := l.os.read(k)
+	if err != nil {
+		return err
+	}
+	if got != to {
+		return errors.New("system proxy read-back differs from the requested settings")
+	}
+	return nil
+}
+
+func (l *Lease) undo(k target, from, to value) error {
+	cur, err := l.os.read(k)
+	if err != nil {
+		return err
+	}
+	if cur != from {
+		return nil
+	}
+	return l.writeVerified(k, to)
+}
+
+func (l *Lease) restore(changes []change) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	var pending []change
+	var failures error
+	for _, c := range changes {
+		cur, err := l.os.read(c.Target)
+		if err == nil && cur != c.Original {
+			if original, owned := c.restoreValue(cur); owned {
+				err = l.writeVerified(c.Target, original)
+			}
+		}
+		if err != nil {
+			pending = append(pending, c)
+			failures = errors.Join(failures, err)
+		}
+	}
+	return errors.Join(failures, l.save(pending))
+}

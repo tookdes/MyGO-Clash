@@ -147,6 +147,11 @@ func (a *App) onCoreState(s coremgr.State) {
 			st.Tun = false
 		}
 	})
+	if s.Status == coremgr.StatusError || s.Status == coremgr.StatusStopped {
+		// Never wait for OS commands under the manager's event lock. A
+		// switch with a rejected candidate resumes Running, not Error.
+		go a.suspendProxyIfOffline()
+	}
 	if s.Status == coremgr.StatusError && s.PID != 0 {
 		return
 	} // rejected config, not a crash
