@@ -1,6 +1,16 @@
 # Windows 与 macOS 桌面稳定性验证
 
-最新测试构建 `e9b272b419e6d17ba908c942108927d1ecb331fe`，应用 `1.2.5-test.5`，服务 Revision 8。Windows amd64，Go 1.27.3、Bun 1.4.3、MyGo v1.0.0-beta.16、Mihomo v1.19.36。所有测试使用临时数据、模拟后端或本地测试服务器，不使用用户的实际配置、订阅或云端流量。
+最新测试构建 `db0045cc69cfa2ffa0de3e172537331caf9ee75c`，应用 `1.2.5-test.5`，服务 Revision 8。Windows amd64，Go 1.27.3、Bun 1.4.3、MyGo v1.0.0-beta.16、Mihomo v1.19.36。所有测试使用临时数据、模拟后端或本地测试服务器，不使用用户的实际配置、订阅或云端流量。
+
+## 顺序选择启动修复：`db0045c`
+
+- Windows 普通与 `with_gvisor` 全仓测试各 403 个顶层测试通过，含子测试 557 项，0 失败、2 项可选素材测试跳过。`go test -tags=with_gvisor -count=100 -shuffle=on -run '^Test(Sequence|TemporaryAllowlist)' ./internal/corehost` 覆盖 12 项，每项 100 轮，含子测试 1,800 次通过。见[启动故障复现与修复](../audit/desktop-stability.md)。
+- Windows amd64 和 Darwin arm64 普通及 `with_gvisor` 四套 `go vet` 通过。两包交付流程及验证与第二轮相同，来自干净的 `db0045c`，仅用于本地测试。未运行 macOS 真机测试、竞态检测或真实服务替换。
+
+| 本地测试 ZIP | 字节 | SHA-256 |
+|---|---:|---|
+| `MyGO-Clash-v1.2.5-test.5-win-x64-db0045c.zip` | 55,769,975 | `a80522eaf6a16f5f912f6a1cf7f3533e2d626367c5de9e080764288ea7c3550d` |
+| `MyGO-Clash-v1.2.5-test.5-macos-arm64-db0045c.zip` | 56,265,724 | `942c5e0927329f0587e2ce88558f5105a61f347f1525501eff93197f222dc612` |
 
 ## 第二轮：`e9b272b`
 
