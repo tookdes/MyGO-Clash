@@ -43,7 +43,7 @@ func (s Stats) Query(ctx context.Context, q usage.StatsQuery) (usage.StatsReport
 // statsSources splits the devices of a query into this one and the others'
 // statistics that came through sync.
 func (a *App) statsSources(ids []string) (bool, []remoteStats) {
-	me := a.syncer.state.DeviceID
+	me := a.syncer.deviceID()
 	if len(ids) == 0 {
 		return true, nil
 	}
@@ -76,7 +76,7 @@ type StatsDevice struct {
 // Devices lists the devices with statistics: this one, and those whose
 // statistics came through sync.
 func (s Stats) Devices(ctx context.Context) ([]StatsDevice, error) {
-	out := []StatsDevice{{ID: s.a.syncer.state.DeviceID, Name: s.a.syncer.deviceName(), OS: currentOS(), This: true}}
+	out := []StatsDevice{{ID: s.a.syncer.deviceID(), Name: s.a.syncer.deviceName(), OS: currentOS(), This: true}}
 	names := s.a.syncer.deviceNames()
 	for _, r := range s.a.remoteUsage() {
 		name := r.Name
@@ -95,6 +95,10 @@ func (s Stats) Clear(ctx context.Context) error {
 	if err := s.a.waitReady(ctx); err != nil {
 		return err
 	}
+	o := &s.a.usageOut
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.data = nil
 	return s.a.usage.Clear()
 }
 
@@ -163,6 +167,10 @@ func (s Stats) ClearClosed(ctx context.Context) error { return s.a.usage.ClearCl
 // applyStatsOptions gives the store the settings' retention and
 // exclusions.
 func (a *App) applyStatsOptions(st config.Settings) {
+	o := &a.usageOut
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.data = nil // a shorter retention can invalidate today's cached snapshot
 	a.usage.SetOptions(usage.Options{Keep: st.Stats.KeepDays, Exclude: statsExclude(st.Stats), Country: a.geo.lookup, HostCountry: a.geo.lookupHost})
 }
 
@@ -354,7 +362,7 @@ func (a *App) remoteUsageDir() string { return filepath.Join(a.dirs.Sync, "usage
 // remoteUsage reads the statistics of the other devices.
 func (a *App) remoteUsage() []remoteStats {
 	entries, _ := os.ReadDir(a.remoteUsageDir())
-	me := a.syncer.state.DeviceID
+	me := a.syncer.deviceID()
 	var out []remoteStats
 	for _, e := range entries {
 		id := strings.TrimSuffix(e.Name(), ".json")
@@ -380,25 +388,31 @@ func (a *App) remoteUsage() []remoteStats {
 	return out
 }
 
-// ownUsage is this device's statistics as sync sends them: the totals,
-// made again once an hour at most, so that a sync sends them that often.
+// ownUsage caches the outgoing envelope, not the live statistics.
 type ownUsage struct {
-	mu   sync.Mutex
-	hour string
-	data []byte
+	mu      sync.Mutex
+	day     string
+	data    []byte
+	updated time.Time
 }
 
 func (a *App) ownUsageData() []byte {
+	data, _ := a.ownUsageSnapshot()
+	return data
+}
+
+func (a *App) ownUsageSnapshot() ([]byte, time.Time) {
 	o := &a.usageOut
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	hour := time.Now().Format("2006-01-02T15")
-	if o.data == nil || o.hour != hour {
-		r := remoteStats{Name: a.syncer.deviceName(), OS: currentOS(), Updated: time.Now().UTC().Truncate(time.Hour), Usage: a.usage.Compact(60)}
+	day := time.Now().Format(time.DateOnly)
+	if o.data == nil || o.day != day {
+		data, updated := a.usage.DailyCompact(60)
+		r := remoteStats{Name: a.syncer.deviceName(), OS: currentOS(), Updated: updated, Usage: data}
 		o.data, _ = json.Marshal(r)
-		o.hour = hour
+		o.day, o.updated = day, updated
 	}
-	return o.data
+	return o.data, o.updated
 }
 
 // readRemoteUsage returns the files of the other devices' statistics, by
@@ -406,7 +420,7 @@ func (a *App) ownUsageData() []byte {
 func (a *App) readRemoteUsage() map[string][]byte {
 	out := map[string][]byte{}
 	entries, _ := os.ReadDir(a.remoteUsageDir())
-	me := a.syncer.state.DeviceID
+	me := a.syncer.deviceID()
 	for _, e := range entries {
 		id := strings.TrimSuffix(e.Name(), ".json")
 		if e.IsDir() || id == me || !strings.HasSuffix(e.Name(), ".json") {

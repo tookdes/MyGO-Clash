@@ -711,7 +711,8 @@ func (a *App) onProfileUpdated(uid string, err error) {
 }
 
 // onProfilesChanged follows changes of profiles: the page's list, the
-// runtime configuration when the current profile changed, and sync.
+// runtime configuration when the current profile changed. Only local edits
+// notify the sync scheduler, separately from this asynchronous callback.
 func (a *App) onProfilesChanged(uid string, content bool) {
 	_ = ProfilesEvent.Broadcast(a.profilesView())
 	a.main.refresh()
@@ -721,7 +722,6 @@ func (a *App) onProfilesChanged(uid string, content bool) {
 	if a.tray != nil {
 		go a.tray.rebuild()
 	}
-	a.syncer.changed()
 }
 
 // affectsRuntime reports whether an item takes part in the runtime

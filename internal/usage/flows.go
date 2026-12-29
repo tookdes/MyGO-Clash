@@ -1,9 +1,12 @@
 package usage
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -60,9 +63,16 @@ type flowFile struct {
 	Rows []flowRow `json:"rows"`
 }
 
+func compareFlow(a, b flowKey) int {
+	return cmp.Or(cmp.Compare(a.Hour, b.Hour), cmp.Compare(a.App, b.App),
+		cmp.Compare(a.Site, b.Site), cmp.Compare(a.Node, b.Node), cmp.Compare(a.Rule, b.Rule),
+		cmp.Compare(a.Policy, b.Policy), cmp.Compare(a.Country, b.Country))
+}
+
 func encodeFlows(m map[flowKey]Entry) []byte {
 	rows := make([]flowRow, 0, len(m))
-	for k, e := range m {
+	for _, k := range slices.SortedFunc(maps.Keys(m), compareFlow) {
+		e := m[k]
 		rows = append(rows, flowRow{k.App, k.Site, k.Node, k.Rule, k.Policy, k.Country, k.Hour, e.Up, e.Down, e.Conns})
 	}
 	data, _ := json.Marshal(flowFile{rows})

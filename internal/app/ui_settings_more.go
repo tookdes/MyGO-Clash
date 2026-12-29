@@ -207,7 +207,9 @@ func (s *syncPage) release() {
 	s.loadID++
 }
 
-func (m *mainUI) loadSync() {
+func (m *mainUI) loadSync() { m.loadSyncPage(false) }
+
+func (m *mainUI) loadSyncPage(refresh bool) {
 	s, a := m.syncPg.ensure(), m.a
 	win := m.window()
 	if a == nil || !s.mounted || win == nil {
@@ -218,9 +220,10 @@ func (m *mainUI) loadSync() {
 		sy = m.sySig.Peek()
 	}
 	key := fmt.Sprint(sy.Configured, sy.LastSync)
-	if s.loadedFor == key {
+	if !refresh && s.loadedFor == key {
 		return
 	}
+	first, previous := s.loadedFor == "", s.backups
 	s.loadedFor = key
 	if s.cancelLoad != nil {
 		s.cancelLoad()
@@ -228,17 +231,13 @@ func (m *mainUI) loadSync() {
 	ctx, cancel := context.WithCancel(a.ctx)
 	s.cancelLoad = cancel
 	s.loadID++
-	id, configured := s.loadID, sy.Configured
+	id := s.loadID
 	go func() {
 		defer cancel()
-		var devices []DeviceInfo
-		var acts []SyncActivity
-		if configured {
-			devices, _ = (Sync{a}).Devices(ctx)
-			acts, _ = (Sync{a}).Activity(ctx)
-		}
+		manifest, backups, err := a.syncer.overview(ctx, refresh, first, previous)
+		devices := deviceInfoList(manifest.Devices, sy.DeviceID)
+		acts := syncActivityList(manifest, sy.DeviceID)
 		hist, _ := (Sync{a}).History(ctx)
-		backups, err := (Sync{a}).Backups(ctx)
 		win.Update(func() {
 			if s.loadID != id || !s.mounted || m.window() != win {
 				return
@@ -341,6 +340,7 @@ func (m *mainUI) syncTab() {
 		})
 
 		m.card("status", locales.SyncTitle, icCloud, func() {
+			m.iconButton("refresh-lists", icRefreshCw, locales.CommonRefresh).OnClick(func() { m.loadSyncPage(true) })
 			m.button("edit", locales.SyncEdit, nil, "ghost").OnClick(func() {
 				m.openSyncSetup()
 			})
@@ -359,7 +359,6 @@ func (m *mainUI) syncTab() {
 								return
 							}
 							m.notice(Notice{Level: "success", Message: locales.SyncDone(), Detail: locales.SyncReport(fmt.Sprint(len(r.Pushed)), fmt.Sprint(len(r.Pulled)), fmt.Sprint(len(r.Merged)))})
-							s.loadedFor = ""
 							m.loadSync()
 						})
 					}()
@@ -470,15 +469,17 @@ func (m *mainUI) syncTab() {
 				return labels
 			}
 			selRow(m, "interval", locales.SyncInterval, "", func() int { return m.settingsRead().Sync.IntervalMinutes }, mins, intervalLabelsFn, "sync.intervalMinutes", 150)
-			m.swRow("onchange", locales.SyncOnChange, locales.SyncOnChangeDesc, func() bool { return m.settingsRead().Sync.OnChange }, "sync.onChange")
-			tailnetDescFn := func() string {
-				ts := m.settingsRead().Tailscale
-				if ts.Mode == "off" || ts.Mode == "" {
-					return locales.SyncTailnetOff()
+			ui.Show(func() bool { return m.settingsRead().Sync.IntervalMinutes > 0 }, func() {
+				m.swRow("onchange", locales.SyncOnChange, locales.SyncOnChangeDesc, func() bool { return m.settingsRead().Sync.OnChange }, "sync.onChange")
+				tailnetDescFn := func() string {
+					ts := m.settingsRead().Tailscale
+					if ts.Mode == "off" || ts.Mode == "" {
+						return locales.SyncTailnetOff()
+					}
+					return locales.SyncTailnetDesc()
 				}
-				return locales.SyncTailnetDesc()
-			}
-			m.swRow("tailnet", locales.SyncTailnet, tailnetDescFn, func() bool { return m.settingsRead().Sync.Tailnet }, "sync.tailnet")
+				m.swRow("tailnet", locales.SyncTailnet, tailnetDescFn, func() bool { return m.settingsRead().Sync.Tailnet }, "sync.tailnet")
+			})
 			pols := []string{"ask", "newest", "local", "remote"}
 			polLabelsFn := func() []string {
 				var labels []string
@@ -692,8 +693,7 @@ func (m *mainUI) deviceList(relTick *ui.Signal[int]) {
 										label = ""
 									}
 									m.run(locales.CommonFailed(), func() error { return Sync{a}.RenameDevice(context.Background(), dev.ID, label) }, func(error) {
-										s.loadedFor = ""
-										m.loadSync()
+										m.loadSyncPage(true)
 									})
 								})
 							})
@@ -827,7 +827,7 @@ func (m *mainUI) removeDevicesDialog() {
 								m.notice(Notice{Level: "success", Message: msg})
 								s.removed, s.loadedFor = nil, ""
 								s.removedSig.Set(nil)
-								m.loadSync()
+								m.loadSyncPage(true)
 							}
 						})
 					})
@@ -1037,8 +1037,8 @@ func (m *mainUI) backupsSection() {
 		s.setBusy(key)
 		m.run(locales.CommonFailed(), fn, func(err error) {
 			s.setBusy("")
-			s.loadedFor = ""
-			m.loadSync()
+			s.loadedFor = "backups-changed" // reload local files without treating this as a page opening
+			m.loadSyncPage((key == "remote" || key == "delete-remote") && err == nil)
 			if err == nil && ok != "" {
 				m.notice(Notice{Level: "success", Message: ok})
 			}
@@ -1145,7 +1145,11 @@ func (m *mainUI) backupsSection() {
 						})
 						m.iconButton("delete", icTrash2, locales.CommonDelete).OnClick(func() {
 							m.confirm(locales.BackupDeleteTitle(), fmtDateTime(b.Created), locales.CommonDelete(), func() {
-								act("delete", "", func() error { return Sync{a}.DeleteBackup(context.Background(), b.Name, b.Remote) })
+								key := "delete"
+								if b.Remote {
+									key = "delete-remote"
+								}
+								act(key, "", func() error { return Sync{a}.DeleteBackup(context.Background(), b.Name, b.Remote) })
 							})
 						})
 					})

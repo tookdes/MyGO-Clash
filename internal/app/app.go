@@ -317,6 +317,7 @@ func (a *App) init() error {
 	a.ts = newTailscaleManager(a)
 	a.et = &easyTierManager{a: a}
 	a.syncer = newSyncer(a)
+	a.profiles.OnSyncChange = func() { a.syncer.categoryChanged("profiles") }
 	a.nudge = newNudger(a)
 	a.nudge.start()
 	a.state = AppState{Mode: st.Clash.Mode, MixedPort: st.Clash.MixedPort, Service: ServiceState{Supported: serviceSupported()}}

@@ -236,6 +236,9 @@ var ErrKeyReplaced = errors.New("another device replaced the vault's key: enter 
 type Item struct {
 	Data     []byte
 	Modified time.Time
+	// ConflictContent optionally identifies the part that prevents a merge.
+	// This never replaces Data when comparing, uploading or resolving edits.
+	ConflictContent []byte
 }
 
 // Source is the app's data.
@@ -263,6 +266,9 @@ type Conflict struct {
 	LocalDeleted  bool      `json:"localDeleted"`
 	RemoteDeleted bool      `json:"remoteDeleted"`
 	Detected      time.Time `json:"detected"`
+	// Remember failed merges for the same local input and remote object.
+	LocalHash  string `json:"localHash,omitempty"`
+	RemoteHash string `json:"remoteHash,omitempty"`
 }
 
 // Resolution of a conflict.
@@ -278,9 +284,11 @@ type State struct {
 	KeyID    string           `json:"keyId"`
 	Base     map[string]Entry `json:"base"`
 	// BaseData keeps the base content of mergeable paths.
-	BaseData    map[string][]byte `json:"baseData"`
-	LastSync    time.Time         `json:"lastSync"`
-	LastError   string            `json:"lastError,omitempty"`
+	BaseData  map[string][]byte `json:"baseData"`
+	LastSync  time.Time         `json:"lastSync"`
+	LastError string            `json:"lastError,omitempty"`
+	// RetryAt is the server's cooldown for automatic requests, across restarts.
+	RetryAt     time.Time         `json:"retryAt,omitzero"`
 	Conflicts   []Conflict        `json:"conflicts"`
 	Resolutions map[string]string `json:"resolutions"`
 	LastGC      time.Time         `json:"lastGc"`
@@ -361,7 +369,9 @@ type Engine struct {
 	// replaced the data key.
 	OnKeys func(*Keys) error
 
-	cur Manifest // the manifest of the sync in progress, for names
+	// Cache may be carried over between runs on the same server and account.
+	Cache ManifestCache
+	cur   Manifest // the manifest of the sync in progress, for names
 }
 
 const manifestFile = "manifest.bin"
@@ -381,8 +391,30 @@ type remoteManifest struct {
 	exists bool
 }
 
+// ManifestCache is a verified in-memory copy, never a substitute for checking
+// the server. In particular, Base is not a valid cache: it omits excluded
+// categories and intentionally retains older versions of conflicting objects.
+type ManifestCache struct {
+	dir, keyID string
+	remote     remoteManifest
+}
+
 func (e *Engine) fetchManifest(ctx context.Context) (remoteManifest, error) {
-	data, etag, err := e.Client.Get(ctx, e.p(manifestFile))
+	return e.readManifest(ctx, false)
+}
+
+func (e *Engine) readManifest(ctx context.Context, conditional bool) (remoteManifest, error) {
+	var tag string
+	if conditional && e.Cache.dir == e.Dir && e.Cache.keyID == e.Keys.ID {
+		tag = e.Cache.remote.etag
+	}
+	data, etag, unchanged, err := e.Client.GetIfChanged(ctx, e.p(manifestFile), tag)
+	if unchanged && err == nil && tag != "" {
+		rm := e.Cache.remote
+		rm.m = rm.m.clone()
+		return rm, nil
+	}
+	e.Cache = ManifestCache{}
 	if errors.Is(err, webdav.ErrNotFound) {
 		return remoteManifest{m: Manifest{Format: 1, Entries: map[string]Entry{}, Devices: map[string]Device{}, Removed: map[string]Removal{}}}, nil
 	}
@@ -401,6 +433,9 @@ func (e *Engine) fetchManifest(ctx context.Context) (remoteManifest, error) {
 	}
 	if m.Removed == nil {
 		m.Removed = map[string]Removal{}
+	}
+	if etag != "" {
+		e.Cache = ManifestCache{dir: e.Dir, keyID: e.Keys.ID, remote: remoteManifest{m: m.clone(), etag: etag, exists: true}}
 	}
 	return remoteManifest{m: m, etag: etag, exists: true}, nil
 }
@@ -447,9 +482,6 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 			}
 		}
 	}
-	if err := e.Client.MkdirAll(ctx, e.p("objects")); err != nil {
-		return rep, err
-	}
 	local, err := e.Source.Snapshot(ctx)
 	if err != nil {
 		return rep, err
@@ -461,7 +493,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 
 	for attempt := 0; attempt < 4; attempt++ {
 		rep = Report{Retries: attempt}
-		rm, err := e.fetchManifest(ctx)
+		rm, err := e.readManifest(ctx, attempt == 0)
 		if errors.Is(err, errSealed) || (err == nil && rm.exists && rm.m.KeyID != "" && rm.m.KeyID != e.Keys.ID) {
 			// Another device may have replaced the key.
 			followed, ferr := e.follow(ctx, local)
@@ -485,12 +517,20 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		if r, ok := rm.m.Removed[e.State.DeviceID]; ok && !r.At.Before(e.State.Joined) {
 			return rep, e.removedError(rm.m, r)
 		}
+		if !rm.exists {
+			if err := e.Client.MkdirAll(ctx, e.p("objects")); err != nil {
+				return rep, err
+			}
+		}
 		e.cur = rm.m
-		steps, err := e.plan(ctx, local, hashes, rm.m, &rep)
+		// A failed conditional write must not turn a tentative merge into
+		// the next attempt's local hash.
+		planned := maps.Clone(hashes)
+		steps, err := e.plan(ctx, local, planned, rm.m, &rep)
 		if err != nil {
 			return rep, err
 		}
-		next, err := e.buildManifest(ctx, rm.m, steps, hashes)
+		next, err := e.buildManifest(ctx, rm.m, steps, planned)
 		if err != nil {
 			return rep, err
 		}
@@ -604,6 +644,10 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 	sorted := slices.Sorted(maps.Keys(paths))
 	var steps []step
 	var conflicts []Conflict
+	previous := make(map[string]Conflict, len(e.State.Conflicts))
+	for _, c := range e.State.Conflicts {
+		previous[c.Path] = c
+	}
 	for _, p := range sorted {
 		if e.Wanted != nil && !e.Wanted(p) {
 			continue
@@ -648,6 +692,15 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 				s.act = e.resolve(p, lp, r, &conflicts)
 			}
 		}
+		conflictHash := hashes[p]
+		if s.act == actMerge && lp.ConflictContent != nil {
+			conflictHash = e.Keys.Hash(lp.ConflictContent)
+		}
+		if c, ok := previous[p]; s.act == actMerge && ok && c.LocalHash == conflictHash && c.RemoteHash == r.Hash {
+			// resolve has already checked for an explicit user choice.
+			s.act = actConflict
+			conflicts = append(conflicts, c)
+		}
 		if s.act == actMerge {
 			// Merge needs both versions and the base.
 			data, err := e.download(ctx, r)
@@ -665,6 +718,8 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 				// The versions do not merge after all (profile contents that
 				// differ): a conflict, rather than merging again in a loop.
 				s.act = e.conflict(p, lp, r, &conflicts)
+				c := &conflicts[len(conflicts)-1]
+				c.LocalHash, c.RemoteHash = conflictHash, r.Hash
 			} else {
 				s.data = merged
 				hashes[p] = e.Keys.Hash(merged)
@@ -758,7 +813,15 @@ func (e *Engine) upload(ctx context.Context, hash string, plain []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = e.Client.Put(ctx, e.p("objects", hash+".bin"), sealed, webdav.Condition{IfNoneMatch: true})
+	name := e.p("objects", hash+".bin")
+	_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
+	if errors.Is(err, webdav.ErrNotFound) {
+		// Recover a deleted objects directory on demand, not on every poll.
+		if err := e.Client.MkdirAll(ctx, e.p("objects")); err != nil {
+			return err
+		}
+		_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
+	}
 	if errors.Is(err, webdav.ErrPrecondition) {
 		return nil // content-addressed: it is the same
 	}

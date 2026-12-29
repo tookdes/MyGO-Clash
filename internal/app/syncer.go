@@ -68,15 +68,19 @@ type SyncStatus struct {
 type syncer struct {
 	a *App
 
-	mu       sync.Mutex
-	state    *cloudsync.State
-	status   SyncStatus
-	running  bool
-	applying bool
-	cancel   context.CancelFunc
-	trigger  chan struct{}
-	debounce *time.Timer
-	ident    *cloudsync.Identity
+	mu                  sync.Mutex
+	state               *cloudsync.State
+	status              SyncStatus
+	running             bool
+	changes             uint64
+	cancel              context.CancelFunc
+	trigger             chan string
+	nextAuto            time.Time
+	failures            int
+	cache               cloudsync.ManifestCache
+	cacheURL, cacheUser string
+	lastManifest        cloudsync.Manifest
+	ident               *cloudsync.Identity
 	// names are the names of the vault's devices at the last sync.
 	names map[string]string
 }
@@ -84,7 +88,7 @@ type syncer struct {
 const syncStateLabel = "sync/state"
 
 func newSyncer(a *App) *syncer {
-	s := &syncer{a: a, trigger: make(chan struct{}, 1), state: &cloudsync.State{}}
+	s := &syncer{a: a, state: &cloudsync.State{}}
 	data, err := a.sealer.ReadFile(s.statePath(), syncStateLabel)
 	if err == nil {
 		_ = json.Unmarshal(data, s.state)
@@ -148,6 +152,9 @@ func (s *syncer) statusSnapshot() SyncStatus {
 	}
 	if out.Enabled && st.IntervalMinutes > 0 && !out.LastSync.IsZero() {
 		out.NextSync = out.LastSync.Add(time.Duration(st.IntervalMinutes) * time.Minute)
+		if after := s.autoAfterLocked(); after.After(out.NextSync) {
+			out.NextSync = after
+		}
 	}
 	return out
 }
@@ -175,87 +182,15 @@ func (s *syncer) broadcast() {
 	s.a.main.refresh()
 }
 
-// start runs the scheduler.
-func (s *syncer) start() {
-	ctx, cancel := context.WithCancel(s.a.ctx)
-	s.mu.Lock()
-	s.cancel = cancel
-	s.mu.Unlock()
-	go s.loop(ctx)
-}
-
-func (s *syncer) stop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
-}
-
-func (s *syncer) restart() {
-	s.stop()
-	s.start()
-	s.broadcast()
-}
-
-func (s *syncer) loop(ctx context.Context) {
-	st := s.a.settings.Get().Sync
-	interval := time.Duration(st.IntervalMinutes) * time.Minute
-	if interval <= 0 {
-		interval = 24 * time.Hour
-	}
-	first := time.NewTimer(8 * time.Second)
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
-	defer first.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-first.C:
-		case <-tick.C:
-			if st.IntervalMinutes <= 0 {
-				continue
-			}
-		case <-s.trigger:
-		}
-		if !s.a.settings.Get().Sync.Enabled || !s.configured() {
-			continue
-		}
-		if _, err := s.run(ctx); err != nil {
-			log.Printf("sync: %v", err)
-		}
-	}
-}
-
-// changed records a local change, syncing shortly after when sync on
-// change is on.
-func (s *syncer) changed() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.applying {
-		return // our own writes from the server
-	}
-	s.status.Pending = true
-	st := s.a.settings.Get().Sync
-	if !st.Enabled || !st.OnChange {
-		return
-	}
-	if s.debounce != nil {
-		s.debounce.Stop()
-	}
-	s.debounce = time.AfterFunc(10*time.Second, func() {
-		select {
-		case s.trigger <- struct{}{}:
-		default:
-		}
-	})
-}
-
 // client returns a WebDAV client of the settings.
 func (s *syncer) client(st config.Sync, password string) (*webdav.Client, error) {
 	return webdav.New(st.URL, st.Username, password, webdav.Options{AllowInsecure: st.AllowInsecure, PinnedKey: st.PinnedKey})
+}
+
+func (s *syncer) deviceID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.DeviceID
 }
 
 // deviceNames are the names of the vault's devices at the last sync, by ID.
@@ -365,8 +300,12 @@ func (s *syncer) withEngine(fn func(eng *cloudsync.Engine) error) error {
 	work := cloneState(s.state)
 	s.mu.Unlock()
 	eng.State = work
+	defer s.recordDAV("device-management", eng)
 	err = fn(eng)
 	s.mu.Lock()
+	if s.state.RetryAt.After(work.RetryAt) {
+		work.RetryAt = s.state.RetryAt
+	}
 	*s.state = *work
 	s.save()
 	s.mu.Unlock()
@@ -375,7 +314,17 @@ func (s *syncer) withEngine(fn func(eng *cloudsync.Engine) error) error {
 
 // run syncs now.
 func (s *syncer) run(ctx context.Context) (cloudsync.Report, error) {
+	return s.runReason(ctx, "manual")
+}
+
+func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report, error) {
 	s.mu.Lock()
+	st := s.a.settings.Get().Sync
+	if reason != "manual" && (ctx.Err() != nil || !autoSync(st) || time.Now().Before(s.autoAfterLocked())) {
+		s.mu.Unlock()
+		return cloudsync.Report{}, nil
+	}
+	generation := s.changes
 	if s.running {
 		s.mu.Unlock()
 		return cloudsync.Report{}, errors.New(tr(s.a, "syncBusy"))
@@ -397,22 +346,37 @@ func (s *syncer) run(ctx context.Context) (cloudsync.Report, error) {
 	// the status reads the state meanwhile.
 	s.mu.Lock()
 	work := cloneState(s.state)
+	if s.cacheURL == st.URL && s.cacheUser == st.Username {
+		eng.Cache = s.cache
+	}
 	s.mu.Unlock()
 	eng.State = work
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	started := time.Now()
 	rep, err := eng.Sync(ctx)
+	requests, up, down := eng.Client.Traffic()
+	retryAt := eng.Client.RetryAt()
+	log.Printf("WebDAV sync trigger=%s requests=%d uploaded_bytes=%d downloaded_bytes=%d conflicts=%d retries=%d success=%t cooldown=%s", reason, requests, up, down, len(rep.Conflicts), rep.Retries, err == nil, max(time.Duration(0), time.Until(retryAt)).Round(time.Second))
 	var removed *cloudsync.RemovedError
 	s.mu.Lock()
+	// A limit encountered while fetching the overview takes precedence over
+	// a concurrent sync's older state, including a successful sync.
+	if until := s.state.RetryAt; until.After(work.RetryAt) && until.After(retryAt) {
+		retryAt = until
+	}
+	newConflict := len(rep.Conflicts) > 0 && !slices.Equal(s.state.Conflicts, rep.Conflicts)
 	*s.state = *work
+	s.cache, s.cacheURL, s.cacheUser = eng.Cache, st.URL, st.Username
+	s.noteResultLocked(err, retryAt)
 	ev := cloudsync.Event{At: started, Duration: time.Since(started).Milliseconds()}
 	if err != nil {
 		s.state.LastError = err.Error()
 		ev.Error = err.Error()
 		s.status.NeedPassphrase = errors.Is(err, cloudsync.ErrKeyReplaced)
 	} else {
-		s.status.Pending = false
+		s.status.Pending = generation != s.changes
+		s.lastManifest = eng.Current()
 		s.status.Report = &rep
 		s.status.Devices = rep.Devices
 		s.status.NeedPassphrase = false
@@ -438,7 +402,7 @@ func (s *syncer) run(ctx context.Context) (cloudsync.Report, error) {
 		}
 	}
 	// A sync that found nothing to do is not worth a line of the history.
-	if err != nil || len(ev.Pushed)+len(ev.Pulled)+len(ev.Merged)+ev.Conflicts > 0 {
+	if err != nil || newConflict || len(ev.Pushed)+len(ev.Pulled)+len(ev.Merged) > 0 {
 		s.state.Record(ev)
 	}
 	s.save()
@@ -457,7 +421,7 @@ func (s *syncer) run(ctx context.Context) (cloudsync.Report, error) {
 	if len(rep.Pushed) > 0 {
 		go s.a.nudge.tell(eng)
 	}
-	if len(rep.Conflicts) > 0 {
+	if newConflict {
 		s.a.notify(Notice{Level: "warning", Message: fmt.Sprintf(tr(s.a, "syncConflicts"), len(rep.Conflicts)), Action: "open-sync", Page: "settings/sync"})
 	}
 	return rep, nil
@@ -474,6 +438,7 @@ func (s *syncer) removed(by string) {
 	s.mu.Lock()
 	id := s.state.DeviceID
 	*s.state = cloudsync.State{DeviceID: id}
+	s.clearCacheLocked()
 	s.status.RemovedBy = by
 	s.save()
 	s.mu.Unlock()
@@ -538,11 +503,19 @@ func (s appSource) wanted(path string) bool {
 }
 
 func (s appSource) Snapshot(ctx context.Context) (map[string]cloudsync.Item, error) {
-	return s.snapshot(s.categories())
+	sy := s.a.syncer
+	sy.mu.Lock()
+	base := sy.state.BaseData
+	sy.mu.Unlock()
+	return s.snapshotWithBase(s.categories(), base)
 }
 
-// snapshot exports the data of the categories.
+// Backups always include the latest fetch metadata, not the sync baseline.
 func (s appSource) snapshot(cats map[string]bool) (map[string]cloudsync.Item, error) {
+	return s.snapshotWithBase(cats, nil)
+}
+
+func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte) (map[string]cloudsync.Item, error) {
 	out := map[string]cloudsync.Item{}
 	st := s.a.settings.Get()
 	mtime := time.Now()
@@ -573,16 +546,29 @@ func (s appSource) snapshot(cats map[string]bool) (map[string]cloudsync.Item, er
 		var order []string
 		for _, p := range b.Index.Items {
 			order = append(order, p.UID)
-			meta := p
-			meta.Selected, meta.LastError, meta.Prev = nil, "", nil
-			out[itemPrefix+p.UID] = cloudsync.Item{Data: canonical(itemFile{Meta: meta, Content: b.Contents[p.UID]}), Modified: time.Unix(p.Updated, 0)}
+			path, content := itemPrefix+p.UID, b.Contents[p.UID]
+			// Reuse the exact wire bytes for a metadata-only refresh. This also
+			// works for old vaults without an object rewrite on upgrade.
+			var prior itemFile
+			if raw := base[path]; p.Type == profiles.TypeRemote && len(raw) > 0 && json.Unmarshal(raw, &prior) == nil && p.SameSyncProperties(prior.Meta) && bytes.Equal(content, prior.Content) {
+				out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0)}
+				continue
+			}
+			p.Selected, p.LastError, p.Prev = nil, "", nil
+			item := cloudsync.Item{Data: canonical(itemFile{Meta: p, Content: content}), Modified: time.Unix(p.Updated, 0)}
+			if p.Type == profiles.TypeRemote {
+				// Merge rejects differing bodies regardless of fetch metadata.
+				item.ConflictContent = content
+			}
+			out[path] = item
 		}
 		out[pathOrder] = cloudsync.Item{Data: canonical(order), Modified: mtime}
 	}
 	if cats["stats"] {
 		// This device's own, and the others' as they came: a path stays
 		// unchanged here unless this device wrote it.
-		out[usagePrefix+s.a.syncer.state.DeviceID] = cloudsync.Item{Data: s.a.ownUsageData(), Modified: time.Now().Truncate(time.Hour)}
+		data, updated := s.a.ownUsageSnapshot()
+		out[usagePrefix+s.a.syncer.deviceID()] = cloudsync.Item{Data: data, Modified: updated}
 		for p, data := range s.a.readRemoteUsage() {
 			out[p] = cloudsync.Item{Data: data, Modified: mtime}
 		}
@@ -595,14 +581,6 @@ func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
 }
 
 func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *backupRouting) error {
-	s.a.syncer.mu.Lock()
-	s.a.syncer.applying = true
-	s.a.syncer.mu.Unlock()
-	defer func() {
-		s.a.syncer.mu.Lock()
-		s.a.syncer.applying = false
-		s.a.syncer.mu.Unlock()
-	}()
 	var errs []error
 	settingsPatch := map[string]any{}
 	for path, data := range changes {
@@ -613,6 +591,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 				errs = append(errs, err)
 				continue
 			}
+			stripRemoteLANListener(m)
 			// Never let a legacy or foreign vault overwrite device secrets or
 			// masquerade as a local backup. encoding/json folds field names.
 			for key := range m {
@@ -652,7 +631,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 				settingsPatch["dns"] = d
 			}
 		case strings.HasPrefix(path, usagePrefix):
-			if id := strings.TrimPrefix(path, usagePrefix); id != s.a.syncer.state.DeviceID {
+			if id := strings.TrimPrefix(path, usagePrefix); id != s.a.syncer.deviceID() {
 				errs = append(errs, s.a.writeRemoteUsage(id, data))
 			}
 		case strings.HasPrefix(path, itemPrefix):
@@ -681,7 +660,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 						continue
 					}
 					for _, d := range dups {
-						errs = append(errs, s.a.profiles.Delete(d.UID))
+						errs = append(errs, s.a.profiles.DeleteFromSync(d.UID))
 					}
 				}
 			}
@@ -693,7 +672,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 		case path == pathOrder && data != nil:
 			var order []string
 			if json.Unmarshal(data, &order) == nil {
-				errs = append(errs, s.a.profiles.Reorder(order))
+				errs = append(errs, s.a.profiles.ReorderFromSync(order))
 			}
 		}
 	}
@@ -738,6 +717,31 @@ func mergeGlobalChains(local, remote []config.ProxyChain) []config.ProxyChain {
 	return append(out, globals...)
 }
 
+// Old snapshots can still include the listener switch. Match encoding/json's
+// case folding and ignore a null parent, which would reset the local switch
+// along with the rest of Clash under JSON merge patch semantics.
+func stripRemoteLANListener(settings map[string]any) {
+	for key, value := range settings {
+		if !strings.EqualFold(key, "clash") {
+			continue
+		}
+		if value == nil {
+			delete(settings, key)
+			continue
+		}
+		if clash, ok := value.(map[string]any); ok {
+			for field := range clash {
+				if strings.EqualFold(field, "allowLan") {
+					delete(clash, field)
+				}
+			}
+			if len(clash) == 0 {
+				delete(settings, key)
+			}
+		}
+	}
+}
+
 // mergeSyncable writes the remote values of synced settings into a patch.
 func mergeSyncable(dst, src map[string]any) {
 	for k, v := range src {
@@ -761,7 +765,17 @@ func (s appSource) Merge(path string, base, local, remote []byte, preferRemote b
 		return cloudsync.MergeJSON(base, local, remote, preferRemote)
 	}
 	switch path {
-	case pathSettings, pathDNS, pathTailscale:
+	case pathSettings:
+		// The engine uploads a successful merge directly, without taking a
+		// new local snapshot. Don't propagate a legacy device's listener.
+		merged, ok := cloudsync.MergeJSON(base, local, remote, preferRemote)
+		var settings map[string]any
+		if !ok || json.Unmarshal(merged, &settings) != nil || settings == nil {
+			return nil, false
+		}
+		stripRemoteLANListener(settings)
+		return canonical(settings), true
+	case pathDNS, pathTailscale:
 		return cloudsync.MergeJSON(base, local, remote, preferRemote)
 	}
 	return nil, false
@@ -1012,11 +1026,10 @@ func (s Sync) Setup(ctx context.Context, setup SyncSetup) (bool, error) {
 	}); err != nil {
 		return created, err
 	}
-	go func() {
-		if _, err := s.a.syncer.run(s.a.ctx); err != nil {
-			s.a.notifyErr("settings/sync", tr(s.a, "syncFailed"), err)
-		}
-	}()
+	// The scheduler handles the initial sync, too. In manual mode connecting
+	// to a vault is not permission to upload local data. Restart even if only
+	// the saved credentials changed.
+	s.a.syncer.start()
 	return created, nil
 }
 
@@ -1048,6 +1061,7 @@ func (s *syncer) join(ctx context.Context, eng *cloudsync.Engine) {
 		// Another vault: the statistics of the old one's devices go.
 		s.a.clearRemoteUsage()
 	}
+	s.clearCacheLocked()
 	s.status.RemovedBy, s.status.NeedPassphrase = "", false
 	s.save()
 }
@@ -1096,6 +1110,7 @@ func (s Sync) Disable(ctx context.Context, forget bool) error {
 		_ = s.a.secrets.Set(secretSyncKey, "")
 		s.a.syncer.mu.Lock()
 		id := s.a.syncer.state.DeviceID
+		s.a.syncer.clearCacheLocked()
 		*s.a.syncer.state = cloudsync.State{DeviceID: id}
 		s.a.syncer.save()
 		s.a.syncer.mu.Unlock()
@@ -1147,7 +1162,10 @@ func (s Sync) Devices(ctx context.Context) ([]DeviceInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	me := s.a.syncer.state.DeviceID
+	return deviceInfoList(devs, s.a.syncer.deviceID()), nil
+}
+
+func deviceInfoList(devs map[string]cloudsync.Device, me string) []DeviceInfo {
 	out := []DeviceInfo{}
 	for id, d := range devs {
 		out = append(out, DeviceInfo{
@@ -1169,7 +1187,7 @@ func (s Sync) Devices(ctx context.Context) ([]DeviceInfo, error) {
 		}
 		seen[k] = true
 	}
-	return out, nil
+	return out
 }
 
 // RenameDevice names a device for every device of the vault; "" gives it
@@ -1185,7 +1203,7 @@ func (s Sync) RenameDevice(ctx context.Context, id, label string) error {
 func (s Sync) RemoveDevices(ctx context.Context, ids []string, revoke bool, passphrase string) error {
 	var paths []string
 	for _, id := range ids {
-		if id == s.a.syncer.state.DeviceID {
+		if id == s.a.syncer.deviceID() {
 			return errors.New(tr(s.a, "syncRemoveSelf"))
 		}
 		paths = append(paths, usagePrefix+id)
@@ -1205,11 +1223,9 @@ func (s Sync) RemoveDevices(ctx context.Context, ids []string, revoke bool, pass
 	if err != nil {
 		return err
 	}
-	go func() {
-		if _, err := s.a.syncer.run(s.a.ctx); err != nil {
-			log.Printf("sync after removing devices: %v", err)
-		}
-	}()
+	s.a.syncer.mu.Lock()
+	s.a.syncer.queueLocked("remove-devices")
+	s.a.syncer.mu.Unlock()
 	return nil
 }
 
@@ -1255,7 +1271,10 @@ func (s Sync) Activity(ctx context.Context) ([]SyncActivity, error) {
 	if err != nil {
 		return nil, err
 	}
-	me := s.a.syncer.state.DeviceID
+	return syncActivityList(m, s.a.syncer.deviceID()), nil
+}
+
+func syncActivityList(m cloudsync.Manifest, me string) []SyncActivity {
 	out := make([]SyncActivity, 0, len(m.Activity))
 	for i := len(m.Activity) - 1; i >= 0; i-- {
 		ac := m.Activity[i]
@@ -1268,7 +1287,7 @@ func (s Sync) Activity(ctx context.Context) ([]SyncActivity, error) {
 		}
 		out = append(out, it)
 	}
-	return out, nil
+	return out
 }
 
 // History lists what this device's syncs did, the latest first. A path
@@ -1296,6 +1315,7 @@ func (s Sync) Backups(ctx context.Context) ([]cloudsync.BackupInfo, error) {
 	}
 	if s.a.syncer.configured() {
 		if eng, err := s.a.syncer.engine(); err == nil {
+			defer s.a.syncer.recordDAV("backup-list", eng)
 			if remote, err := eng.ListBackups(ctx); err == nil {
 				out = append(out, remote...)
 			} else {
@@ -1319,6 +1339,7 @@ func (s Sync) CreateBackup(ctx context.Context, remote bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer s.a.syncer.recordDAV("backup-upload", eng)
 	return eng.UploadBackup(ctx, snap, s.a.settings.Get().Backup.Keep)
 }
 
@@ -1330,6 +1351,7 @@ func (s Sync) load(ctx context.Context, name string, remote bool) (cloudsync.Sna
 	if err != nil {
 		return cloudsync.Snapshot{}, err
 	}
+	defer s.a.syncer.recordDAV("backup-download", eng)
 	snap, err := eng.DownloadBackup(ctx, name)
 	delete(snap.Files, pathLocalRouting)
 	return snap, err
@@ -1360,6 +1382,7 @@ func (s Sync) DeleteBackup(ctx context.Context, name string, remote bool) error 
 	if err != nil {
 		return err
 	}
+	defer s.a.syncer.recordDAV("backup-delete", eng)
 	return eng.DeleteBackup(ctx, name)
 }
 

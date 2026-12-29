@@ -79,7 +79,7 @@ func (n *nudger) stop() {
 
 func (n *nudger) enabled() bool {
 	st := n.a.settings.Get().Sync
-	return st.Enabled && st.Tailnet && n.a.syncer.configured()
+	return autoSync(st) && st.Tailnet && n.a.syncer.configured()
 }
 
 // target is the local address the core's node forwards to, "" when off.
@@ -176,7 +176,7 @@ func (n *nudger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if msg.From == n.a.syncer.state.DeviceID {
+	if msg.From == n.a.syncer.deviceID() {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -199,10 +199,7 @@ func (n *nudger) kick() {
 		n.mu.Lock()
 		n.timer, n.last = nil, time.Now()
 		n.mu.Unlock()
-		select {
-		case n.a.syncer.trigger <- struct{}{}:
-		default:
-		}
+		n.a.syncer.nudged()
 	})
 }
 

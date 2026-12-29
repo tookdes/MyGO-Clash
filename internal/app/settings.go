@@ -182,7 +182,7 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 	if changed(func(s config.Settings) any { return s.Sync }) {
 		a.syncer.restart()
 		// The core's node forwards the port of word between devices.
-		if cur.Tailscale.Mode == "embedded" && changed(func(s config.Settings) any { return []any{s.Sync.Enabled, s.Sync.Tailnet} }) && !needRestart {
+		if cur.Tailscale.Mode == "embedded" && changed(func(s config.Settings) any { return autoSync(s.Sync) && s.Sync.Tailnet }) && !needRestart {
 			go func() {
 				if err := a.applyConfig(context.Background()); err != nil {
 					log.Printf("apply the configuration for sync: %v", err)
@@ -202,7 +202,7 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 	if old.Agent != cur.Agent {
 		a.applyControl(cur)
 	}
-	if !reflect.DeepEqual(syncable(old), syncable(cur)) {
+	if sourceOf(ctx) != "sync" && syncSettingsChanged(old, cur) {
 		a.syncer.changed()
 	}
 	return errors.Join(errs...)
@@ -700,6 +700,7 @@ func syncable(s config.Settings) map[string]any {
 	}
 	if c, ok := m["clash"].(map[string]any); ok {
 		delete(c, "interface")
+		delete(c, "allowLan")
 	}
 	if t, ok := m["tun"].(map[string]any); ok {
 		delete(t, "enabled")
@@ -709,6 +710,25 @@ func syncable(s config.Settings) map[string]any {
 		delete(sp, "enabled")
 	}
 	return m
+}
+
+// Only changes represented in the selected sync categories schedule a run.
+func syncSettingsChanged(old, cur config.Settings) bool {
+	cats := cur.Sync.Categories
+	if slices.Contains(cats, "dns") && !reflect.DeepEqual(old.DNS, cur.DNS) {
+		return true
+	}
+	settings, ts := slices.Contains(cats, "settings"), slices.Contains(cats, "tailscale")
+	if !settings && !ts {
+		return false
+	}
+	before, after := syncable(old), syncable(cur)
+	if ts && !reflect.DeepEqual(before["tailscale"], after["tailscale"]) {
+		return true
+	}
+	delete(before, "tailscale")
+	delete(after, "tailscale")
+	return settings && !reflect.DeepEqual(before, after)
 }
 
 // deviceKeys are settings of one device, which never sync.

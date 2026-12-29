@@ -2,6 +2,13 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.5
+
+- 「允许局域网连接」改为每台设备独立设置。同步和恢复备份不再覆盖本机开关，升级后请确认各设备当前的监听状态。/ “Allow LAN” is now device-specific. Sync and backup restores preserve the local switch. Check its current value on each device after upgrading.
+- 减少 WebDAV 流量：订阅刷新失败会逐步延长重试间隔，不再触发同步；仅更新刷新时间或用量不再上传整份订阅，未解决的相同冲突也不再重复下载。/ Reduces WebDAV traffic by backing off failed subscription refreshes without triggering sync, skipping metadata-only uploads and avoiding repeated downloads of unchanged conflicts.
+- 「仅手动」不再自动同步。自动请求合并执行，遇到服务器限流或配额不足时暂停，重启后仍保留暂停时间。日志记录同步原因和传输字节数。/ Manual mode now blocks automatic sync. Background triggers are coalesced, server cooldowns survive restarts, and logs show sync triggers and transfer sizes.
+- 新配置默认不同步流量统计，已启用的设备改用每日快照。支持 ETag 的服务器可跳过未变化的清单下载。/ Traffic statistics are opt-in for new configurations and use daily snapshots when enabled. Servers supporting ETags can skip unchanged manifest downloads.
+
 ## 1.2.5-test.4
 
 - 修复连接流量图在减少动画或窗口失焦时，右侧节点速度停在 0 B/s 或旧值的问题。速度数字现在直接显示实时采样值，动画暂停时连线粗细也会随流量更新。/ Fixes exit speeds getting stuck at 0 B/s or stale values in the connection flow view. Labels now show live samples, and lane widths update even when motion is reduced or paused in the background.

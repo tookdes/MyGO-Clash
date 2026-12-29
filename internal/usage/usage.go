@@ -466,11 +466,17 @@ func (s *Store) pruneAt(t time.Time) {
 	if cut == "" {
 		return
 	}
+	pruned := false
 	for k := range s.days {
 		if k < cut {
 			delete(s.days, k)
 			s.dirty = true
+			pruned = true
 		}
+	}
+	if pruned {
+		// A disabled sync must not keep a second copy past retention.
+		_ = os.Remove(s.snapshotPath())
 	}
 	for k := range s.flows {
 		if k < cut {
@@ -542,6 +548,7 @@ func (s *Store) Clear() error {
 	s.flows = map[string]*dayFlows{}
 	s.closed, s.closedHead = nil, 0
 	s.dirty, s.closedDirty = true, true
+	_ = os.Remove(s.snapshotPath())
 	_ = os.RemoveAll(filepath.Join(s.dir, "flows"))
 	s.mu.Unlock()
 	return s.Flush()

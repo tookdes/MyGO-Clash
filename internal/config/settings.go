@@ -526,14 +526,13 @@ type Sync struct {
 	Username string `json:"username"`
 	// Dir is the folder of the app on the server.
 	Dir string `json:"dir"`
-	// IntervalMinutes syncs periodically; 0 syncs only on demand and on
-	// change.
+	// IntervalMinutes syncs periodically; 0 means manual sync only.
 	IntervalMinutes int  `json:"intervalMinutes"`
 	OnChange        bool `json:"onChange"`
 	// ConflictPolicy resolves a file both sides changed: ask, newest,
 	// local or remote.
 	ConflictPolicy string `json:"conflictPolicy"`
-	// Categories are what syncs: profiles, settings, dns, tailscale.
+	// Categories are what syncs: profiles, settings, dns, tailscale, stats.
 	Categories []string `json:"categories"`
 	// AllowInsecure allows http:// for servers on the local network.
 	AllowInsecure bool `json:"allowInsecure"`
@@ -685,7 +684,7 @@ func Defaults() Settings {
 			IntervalMinutes: 30,
 			OnChange:        true,
 			ConflictPolicy:  "ask",
-			Categories:      []string{"profiles", "settings", "dns", "stats"},
+			Categories:      []string{"profiles", "settings", "dns"},
 			Tailnet:         true,
 		},
 		Backup:        Backup{Keep: 10},

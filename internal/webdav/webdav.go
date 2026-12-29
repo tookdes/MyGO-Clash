@@ -19,6 +19,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +52,10 @@ type Client struct {
 	user     string
 	password string
 	hc       *http.Client
+
+	requests, uploaded, downloaded atomic.Int64
+	mu                             sync.Mutex
+	limit                          LimitError
 }
 
 // New returns a client of the collection at rawURL.
@@ -97,7 +103,8 @@ func New(rawURL, user, password string, opts Options) (*Client, error) {
 		IdleConnTimeout:     60 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
-	return &Client{base: u, user: user, password: password, hc: &http.Client{Transport: tr, Timeout: timeout,
+	c := &Client{base: u, user: user, password: password}
+	c.hc = &http.Client{Transport: &transport{tr, c}, Timeout: timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" && !opts.AllowInsecure {
 				return ErrInsecure // never follow a redirect to plain HTTP
@@ -106,7 +113,8 @@ func New(rawURL, user, password string, opts Options) (*Client, error) {
 				return errors.New("too many redirects")
 			}
 			return nil
-		}}}, nil
+		}}
+	return c, nil
 }
 
 // KeyFingerprint returns the base64 SHA-256 of a certificate's public key.
@@ -181,7 +189,15 @@ func (c *Client) do(ctx context.Context, method, p string, body []byte, hdr map[
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
+		var limit *LimitError
+		if errors.As(err, &limit) {
+			return nil, limit
+		}
 		return nil, err
+	}
+	if limit := c.recordLimit(resp); limit != nil {
+		resp.Body.Close()
+		return nil, limit
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -311,16 +327,34 @@ func (c *Client) List(ctx context.Context, dir string) ([]Info, error) {
 
 // Get downloads a file and returns it with its ETag.
 func (c *Client) Get(ctx context.Context, p string) ([]byte, string, error) {
-	resp, err := c.do(ctx, http.MethodGet, p, nil, nil)
+	data, etag, _, err := c.GetIfChanged(ctx, p, "")
+	return data, etag, err
+}
+
+// GetIfChanged downloads a file unless the server confirms etag is current.
+// An empty etag requests an unconditional download.
+func (c *Client) GetIfChanged(ctx context.Context, p, etag string) (data []byte, newETag string, unchanged bool, err error) {
+	var hdr map[string]string
+	if etag != "" {
+		hdr = map[string]string{"If-None-Match": etag}
+	}
+	resp, err := c.do(ctx, http.MethodGet, p, nil, hdr)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", statusError(resp)
+	newETag = resp.Header.Get("ETag")
+	if resp.StatusCode == http.StatusNotModified && etag != "" {
+		if newETag == "" {
+			newETag = etag
+		}
+		return nil, newETag, true, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	return data, resp.Header.Get("ETag"), err
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", false, statusError(resp)
+	}
+	data, err = io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+	return data, newETag, false, err
 }
 
 // Condition makes a write conditional.

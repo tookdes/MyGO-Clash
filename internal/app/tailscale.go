@@ -803,7 +803,7 @@ func (s Tailscale) ShareAuthKey(ctx context.Context, authKey string) error {
 	if err := s.a.secrets.Set(secretTSAuthKey, string(data)); err != nil {
 		return err
 	}
-	s.a.syncer.changed()
+	s.a.syncer.categoryChanged("tailscale")
 	return nil
 }
 
@@ -813,7 +813,7 @@ func (s Tailscale) StopSharingAuthKey(ctx context.Context) error {
 	if err := s.a.secrets.Set(secretTSAuthKey, ""); err != nil {
 		return err
 	}
-	s.a.syncer.changed()
+	s.a.syncer.categoryChanged("tailscale")
 	return nil
 }
 

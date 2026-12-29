@@ -27,13 +27,24 @@ type Index struct {
 	Items   []Profile `json:"items"`
 }
 
+// diskIndex keeps retries out of Profile and exported bundles.
+type diskIndex struct {
+	Index
+	Retries map[string]retryState `json:"retries,omitempty"`
+}
+
+type retryState struct {
+	FailedAt time.Time `json:"failedAt"`
+	Step     int       `json:"step"`
+}
+
 // Manager keeps the profiles in a directory, sealed.
 type Manager struct {
 	dir    string
 	sealer *secure.Sealer
 
 	mu    sync.Mutex
-	index Index
+	index diskIndex
 
 	// ProxyAddr returns the address of the core's mixed proxy, for
 	// downloads through it ("" when the core is not running).
@@ -42,6 +53,9 @@ type Manager struct {
 	// change of what an item holds, which matters to the runtime when the
 	// item belongs to the current profile.
 	OnChange func(uid string, content bool)
+	// OnSyncChange runs synchronously outside mu for local item or order
+	// changes. Current profile and selector choices are device-local.
+	OnSyncChange func()
 
 	updating sync.Map // uid → struct{}: updates in flight
 }
@@ -150,11 +164,19 @@ func (m *Manager) Rollback(uid string) (Profile, error) {
 	it.Updated, it.Size, it.Proxies, it.Groups = it.Prev.Updated, it.Prev.Size, it.Prev.Proxies, it.Prev.Groups
 	it.Prev = &old
 	it.LastError = ""
+	delete(m.index.Retries, uid)
 	p = *it
 	err = m.saveIndex()
 	m.mu.Unlock()
 	m.changed(uid, true)
+	m.syncChanged(err, !bytes.Equal(cur, prev))
 	return p, err
+}
+
+func (m *Manager) syncChanged(err error, changed bool) {
+	if err == nil && changed && m.OnSyncChange != nil {
+		m.OnSyncChange()
+	}
 }
 
 func (m *Manager) changed(uid string, content bool) {
@@ -326,6 +348,7 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 		return Profile{}, err
 	}
 	m.changed(p.UID, first)
+	m.syncChanged(nil, true)
 	return p, nil
 }
 
@@ -387,23 +410,21 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		}
 	}
 	if err != nil {
-		m.mu.Lock()
-		if i := m.find(uid); i >= 0 {
-			m.index.Items[i].LastError = err.Error()
-			_ = m.saveIndex()
-		}
-		m.mu.Unlock()
-		m.changed(uid, false)
+		m.updateFailed(uid, p.URL, err)
 		return Profile{}, err
 	}
-	// The content it replaces stays aside, to go back to.
+	// All fields populated by applyFetched are refresh metadata. Only a
+	// changed normalized body warrants a sync, independently of rollback.
+	old, readErr := m.Content(uid)
+	bodyChanged := readErr != nil || !bytes.Equal(old, f.Content)
 	var prev *Version
-	if old, err := m.Content(uid); err == nil && len(old) > 0 && !bytes.Equal(old, f.Content) {
+	if readErr == nil && len(old) > 0 && bodyChanged {
 		if err := m.sealer.WriteFile(m.prevPath(uid), old, prevLabel(uid)); err == nil {
 			prev = &Version{Updated: p.Updated, Size: p.Size, Proxies: p.Proxies, Groups: p.Groups}
 		}
 	}
 	if err := m.writeContent(uid, f.Content); err != nil {
+		m.updateFailed(uid, p.URL, err)
 		return Profile{}, err
 	}
 	m.mu.Lock()
@@ -416,11 +437,42 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		m.index.Items[i].Prev = prev
 	}
 	applyFetched(&m.index.Items[i], f)
+	delete(m.index.Retries, uid)
 	p = m.index.Items[i]
 	err = m.saveIndex()
 	m.mu.Unlock()
 	m.changed(uid, true)
+	m.syncChanged(err, bodyChanged)
 	return p, err
+}
+
+var retryMinutes = [...]int{5, 10, 20, 30}
+
+func (m *Manager) updateFailed(uid, url string, err error) {
+	failedAt := time.Now()
+	m.mu.Lock()
+	if i := m.find(uid); i >= 0 && m.index.Items[i].URL == url {
+		m.index.Items[i].LastError = err.Error()
+		if m.index.Retries == nil {
+			m.index.Retries = make(map[string]retryState)
+		}
+		step := min(m.index.Retries[uid].Step+1, len(retryMinutes))
+		m.index.Retries[uid] = retryState{FailedAt: failedAt, Step: step}
+		_ = m.saveIndex()
+	}
+	m.mu.Unlock()
+	m.changed(uid, false)
+}
+
+func (m *Manager) nextUpdateLocked(p Profile) time.Time {
+	if p.Type != TypeRemote || p.Interval() <= 0 {
+		return time.Time{}
+	}
+	if r := m.index.Retries[p.UID]; r.Step > 0 {
+		minutes := retryMinutes[min(r.Step, len(retryMinutes))-1]
+		return r.FailedAt.Add(time.Duration(minutes) * time.Minute)
+	}
+	return time.Unix(p.Updated, 0).Add(time.Duration(p.Interval()) * time.Minute)
 }
 
 // Due returns the remote profiles whose scheduled update is due.
@@ -429,16 +481,7 @@ func (m *Manager) Due(now time.Time) []string {
 	defer m.mu.Unlock()
 	var due []string
 	for _, p := range m.index.Items {
-		every := time.Duration(p.Interval()) * time.Minute
-		if p.Type != TypeRemote || every <= 0 {
-			continue
-		}
-		next := time.Unix(p.Updated, 0).Add(every)
-		if p.LastError != "" {
-			// Retry failed updates sooner, but not in a tight loop.
-			next = time.Unix(p.Updated, 0).Add(min(every, 30*time.Minute))
-		}
-		if !now.Before(next) {
+		if next := m.nextUpdateLocked(p); !next.IsZero() && !now.Before(next) {
 			due = append(due, p.UID)
 		}
 	}
@@ -447,11 +490,12 @@ func (m *Manager) Due(now time.Time) []string {
 
 // NextUpdate returns when a profile updates next, or zero.
 func (m *Manager) NextUpdate(uid string) time.Time {
-	p, err := m.Get(uid)
-	if err != nil || p.Type != TypeRemote || p.Interval() <= 0 {
-		return time.Time{}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if i := m.find(uid); i >= 0 {
+		return m.nextUpdateLocked(m.index.Items[i])
 	}
-	return time.Unix(p.Updated, 0).Add(time.Duration(p.Interval()) * time.Minute)
+	return time.Time{}
 }
 
 // RunScheduler updates due profiles every minute until ctx ends. report
@@ -493,6 +537,7 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 		return Profile{}, ErrNotFound
 	}
 	it := &m.index.Items[i]
+	before := *it
 	if p.Name != nil {
 		it.Name = strings.TrimSpace(*p.Name)
 	}
@@ -501,6 +546,10 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 	}
 	if p.URL != nil && it.Type == TypeRemote {
 		it.URL = strings.TrimSpace(*p.URL)
+		if it.URL != before.URL {
+			delete(m.index.Retries, uid)
+			it.LastError = ""
+		}
 	}
 	if p.Option != nil {
 		o := *p.Option
@@ -514,6 +563,7 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 	err := m.saveIndex()
 	m.mu.Unlock()
 	m.changed(uid, false)
+	m.syncChanged(err, !before.SameSyncProperties(out))
 	return out, err
 }
 
@@ -526,6 +576,7 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 	if err := Check(p.Type, content); err != nil {
 		return err
 	}
+	old, readErr := m.Content(uid)
 	if err := m.writeContent(uid, content); err != nil {
 		return err
 	}
@@ -543,6 +594,7 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 	err = m.saveIndex()
 	m.mu.Unlock()
 	m.changed(uid, true)
+	m.syncChanged(err, readErr != nil || !bytes.Equal(old, content))
 	return err
 }
 
@@ -571,28 +623,43 @@ func (m *Manager) Extension(uid, kind string) (string, error) {
 		return uid, nil // the global quick rules are their own extension
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	ext, created, err := m.extensionLocked(uid, kind)
+	m.mu.Unlock()
+	m.syncChanged(err, created)
+	return ext, err
+}
+
+func (m *Manager) extensionLocked(uid, kind string) (string, bool, error) {
 	i := m.find(uid)
 	if i < 0 {
-		return "", ErrNotFound
+		return "", false, ErrNotFound
 	}
 	if ext := m.index.Items[i].Option.Extension(kind); ext != "" && m.find(ext) >= 0 {
-		return ext, nil
+		return ext, false, nil
 	}
 	ext := Profile{UID: newUID(kind), Type: kind, Name: m.index.Items[i].Name + " · " + kind, Updated: time.Now().Unix()}
 	content := []byte(template(kind))
 	ext.Size = len(content)
 	if err := m.writeContent(ext.UID, content); err != nil {
-		return "", err
+		return "", false, err
 	}
 	m.index.Items = append(m.index.Items, ext)
 	m.index.Items[i].Option.setExtension(kind, ext.UID)
-	return ext.UID, m.saveIndex()
+	return ext.UID, true, m.saveIndex()
 }
 
 // Delete deletes an item and its extensions. Deleting the current profile
 // makes the next one current.
 func (m *Manager) Delete(uid string) error {
+	return m.deleteItem(uid, true)
+}
+
+// DeleteFromSync applies a remote deletion without scheduling another sync.
+func (m *Manager) DeleteFromSync(uid string) error {
+	return m.deleteItem(uid, false)
+}
+
+func (m *Manager) deleteItem(uid string, local bool) error {
 	if uid == GlobalMerge || uid == GlobalScript || uid == GlobalRules {
 		return errors.New("the global extensions cannot be deleted")
 	}
@@ -609,6 +676,7 @@ func (m *Manager) Delete(uid string) error {
 		}
 	}
 	m.index.Items = slices.DeleteFunc(m.index.Items, func(p Profile) bool { return slices.Contains(gone, p.UID) })
+	delete(m.index.Retries, uid)
 	wasCurrent := m.index.Current == uid
 	if wasCurrent {
 		m.index.Current = ""
@@ -630,17 +698,27 @@ func (m *Manager) Delete(uid string) error {
 	} else {
 		m.changed(uid, false)
 	}
+	m.syncChanged(err, local)
 	return err
 }
 
 // Reorder puts the profiles in the order of uids; others keep theirs, after.
 func (m *Manager) Reorder(uids []string) error {
+	return m.reorder(uids, true)
+}
+
+// ReorderFromSync applies remote ordering without scheduling another sync.
+func (m *Manager) ReorderFromSync(uids []string) error {
+	return m.reorder(uids, false)
+}
+
+func (m *Manager) reorder(uids []string, local bool) error {
 	m.mu.Lock()
 	pos := map[string]int{}
 	for i, u := range uids {
 		pos[u] = i
 	}
-	slices.SortStableFunc(m.index.Items, func(a, b Profile) int {
+	compare := func(a, b Profile) int {
 		ia, oka := pos[a.UID]
 		ib, okb := pos[b.UID]
 		switch {
@@ -652,10 +730,15 @@ func (m *Manager) Reorder(uids []string) error {
 			return 1
 		}
 		return 0
-	})
+	}
+	changed := !slices.IsSortedFunc(m.index.Items, compare)
+	if changed {
+		slices.SortStableFunc(m.index.Items, compare)
+	}
 	err := m.saveIndex()
 	m.mu.Unlock()
 	m.changed("", false)
+	m.syncChanged(err, local && changed)
 	return err
 }
 
@@ -665,7 +748,7 @@ func (m *Manager) SetCurrent(uid string) error {
 }
 
 // SetCurrentForApply is for a caller that will apply synchronously. Still
-// refresh observers and sync, but do not enqueue another asynchronous apply.
+// refresh observers, but do not enqueue another asynchronous apply.
 func (m *Manager) SetCurrentForApply(uid string) error {
 	return m.setCurrent(uid, false)
 }
@@ -732,8 +815,35 @@ func (m *Manager) Export() (Bundle, error) {
 	return b, nil
 }
 
+// SameSyncProperties compares editable properties, not download metadata or
+// device-specific state. Callers compare the document body separately.
+func (p Profile) SameSyncProperties(q Profile) bool {
+	return p.UID == q.UID && p.Type == q.Type && p.Name == q.Name && p.Desc == q.Desc && p.URL == q.URL && p.Option == q.Option
+}
+
+// sameSyncItems compares item order, editable properties and bodies, not
+// device selections, rollback history or fields derived from downloads.
+func (m *Manager) sameSyncItems(b Bundle) bool {
+	items := m.List().Items
+	if len(items) != len(b.Index.Items) {
+		return false
+	}
+	for i, p := range items {
+		if !p.SameSyncProperties(b.Index.Items[i]) {
+			return false
+		}
+		if body, ok := b.Contents[p.UID]; ok {
+			if old, err := m.Content(p.UID); err != nil || !bytes.Equal(old, body) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Import replaces every item with those of a bundle.
 func (m *Manager) Import(b Bundle) error {
+	changed := m.OnSyncChange != nil && !m.sameSyncItems(b)
 	for uid, data := range b.Contents {
 		if strings.ContainsAny(uid, `/\.`) {
 			return fmt.Errorf("invalid item %q", uid)
@@ -744,7 +854,7 @@ func (m *Manager) Import(b Bundle) error {
 	}
 	m.mu.Lock()
 	old := m.index.Items
-	m.index = b.Index
+	m.index = diskIndex{Index: b.Index}
 	err := m.saveIndex()
 	m.mu.Unlock()
 	for _, p := range old {
@@ -753,6 +863,7 @@ func (m *Manager) Import(b Bundle) error {
 		}
 	}
 	m.changed(b.Index.Current, true)
+	m.syncChanged(err, changed)
 	return err
 }
 
@@ -764,6 +875,7 @@ func (m *Manager) UpsertItem(p *Profile, uid string, content []byte) error {
 	}
 	if p == nil {
 		m.mu.Lock()
+		delete(m.index.Retries, uid)
 		m.index.Items = slices.DeleteFunc(m.index.Items, func(q Profile) bool { return q.UID == uid })
 		if m.index.Current == uid {
 			m.index.Current = ""
@@ -779,6 +891,9 @@ func (m *Manager) UpsertItem(p *Profile, uid string, content []byte) error {
 	}
 	m.mu.Lock()
 	if i := m.find(uid); i >= 0 {
+		if m.index.Items[i].URL != p.URL || p.Type != TypeRemote {
+			delete(m.index.Retries, uid)
+		}
 		m.index.Items[i] = *p
 	} else {
 		m.index.Items = append(m.index.Items, *p)

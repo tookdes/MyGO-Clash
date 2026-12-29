@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"time"
@@ -188,8 +190,12 @@ const (
 func (s *Store) Compact(top int) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.compact(top, s.now())
+}
+
+func (s *Store) compact(top int, now time.Time) []byte {
 	out := compactFile{Days: map[string]*Day{}, Flows: map[string]json.RawMessage{}}
-	since := s.now().AddDate(0, 0, -(compactFlowDays - 1)).Format(dateFormat)
+	since := now.AddDate(0, 0, -(compactFlowDays - 1)).Format(dateFormat)
 	for k, d := range s.days {
 		c := &Day{Entry: d.Entry, Hours: d.Hours}
 		c.fixed()
@@ -207,6 +213,40 @@ func (s *Store) Compact(top int) []byte {
 	return data
 }
 
+// dailySnapshot is local only. Day limits work across restarts; Updated
+// dates the last change to the compact data, not the last check.
+type dailySnapshot struct {
+	Day     string
+	Top     int
+	Updated time.Time
+	Usage   json.RawMessage
+}
+
+func (s *Store) snapshotPath() string { return filepath.Join(s.dir, "daily.json") }
+
+// DailyCompact freezes only the outgoing statistics for a local calendar day.
+func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	day := now.Format(dateFormat)
+	var prev dailySnapshot
+	data, err := os.ReadFile(s.snapshotPath())
+	valid := err == nil && json.Unmarshal(data, &prev) == nil && prev.Top == top &&
+		!prev.Updated.IsZero() && len(prev.Usage) > 0 && prev.Usage[0] == '{'
+	if valid && prev.Day == day {
+		return prev.Usage, prev.Updated
+	}
+	current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: s.compact(top, now)}
+	if valid && bytes.Equal(prev.Usage, current.Usage) {
+		current.Updated = prev.Updated
+	}
+	if data, err := json.Marshal(current); err == nil {
+		_ = writeAtomic(s.snapshotPath(), data)
+	}
+	return current.Usage, current.Updated
+}
+
 // topFlows keeps the n busiest combinations, and adds the rest to other,
 // hour by hour.
 func topFlows(m map[flowKey]Entry, n int) map[flowKey]Entry {
@@ -217,7 +257,13 @@ func topFlows(m map[flowKey]Entry, n int) map[flowKey]Entry {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool { return m[keys[i]].Up+m[keys[i]].Down > m[keys[j]].Up+m[keys[j]].Down })
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := m[keys[i]], m[keys[j]]
+		if a.Up+a.Down != b.Up+b.Down {
+			return a.Up+a.Down > b.Up+b.Down
+		}
+		return compareFlow(keys[i], keys[j]) < 0
+	})
 	out := make(map[flowKey]Entry, n+24)
 	for i, k := range keys {
 		if i < n {
