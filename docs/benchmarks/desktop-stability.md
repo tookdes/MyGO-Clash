@@ -1,6 +1,18 @@
 # Windows 与 macOS 桌面稳定性验证
 
-最新测试构建 `db0045cc69cfa2ffa0de3e172537331caf9ee75c`，应用 `1.2.5-test.5`，服务 Revision 8。Windows amd64，Go 1.27.3、Bun 1.4.3、MyGo v1.0.0-beta.16、Mihomo v1.19.36。所有测试使用临时数据、模拟后端或本地测试服务器，不使用用户的实际配置、订阅或云端流量。
+最新测试构建 `53aed6a2712d8bd6c60050b87e764528b78c663a`，应用 `1.2.5-test.5`，服务 Revision 8。Windows amd64，Go 1.27.3、Bun 1.4.3、MyGo v1.0.0-beta.16、Mihomo v1.19.36。所有测试使用临时数据、模拟后端或本地测试服务器，不使用用户的实际配置、订阅或云端流量。
+
+## 日常操作与按需检测：`53aed6a`
+
+- [操作路径、明暗截图与验证边界](../audit/desktop-ux.md)。基线 `0589cf1`，Windows 普通和 `with_gvisor` 两套 `go test -json -count=1 -timeout=130s ./...` 各 424 个顶层测试、含子测试 586 项通过，0 失败，各跳过 `TestOnboardingShots`、`TestLandingFilm` 两项可选素材测试。
+- `with_gvisor` 下 `app`、`tools`、`corehost`、`cloudsync` 共 53 个重点测试 `-shuffle=on -count=20`，逐项计数各 20 轮，含子测试 1,920 次通过，0 失败、0 跳过。包括离屏交互、请求计数、测速、白名单、隐藏窗口、代理失败重试及同步冲突。实际没有跑公网测速。
+- Windows amd64 和交叉目标 Darwin arm64 普通与 `with_gvisor` 四套 `go vet ./...` 通过；15 份语言目录通过键集合、编码及生成检查。使用第二轮的 Bun 构建命令，核对双端 `vcs.revision`、`vcs.modified=false`、编译标签、架构和版本。Windows ZIP 含 3 个文件，macOS ZIP 含完整 `.app` 的 21 个文件、15 个本地化目录，主程序权限 `0755`。已验证 ZIP CRC、逐文件 SHA-256、交付副本大小和摘要。
+- 这是本地 ZIP，不是安装器。没有 Authenticode、Developer ID、公证或在线更新签名；未做 macOS 原生运行、Go 竞态检测、真实代理接管及长稳实验。旧表仅记录历次构建，不保证旧副本仍在本机。
+
+| 本地测试 ZIP | 字节 | SHA-256 |
+|---|---:|---|
+| `MyGO-Clash-v1.2.5-test.5-win-x64-53aed6a.zip` | 55,782,579 | `60b8a5f74f3b33df09d270944b6c8ad497a63b711dece636b953978554adffbd` |
+| `MyGO-Clash-v1.2.5-test.5-macos-arm64-53aed6a.zip` | 56,275,240 | `bdf5f75430cfc403ec9f3ae60f2cdd28638a11294fcc2f33e3e038369afcca85` |
 
 ## 顺序选择启动修复：`db0045c`
 
