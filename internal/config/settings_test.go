@@ -9,6 +9,26 @@ import (
 	"testing"
 )
 
+func TestRejectedPatchDoesNotRewriteSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	original := `{"theme":"dark","futureSetting":123}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`null`, `[]`, `{"clash":{"mixedPort":"oops"}}`} {
+		if _, _, err := s.Patch([]byte(bad)); err == nil {
+			t.Fatal("accepted invalid settings", bad)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != original || s.Get().Theme != "dark" {
+			t.Fatal("rejected patch rewrote settings", err)
+		}
+	}
+}
+
 func TestPatchMergesAndValidates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	s, err := Load(path)

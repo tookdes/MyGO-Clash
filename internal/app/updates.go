@@ -26,6 +26,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
 	"golang.org/x/mod/semver"
+
+	"github.com/mygo-clash/mygo-clash/internal/secure"
 )
 
 // ReleasesURL is where every version can be downloaded, for installs that
@@ -269,7 +271,8 @@ type updateChecker struct {
 	failed   time.Time // the last that failed, since
 	checking bool
 	ready    string
-	backedUp string // the version whose update a backup has been taken for
+	backupMu sync.Mutex // don't hold mu across profile and disk reads
+	backedUp string     // the version whose update a backup has been taken for
 }
 
 func newUpdateChecker(a *App) *updateChecker {
@@ -301,20 +304,32 @@ func (c *updateChecker) backupForUpdate() {
 	if v == "" {
 		return
 	}
-	c.mu.Lock()
-	if c.backedUp == v {
-		c.mu.Unlock()
-		return
+	if err := c.ensureBackup(v, c.a.createLocalBackup); err != nil {
+		log.Printf("the backup before the update to %s failed: %v", v, err)
 	}
+}
+
+// Record success only after the sealed backup exists. Concurrent plugin
+// notifications and the automatic installer may refer to the same version.
+func (c *updateChecker) ensureBackup(v string, create func() (string, error)) error {
+	c.backupMu.Lock()
+	defer c.backupMu.Unlock()
+	c.mu.Lock()
+	done := c.backedUp == v
+	c.mu.Unlock()
+	if done {
+		return nil
+	}
+	name, err := create()
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
 	c.backedUp = v
 	c.save()
 	c.mu.Unlock()
-	name, err := c.a.createLocalBackup()
-	if err != nil {
-		log.Printf("the backup before the update to %s failed: %v", v, err)
-		return
-	}
 	log.Printf("backup before the update to %s: %s", v, name)
+	return nil
 }
 
 func (c *updateChecker) state() UpdateState {
@@ -396,7 +411,9 @@ func (c *updateChecker) check() {
 		log.Printf("checking for updates: %v", err)
 	case up == nil, up.Version == skippedVersion():
 	case updater.AutomaticDownloads():
-		if err := up.Install(ctx, nil); err != nil {
+		if err = c.ensureBackup(up.Version, c.a.createLocalBackup); err != nil {
+			log.Printf("automatic update to %s deferred: backup failed: %v", up.Version, err)
+		} else if err = up.Install(ctx, nil); err != nil {
 			log.Printf("installing version %s: %v", up.Version, err)
 			updater.CheckForUpdates() // the window offers it again, and says what fails
 		} else {
@@ -429,7 +446,7 @@ func (c *updateChecker) check() {
 // c.mu is held.
 func (c *updateChecker) save() {
 	b, _ := json.Marshal(map[string]any{"lastCheck": c.last, "backedUp": c.backedUp})
-	if err := os.WriteFile(c.file, b, 0o600); err != nil {
+	if err := secure.WriteFileAtomic(c.file, b, 0o600); err != nil {
 		log.Printf("update check: %v", err)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
+	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/tools"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
@@ -418,7 +419,7 @@ func (s Profiles) Export(ctx context.Context, uid string) (string, error) {
 	if err != nil || path == "" {
 		return "", err
 	}
-	return path, os.WriteFile(path, data, 0o600)
+	return path, secure.WriteFileAtomic(path, data, 0o600)
 }
 
 func sanitizeFile(s string) string {

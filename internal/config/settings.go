@@ -1173,11 +1173,17 @@ func (s *Store) Get() Settings {
 // Update changes the settings with fn, validates and saves them, and
 // returns the settings before and after.
 func (s *Store) Update(fn func(*Settings)) (old, cur Settings, err error) {
+	return s.update(func(next *Settings) error { fn(next); return nil })
+}
+
+func (s *Store) update(fn func(*Settings) error) (old, cur Settings, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old = s.cur.Clone()
 	next := s.cur.Clone()
-	fn(&next)
+	if err := fn(&next); err != nil {
+		return old, old, err
+	}
 	if err := next.normalize(old.ProxySequences); err != nil {
 		return old, old, err
 	}
@@ -1194,8 +1200,10 @@ func (s *Store) Patch(patch []byte) (old, cur Settings, err error) {
 	if err := json.Unmarshal(patch, &p); err != nil {
 		return Settings{}, Settings{}, fmt.Errorf("the patch is not JSON: %w", err)
 	}
-	var applyErr error
-	old, cur, err = s.Update(func(st *Settings) {
+	if _, ok := p.(map[string]any); !ok {
+		return Settings{}, Settings{}, errors.New("the settings patch must be a JSON object")
+	}
+	return s.update(func(st *Settings) error {
 		var doc any
 		data, _ := json.Marshal(st)
 		_ = json.Unmarshal(data, &doc)
@@ -1205,15 +1213,11 @@ func (s *Store) Patch(patch []byte) (old, cur Settings, err error) {
 		next.DNS.Profiles = nil
 		next.Hotkeys.Bindings = nil
 		if err := json.Unmarshal(merged, &next); err != nil {
-			applyErr = err
-			return
+			return err
 		}
 		*st = next
+		return nil
 	})
-	if applyErr != nil {
-		return old, old, applyErr
-	}
-	return old, cur, err
 }
 
 // Replace sets all the settings, as restoring a backup does.

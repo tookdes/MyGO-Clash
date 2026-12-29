@@ -2,16 +2,20 @@ package app
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
 )
 
+// Plugin registration is process-wide, including across go test -count runs.
+var registerMenuUpdater = sync.OnceFunc(func() { mygo.Use(updater.New(updater.Options{Language: "en"})) })
+
 func TestAppMenu(t *testing.T) {
 	// A language of its own, so the updater's label needs no locale of a
 	// running app.
-	mygo.Use(updater.New(updater.Options{Language: "en"}))
+	registerMenuUpdater()
 	items := appMenuItems()
 	if len(items) != 5 {
 		t.Fatalf("%d menus, want 5", len(items))

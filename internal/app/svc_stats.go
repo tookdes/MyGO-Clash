@@ -19,6 +19,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/usage"
 )
 
@@ -133,7 +134,7 @@ func (s Stats) Export(ctx context.Context, format, from, to string, devices []st
 	if err != nil || path == "" {
 		return "", err
 	}
-	return path, os.WriteFile(path, data, 0o600)
+	return path, secure.WriteFileAtomic(path, data, 0o600)
 }
 
 // Import adds the statistics of a file Export wrote, and returns how many
@@ -454,10 +455,14 @@ func (a *App) writeRemoteUsage(id string, data []byte) error {
 		}
 		return nil
 	}
-	if err := os.MkdirAll(a.remoteUsageDir(), 0o700); err != nil {
+	var r remoteStats
+	if err := json.Unmarshal(data, &r); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if _, err := usage.ParseCompact(r.Usage); err != nil {
+		return err
+	}
+	if err := secure.WriteFileAtomic(path, data, 0o600); err != nil {
 		log.Printf("keep the statistics of %s: %v", id, err)
 		return err
 	}
