@@ -173,15 +173,16 @@ func (m *sequenceManager) close() {
 func (m *sequenceManager) stopLocked() {
 	if m.cancel != nil {
 		m.cancel()
-		m.wg.Wait()
-		m.cancel = nil
 	}
 	for _, g := range m.groups {
 		g.mu.Lock()
 		g.closed = true
 		g.current = nil
+		g.releaseWaiters()
 		g.mu.Unlock()
 	}
+	m.wg.Wait()
+	m.cancel = nil
 	m.groups = nil
 }
 
@@ -232,8 +233,9 @@ func (g *sequenceGroup) requestCheck() {
 	}
 }
 
-// Commit one round atomically in configured order, not completion order.
-// A provider replacement or passive failure invalidates an in-flight result.
+// Scheduled checks commit atomically. On cold start only, publish the
+// completed prefix in configured order: a fast backup must not outrank a
+// pending primary, and a slow backup must not hold up a verified primary.
 func (g *sequenceGroup) check(ctx context.Context) {
 	type trial struct {
 		n     *sequenceNode
@@ -241,9 +243,11 @@ func (g *sequenceGroup) check(ctx context.Context) {
 		epoch uint64
 		delay uint16
 		err   error
+		done  bool
 	}
 	g.mu.Lock()
 	g.refresh(false)
+	startup := g.reason == "pending"
 	g.resume = nil // never reuse old health on subsequent provider updates
 	var batch []trial
 	for _, n := range g.nodes {
@@ -252,6 +256,41 @@ func (g *sequenceGroup) check(ctx context.Context) {
 		}
 	}
 	g.unlock()
+	// A provider replacement or passive failure invalidates an in-flight
+	// result. Each trial is consumed once, under g.mu, even on early release.
+	commit := func(b *trial) {
+		n := b.n
+		if n.epoch != b.epoch {
+			return
+		}
+		if b.err != nil {
+			g.fail(n)
+		} else {
+			n.Hits++
+			n.Failures, n.DelayMs = 0, int(b.delay)
+			n.Healthy = true
+		}
+	}
+	prefix := 0
+	publish := func(j int) {
+		g.mu.Lock()
+		defer g.unlock()
+		batch[j].done = true
+		if j != prefix || g.closed || ctx.Err() != nil {
+			return
+		}
+		g.refresh(false)
+		for prefix < len(batch) && batch[prefix].done {
+			b := &batch[prefix]
+			commit(b)
+			prefix++
+			// Earlier failures alone cannot decide the round. Only run the
+			// selection scan when this prefix has a verified candidate.
+			if g.current == nil && b.n.Healthy {
+				g.choose("probe")
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	workers := min(6, len(batch))
 	for i := range workers {
@@ -261,6 +300,9 @@ func (g *sequenceGroup) check(ctx context.Context) {
 				c, cancel := context.WithTimeout(ctx, time.Duration(g.rule.TimeoutMs)*time.Millisecond)
 				b.delay, b.err = b.proxy.URLTest(c, g.rule.TestURL, nil)
 				cancel()
+				if startup {
+					publish(j)
+				}
 			}
 		})
 	}
@@ -271,18 +313,8 @@ func (g *sequenceGroup) check(ctx context.Context) {
 		return
 	}
 	g.refresh(false)
-	for _, b := range batch {
-		n := b.n
-		if n.epoch != b.epoch {
-			continue
-		}
-		if b.err != nil {
-			g.fail(n)
-		} else {
-			n.Hits++
-			n.Failures, n.DelayMs = 0, int(b.delay)
-			n.Healthy = true
-		}
+	for i := prefix; i < len(batch); i++ {
+		commit(&batch[i])
 	}
 	g.choose("probe")
 }

@@ -36,6 +36,11 @@ type sequenceGroup struct {
 	reason  string
 	retired []sequenceRoute
 	resume  map[string]sequenceHealth // consumed only on initial provider population
+
+	// Only the first pending dial starts a timer. All startup traffic shares
+	// that deadline; individual callers can leave earlier without canceling it.
+	warmup       context.Context
+	finishWarmup context.CancelFunc
 }
 
 type sequenceRoute struct {
@@ -111,6 +116,9 @@ func (g *sequenceGroup) choose(reason string) {
 		}
 		next = n
 		break
+	}
+	if next != nil || reason == "probe" {
+		g.releaseWaiters()
 	}
 	if next == g.current {
 		if next == nil && reason == "probe" {
@@ -227,11 +235,59 @@ func (g *sequenceGroup) IsL3Protocol(md *C.Metadata) bool {
 func (g *sequenceGroup) SupportUDP() bool { return true }
 
 var errSequenceUnavailable = errors.New("sequence: no available allowed node")
+var errSequencePending = errors.New("sequence: initial node checks still pending after startup grace period")
+
+// Mihomo budgets five seconds for a dial including retries. Leave time for
+// the selected node to connect, even with a much longer configured URL test.
+const sequenceStartupGrace = min(C.DefaultTCPTimeout, C.DefaultUDPTimeout) - time.Second
+
+// Called with g.mu held on selection, initial failure, or retirement.
+func (g *sequenceGroup) releaseWaiters() {
+	if g.finishWarmup != nil {
+		g.finishWarmup()
+		g.warmup, g.finishWarmup = nil, nil
+	}
+}
+
+// Only actual connection attempts wait. Unwrap, rule matching and status
+// reads must not block, and a failed round must remain fail-closed.
+func (g *sequenceGroup) forDial(ctx context.Context) (C.Proxy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	g.refresh(true)
+	if !g.closed && g.current == nil && g.reason == "pending" && len(g.nodes) > 0 {
+		if g.warmup == nil {
+			g.warmup, g.finishWarmup = context.WithTimeout(context.Background(), sequenceStartupGrace)
+		}
+		ready := g.warmup.Done()
+		g.unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ready:
+		}
+		g.mu.Lock()
+		g.refresh(false) // never reuse an adapter captured before a provider swap
+	}
+	defer g.unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if g.current != nil {
+		return g.current.proxy, nil
+	}
+	if !g.closed && g.warmup != nil {
+		return nil, errSequencePending
+	}
+	return nil, errSequenceUnavailable
+}
 
 func (g *sequenceGroup) DialContext(ctx context.Context, md *C.Metadata) (C.Conn, error) {
-	p := g.Unwrap(md, true)
-	if p == nil {
-		return nil, errSequenceUnavailable
+	p, err := g.forDial(ctx)
+	if err != nil {
+		return nil, err
 	}
 	c, err := p.DialContext(ctx, md)
 	if err != nil {
@@ -252,9 +308,9 @@ func (g *sequenceGroup) DialContext(ctx context.Context, md *C.Metadata) (C.Conn
 }
 
 func (g *sequenceGroup) ListenPacketContext(ctx context.Context, md *C.Metadata) (C.PacketConn, error) {
-	p := g.Unwrap(md, true)
-	if p == nil {
-		return nil, errSequenceUnavailable
+	p, err := g.forDial(ctx)
+	if err != nil {
+		return nil, err
 	}
 	// Consult the group's private disable-udp flag without mutating its
 	// shared selection or using its implicit first-member fallback to dial.

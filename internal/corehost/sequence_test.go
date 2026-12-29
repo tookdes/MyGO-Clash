@@ -90,8 +90,8 @@ func TestSequenceOrderAndRecovery(t *testing.T) {
 	provider := &sequenceProvider{members: []C.Proxy{x, direct, b, a}}
 	m, g := sequenceFixture(t, provider, "DIRECT", "a", "a", "b")
 	ctx := context.Background()
-	if _, err := g.DialContext(ctx, nil); !errors.Is(err, errSequenceUnavailable) {
-		t.Fatal("unverified nodes must not be dialed")
+	if g.Unwrap(nil, true) != nil || g.Now() != "" {
+		t.Fatal("unverified nodes must not be exposed before the first check")
 	}
 	g.check(ctx)
 	g.ForceSet("unchecked")
