@@ -101,10 +101,19 @@ func (c change) restoreValue(cur value) (value, bool) {
 				continue
 			}
 			match := *v
+			// INTERNET_PER_CONN_FLAGS also carries an independent auto-detect
+			// setting. Never leave the local endpoint behind for such an edit.
+			const autoDetect uint32 = 0x8
 			match.Bypass = cur.Bypass
+			match.Flags = (match.Flags &^ autoDetect) | (cur.Flags & autoDetect)
 			if match == cur {
 				out := c.Original
-				out.Bypass = cur.Bypass
+				if cur.Bypass != v.Bypass {
+					out.Bypass = cur.Bypass
+				}
+				if cur.Flags != v.Flags {
+					out.Flags = (out.Flags &^ autoDetect) | (cur.Flags & autoDetect)
+				}
 				return out, true
 			}
 		}
@@ -252,10 +261,11 @@ func (l *Lease) undo(k target, from, to value) error {
 	if err != nil {
 		return err
 	}
-	if cur != from {
-		return nil
+	c := change{Target: k, Written: from, Original: to}
+	if original, owned := c.restoreValue(cur); owned {
+		return l.writeVerified(k, original)
 	}
-	return l.writeVerified(k, to)
+	return nil
 }
 
 func (l *Lease) restore(changes []change) error {

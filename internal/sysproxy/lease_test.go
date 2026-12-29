@@ -147,6 +147,21 @@ func TestLeaseProtectsBeforeWritingAndRetries(t *testing.T) {
 	}
 }
 
+func TestLeaseExternalAutoDetectAndNormalizedBypass(t *testing.T) {
+	l, b := fakeLease(t)
+	k := target{Field: "LAN"}
+	written := value{Flags: 3, Server: "127.0.0.1:7897", Bypass: "x"}
+	original := value{Flags: 1, Bypass: "original"}
+	b.current[k] = value{Flags: 11, Server: written.Server, Bypass: "x"}
+	if err := l.restore([]change{{Target: k, Original: original, Written: written}}); err != nil || b.current[k] != (value{Flags: 9, Bypass: "original"}) {
+		t.Fatal(err, b.current[k])
+	}
+	b.current[k] = value{Flags: 3, Server: written.Server, Bypass: "X"}
+	if err := l.undo(k, written, original); err != nil || b.current[k].Server != "" || b.current[k].Bypass != "X" {
+		t.Fatal(err, b.current[k])
+	}
+}
+
 func TestLeasePreservesNewBypassAcrossGuardRepair(t *testing.T) {
 	l, b := fakeLease(t)
 	k := target{Field: "LAN"}
