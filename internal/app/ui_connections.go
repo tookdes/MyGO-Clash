@@ -233,7 +233,7 @@ func (m *mainUI) connectionsView() {
 	}
 
 	loadClosed := func(q string) {
-		if s.mount != mount {
+		if s.mount != mount || s.view.Peek() != 1 || c.WindowHidden().Peek() {
 			return
 		}
 		s.request++
@@ -272,20 +272,19 @@ func (m *mainUI) connectionsView() {
 		if c.WindowHidden().Get() {
 			return // resume with a fresh page instead of polling a hidden window
 		}
-		v := s.view.Get()
-		paused := s.paused.Get()
-		every := 15 * time.Second
-		if v == 1 {
-			every = 3 * time.Second
-		}
-		if paused {
+		// The active tab no longer needs a history count. Read history
+		// only while it is visible, including once when opened paused.
+		if s.view.Get() != 1 {
 			return
 		}
 		loadClosed(s.search.Peek())
+		if s.paused.Get() {
+			return
+		}
 		var cancel func()
 		var schedule func()
 		schedule = func() {
-			cancel = c.After(every, func() {
+			cancel = c.After(3*time.Second, func() {
 				if !s.paused.Peek() {
 					loadClosed(s.search.Peek())
 				}
@@ -404,10 +403,9 @@ func (m *mainUI) connectionsView() {
 	})
 
 	ui.Row().Style(style.Padding(0, 22, 10), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
-		m.segmented("view", s.view, func(_ int) {
-			loadClosed(s.search.Peek())
-		}, func() string { return fmt.Sprintf("%s %d", locales.ConnActive(), len(s.snapSig.Get().Connections)) },
-			func() string { return fmt.Sprintf("%s %d", locales.ConnClosed(), s.totalSig.Get()) })
+		m.segmented("view", s.view, nil, func() string {
+			return fmt.Sprintf("%s %d", locales.ConnActive(), len(s.snapSig.Get().Connections))
+		}, locales.ConnClosed)
 		m.segmented("net", s.net, nil, locales.CommonAll, "TCP", "UDP")
 		ui.SearchField(s.search).Placeholder(locales.ConnSearch).Key("search").Style(style.Width(280))
 		ui.Spacer()

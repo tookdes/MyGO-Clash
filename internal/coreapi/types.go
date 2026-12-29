@@ -6,6 +6,7 @@ package coreapi
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -341,6 +342,22 @@ type TailscalePeer struct {
 	Tags           []string   `json:"tags,omitempty"`
 	KeyExpiry      *time.Time `json:"keyExpiry,omitempty"`
 	Expired        bool       `json:"expired"`
+}
+
+// DisplayName prefers the machine name assigned in the Tailscale console.
+// HostName comes from the operating system and may differ after a rename.
+// Keep both raw values for lookup, copying and API clients.
+func (p TailscalePeer) DisplayName() string {
+	if name, _, _ := strings.Cut(strings.TrimSpace(p.DNSName), "."); name != "" {
+		return name
+	}
+	if host := strings.TrimSpace(p.HostName); host != "" {
+		return host
+	}
+	if len(p.TailscaleIPs) > 0 && p.TailscaleIPs[0] != "" {
+		return p.TailscaleIPs[0]
+	}
+	return p.ID
 }
 
 // TailscaleEvent is a line of the watch stream.

@@ -70,7 +70,7 @@ func FromStatus(st *ipnstate.Status, prefs *ipn.Prefs, source string) coreapi.Ta
 			}
 			return 1
 		}
-		return strings.Compare(strings.ToLower(a.HostName), strings.ToLower(b.HostName))
+		return strings.Compare(strings.ToLower(a.DisplayName()), strings.ToLower(b.DisplayName()))
 	})
 	for r := range routes {
 		out.Routes = append(out.Routes, r)

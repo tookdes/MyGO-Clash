@@ -216,7 +216,7 @@ func trayKey(s coreapi.TailscaleStatus) string {
 	}
 	for _, p := range s.Peers {
 		if p.ExitNodeOption {
-			fmt.Fprintf(&b, "|%s %s %t", p.ID, p.HostName, p.Online)
+			fmt.Fprintf(&b, "|%s %s %t", p.ID, p.DisplayName(), p.Online)
 		}
 	}
 	return b.String()

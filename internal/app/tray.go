@@ -432,7 +432,7 @@ func (t *trayUI) tailscale() *mygo.MenuItem {
 			if !p.ExitNodeOption {
 				continue
 			}
-			id, label := p.ID, p.HostName
+			id, label := p.ID, p.DisplayName()
 			if !p.Online {
 				label += " (offline)"
 			}
