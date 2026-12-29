@@ -240,7 +240,7 @@ func (a *App) setMode(source, mode string) {
 	}
 }
 
-// setSystemProxy sets the system proxy on or off, from source.
+// requestSystemProxy applies an explicit switch, including a retry.
 func (a *App) requestSystemProxy(ctx context.Context, on bool) (config.Settings, error) {
 	old, cur, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Enabled = on })
 	if err != nil {
@@ -249,7 +249,7 @@ func (a *App) requestSystemProxy(ctx context.Context, on bool) (config.Settings,
 	if old.SystemProxy.Enabled == on {
 		// A failed OS write left the preference saved. Explicit retries must
 		// not depend on another preference change (in either direction).
-		return cur, a.applySystemProxy(cur)
+		return cur, a.applySystemProxyRequest(cur, true)
 	}
 	return cur, a.settingsChanged(ctx, old, cur)
 }
@@ -262,7 +262,7 @@ func (a *App) setSystemProxy(source string, on bool) {
 
 // toggleSystemProxy turns the system proxy on or off, from source.
 func (a *App) toggleSystemProxy(source string) {
-	if s := a.snapshot(); s.SystemProxyError != "" {
+	if s := a.snapshot(); s.SystemProxyError != "" || (s.Ready && !s.SystemProxy && a.settings.Get().SystemProxy.Enabled) {
 		a.setSystemProxy(source, !s.SystemProxy)
 		return
 	}
@@ -388,7 +388,7 @@ func (a *App) suspendProxyIfOffline() {
 	a.sysproxyMu.Lock()
 	defer a.sysproxyMu.Unlock()
 	st := a.snapshot()
-	if a.isReleased() || st.Ready || (!st.SystemProxy && !a.proxyPending) {
+	if a.isReleased() || st.Ready || (!st.SystemProxy && !a.proxyPending && !(a.lastSysApplied && a.lastSysSpec.want.Enabled)) {
 		return
 	}
 	if err := a.disableSystemProxy(); err != nil {
@@ -422,9 +422,33 @@ func (a *App) disableSystemProxy() error {
 	return err
 }
 
+// observeSystemProxy checks effective routing without reasserting a disabled
+// guard. A failed read says nothing about the last confirmed OS value.
+func (a *App) observeSystemProxy(read func() (sysproxy.Proxy, error)) {
+	if !a.sysproxyMu.TryLock() {
+		return
+	}
+	defer a.sysproxyMu.Unlock()
+	if a.isReleased() || !a.lastSysApplied || !a.lastSysSpec.want.Enabled || a.proxyPending {
+		return
+	}
+	current, err := read()
+	if err != nil {
+		return
+	}
+	active := a.lastSysSpec.want.Matches(current)
+	if a.snapshot().SystemProxy != active {
+		a.updateState(func(s *AppState) { s.SystemProxy = active })
+	}
+}
+
 // applySystemProxy sets the system's proxy as the settings say, and
 // guards it. Calls are serialized and converge to the latest settings.
 func (a *App) applySystemProxy(st config.Settings) error {
+	return a.applySystemProxyRequest(st, false)
+}
+
+func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 	a.sysApplying.Add(1)
 	defer func() {
 		if a.sysApplying.Add(-1) == 0 && a.tray != nil {
@@ -446,6 +470,11 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	if a.core != nil && (a.core.Client() == nil || !a.snapshot().Ready || a.snapshot().MixedPort != st.Clash.MixedPort) {
 		// The proxy goes on once the core runs: until then it would break
 		// every connection.
+		return nil
+	}
+	// A routine profile reload should not take control back from a different
+	// client. Explicit clicks and an enabled guard are allowed to do so.
+	if !explicit && !sp.Guard && a.lastSysApplied && a.lastSysSpec.want.Enabled && !a.snapshot().SystemProxy {
 		return nil
 	}
 	want := sysproxy.Proxy{Enabled: true, Host: sp.Host, Port: st.Clash.MixedPort}
@@ -512,6 +541,13 @@ func (a *App) applySystemProxy(st config.Settings) error {
 	}
 	a.guard.Stop()
 	err := a.sysproxySet(want)
+	if err != nil && a.snapshot().SystemProxy && a.lastSysSpec.want.Enabled && a.lastSysSpec.want.Port != want.Port {
+		// OS rollback can point back at a port the committed core no longer
+		// serves. Restore the pre-takeover route instead of leaving a dead port.
+		err = errors.Join(err, a.disableSystemProxy())
+		a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
+		return err
+	}
 	if err == nil {
 		if !sp.PAC {
 			a.pac.Close()

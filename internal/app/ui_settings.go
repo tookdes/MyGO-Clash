@@ -975,13 +975,14 @@ func (m *mainUI) networkTab() {
 				ui.Spinner()
 			}, func() {
 				tunOnFn := func() bool {
-					return m.settingsRead().Tun.Enabled && m.stateRead().TunAvailable
+					return m.stateRead().Tun
 				}
 				sw := ui.NewSignal(ui.Untrack(tunOnFn))
 				ui.Watch(tunOnFn, setVal(sw))
 				ui.Switch(sw, "").Key("sw").Label(locales.SettingsTun).OnChange(func() {
 					v := sw.Peek()
 					if v && !m.stateRead().TunAvailable {
+						sw.Set(false)
 						go a.installServiceForTun()
 						return
 					}

@@ -92,6 +92,7 @@ type App struct {
 	svcUpdating   atomic.Bool  // the service is being updated quietly now
 	coreSeen      atomic.Int32 // the restarts of a crash the user has heard of
 
+	backupMu   sync.Mutex // serialize local backup naming and retention
 	activateMu sync.Mutex // select, apply and possibly restore the previous profile
 	startMu    sync.Mutex // includes launcher selection and service fallback
 	reapply    struct {
@@ -199,6 +200,13 @@ func (a *App) waitReady(ctx context.Context) error {
 
 func (a *App) start() {
 	if err := a.init(); err != nil {
+		// A corrupt settings/profile file must not strand the previous
+		// session's proxy when startup never reaches the ready callback.
+		if a.proxyLease != nil {
+			if restoreErr := a.proxyLease.Set(sysproxy.Proxy{}); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}
 		log.Printf("start: %v", err)
 		mygo.Dialog.Error("MyGO-Clash cannot start", err.Error())
 		mygo.App.Exit(1)

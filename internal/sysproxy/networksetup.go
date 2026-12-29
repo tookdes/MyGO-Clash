@@ -15,6 +15,8 @@ type networkBackend struct {
 	run      func(...string) (string, error)
 }
 
+var errRemovedService = errors.New("macOS network service no longer exists")
+
 const (
 	web       = "webproxy"
 	secureWeb = "securewebproxy"

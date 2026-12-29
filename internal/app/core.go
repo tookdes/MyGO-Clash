@@ -19,6 +19,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/paths"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
 	"github.com/mygo-clash/mygo-clash/internal/service"
+	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
@@ -686,6 +687,9 @@ func (a *App) background() {
 		case <-a.ctx.Done():
 			return
 		case <-minute.C:
+		}
+		if a.proxyLease != nil {
+			a.observeSystemProxy(sysproxy.Get)
 		}
 		if err := a.usage.Flush(); err != nil {
 			log.Printf("save the traffic statistics: %v", err)

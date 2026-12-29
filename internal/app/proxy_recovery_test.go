@@ -26,6 +26,51 @@ func proxySwitchApp(t *testing.T, set func(sysproxy.Proxy) error) *App {
 	return a
 }
 
+func TestObserveExternalProxyWithoutRetaking(t *testing.T) {
+	calls := 0
+	a := proxySwitchApp(t, func(p sysproxy.Proxy) error { calls++; return nil })
+	a.updateState(func(s *AppState) { s.Ready = true })
+	a.setSystemProxy("quick panel", true)
+	a.observeSystemProxy(func() (sysproxy.Proxy, error) { return sysproxy.Proxy{}, errors.New("busy") })
+	if !a.snapshot().SystemProxy {
+		t.Fatal("read error cleared confirmed state")
+	}
+	a.observeSystemProxy(func() (sysproxy.Proxy, error) {
+		return sysproxy.Proxy{Enabled: true, Host: "external", Port: 8080}, nil
+	})
+	if a.snapshot().SystemProxy || !a.settings.Get().SystemProxy.Enabled {
+		t.Fatal("external change not reflected")
+	}
+	if err := a.applySystemProxy(a.settings.Get()); err != nil || calls != 1 {
+		t.Fatal("reasserted without permission", err)
+	}
+	a.toggleSystemProxy("tray")
+	if !a.snapshot().SystemProxy || calls != 2 {
+		t.Fatal("explicit takeover ignored")
+	}
+}
+
+func TestFailedProxyPortChangeRestoresOriginalNetwork(t *testing.T) {
+	var restore int
+	a := proxySwitchApp(t, func(p sysproxy.Proxy) error {
+		if p.Enabled && p.Port == 8000 {
+			return errors.New("refused")
+		}
+		if !p.Enabled {
+			restore++
+		}
+		return nil
+	})
+	a.setSystemProxy("quick panel", true)
+	_, st, err := a.settings.Update(func(s *config.Settings) { s.Clash.MixedPort = 8000 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.applySystemProxy(st); err == nil || restore != 1 || a.snapshot().SystemProxy || a.snapshot().SystemProxyError == "" {
+		t.Fatal("OS still using retired listener", restore, err)
+	}
+}
+
 func TestOfflineProxyRecoveryAndLateCrash(t *testing.T) {
 	var on, off int
 	a := proxySwitchApp(t, func(p sysproxy.Proxy) error {

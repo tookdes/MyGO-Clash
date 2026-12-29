@@ -276,6 +276,11 @@ func (l *Lease) restore(changes []change) error {
 	var failures error
 	for _, c := range changes {
 		cur, err := l.os.read(c.Target)
+		// Only an explicit missing-service response retires that entry.
+		// A timeout or an unavailable interface must remain retryable.
+		if errors.Is(err, errRemovedService) {
+			continue
+		}
 		if err == nil && cur != c.Original {
 			if original, owned := c.restoreValue(cur); owned {
 				err = l.writeVerified(c.Target, original)

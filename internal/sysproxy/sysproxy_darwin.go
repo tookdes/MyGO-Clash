@@ -43,6 +43,9 @@ func networkCommand(parent context.Context, args ...string) (string, error) {
 		return "", fmt.Errorf("networksetup %s: %w", args[0], ctx.Err())
 	}
 	if err != nil || bytes.Contains(out, []byte("** Error:")) {
+		if bytes.Contains(out, []byte("is not a recognized network service")) {
+			return "", errRemovedService
+		}
 		// Do not put raw proxy URLs or credentials in logs or notifications.
 		if bytes.Contains(out, []byte("requires admin")) || bytes.Contains(out, []byte("privileges")) {
 			return "", errors.New("macOS refused to change the proxy; an administrator may need to allow it")

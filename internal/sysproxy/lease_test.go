@@ -182,6 +182,23 @@ func TestLeasePreservesNewBypassAcrossGuardRepair(t *testing.T) {
 	}
 }
 
+func TestLeaseRemovedServiceIsNotTransientFailure(t *testing.T) {
+	l, _ := fakeLease(t)
+	l.os = &networkBackend{run: func(args ...string) (string, error) {
+		if args[1] == "removed" {
+			return "", errRemovedService
+		}
+		return "", errors.New("timeout")
+	}}
+	if err := l.restore([]change{{Target: target{"removed", web}}, {Target: target{"busy", web}}}); err == nil {
+		t.Fatal("timeout ignored")
+	}
+	got, err := l.load()
+	if err != nil || len(got) != 1 || got[0].Target.Service != "busy" {
+		t.Fatal(got, err)
+	}
+}
+
 func TestNetworkSetupValues(t *testing.T) {
 	for _, test := range []struct {
 		field, out string
