@@ -317,6 +317,51 @@ func TestStartupProfileSwitchRollbackAndPort(t *testing.T) {
 	}
 }
 
+func TestTakeoverKeepsWorkingRouteUntilReplacementConfirmed(t *testing.T) {
+	for _, toTun := range []bool{true, false} {
+		t.Run(fmt.Sprintf("toTun=%t", toTun), func(t *testing.T) {
+			mux := http.NewServeMux()
+			var reject atomic.Bool
+			var calls atomic.Int32
+			mux.HandleFunc(coreapi.PathHealth, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"pid":42,"features":1,"privileged":true}`)
+			})
+			mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"proxies":{}}`) })
+			mux.HandleFunc(coreapi.PathApply, func(w http.ResponseWriter, r *http.Request) {
+				initial := calls.Add(1) == 1
+				tun := (initial && !toTun) || (!initial && toTun && !reject.Load())
+				fmt.Fprintf(w, `{"mixedPort":7897,"tunEnabled":%t}`, tun)
+			})
+			a, l := startupApp(t, mux)
+			a.ready = make(chan struct{})
+			close(a.ready)
+			a.setSysProxy = func(p sysproxy.Proxy) error {
+				if p.Enabled && reject.Load() && !toTun {
+					return errors.New("system refused takeover")
+				}
+				return nil
+			}
+			if _, _, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Enabled = toTun; s.Tun.Enabled = !toTun }); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.core.Start(t.Context(), l); err != nil {
+				t.Fatal(err)
+			}
+			patch := map[string]any{"systemProxy": map[string]any{"enabled": !toTun}, "tun": map[string]any{"enabled": toTun}}
+			reject.Store(true)
+			cur, err := (SettingsService{a}).Patch(t.Context(), patch)
+			if s := a.snapshot(); err == nil || !s.Ready || s.SystemProxy != toTun || s.Tun == toTun || (toTun && !cur.SystemProxy.Enabled) || (!toTun && !cur.Tun.Enabled) {
+				t.Fatalf("replacement failed but old route was dropped: err=%v, state=%+v", err, s)
+			}
+			reject.Store(false)
+			cur, err = (SettingsService{a}).Patch(t.Context(), patch)
+			if s := a.snapshot(); err != nil || !s.Ready || s.SystemProxy == toTun || s.Tun != toTun || cur.Tun.Enabled != toTun || cur.SystemProxy.Enabled == toTun {
+				t.Fatalf("retry failed: err=%v, state=%+v", err, s)
+			}
+		})
+	}
+}
+
 func TestProxySwitchUsesLastVerifiedPort(t *testing.T) {
 	var a *App
 	var calls, live atomic.Int32

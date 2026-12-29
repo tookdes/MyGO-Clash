@@ -45,6 +45,10 @@ func (a *App) updateSettings(ctx context.Context, fn func(*config.Settings)) (co
 // settingsChanged applies the differences between two settings: as little
 // as needed, a mode switch never reloads the configuration.
 func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) error {
+	return a.applySettingsChange(ctx, old, cur, false)
+}
+
+func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings, waitRestart bool) error {
 	_ = SettingsEvent.Broadcast(cur)
 	a.main.refresh()
 	logSwitches(ctx, old, cur)
@@ -136,7 +140,11 @@ func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) err
 		a.tray.speed(cur.Tray.ShowSpeed)
 	}
 
-	if needRestart {
+	if needRestart && waitRestart {
+		// A handoff from the system proxy needs the result of the new
+		// service's listener check before it may release the old route.
+		a.startCore(ctx)
+	} else if needRestart {
 		if tunChange {
 			a.tunApplying.Add(1)
 		}
@@ -269,6 +277,43 @@ func (a *App) toggleSystemProxy(source string) {
 	if _, err := a.updateSettings(from(context.Background(), source), func(s *config.Settings) { s.SystemProxy.Enabled = !s.SystemProxy.Enabled }); err != nil {
 		a.notifyErr("settings/network", tr(a, "sysproxyFailed"), err)
 	}
+}
+
+// switchTakeover is the dashboard's exclusive choice, not a general patch.
+// Make the new route first. A usable mixed listener alone does not prove
+// that TUN came up, nor does saving a proxy preference prove an OS write.
+func (a *App) switchTakeover(ctx context.Context, tun bool) (config.Settings, error) {
+	a.takeoverMu.Lock()
+	defer a.takeoverMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return a.settings.Get(), err
+	}
+	if tun {
+		old, cur, err := a.settings.Update(func(s *config.Settings) { s.Tun.Enabled = true })
+		if err != nil {
+			return old, err
+		}
+		if !old.Tun.Enabled {
+			err = a.applySettingsChange(ctx, old, cur, true)
+		} else if a.retryMissingTun() {
+			err = a.applyConfig(ctx)
+		}
+		if err != nil {
+			return a.settings.Get(), err
+		}
+		if !a.snapshot().Tun || !a.settings.Get().Tun.Enabled {
+			return a.settings.Get(), errTunUnavailable
+		}
+		return a.requestSystemProxy(ctx, false)
+	}
+	cur, err := a.requestSystemProxy(ctx, true)
+	if err != nil {
+		return cur, err
+	}
+	if s := a.snapshot(); !s.Ready || !s.SystemProxy || !a.settings.Get().SystemProxy.Enabled {
+		return a.settings.Get(), errors.New("system proxy takeover not confirmed")
+	}
+	return a.updateSettings(ctx, func(s *config.Settings) { s.Tun.Enabled = false })
 }
 
 // setTun sets TUN on or off, from source.

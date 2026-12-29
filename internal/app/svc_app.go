@@ -245,6 +245,15 @@ func (s SettingsService) Patch(ctx context.Context, patch map[string]any) (confi
 			return s.a.requestSystemProxy(from(ctx, "window"), on)
 		}
 	}
+	if len(patch) == 2 {
+		proxy, _ := patch["systemProxy"].(map[string]any)
+		tunnel, _ := patch["tun"].(map[string]any)
+		sys, sysOK := proxy["enabled"].(bool)
+		tun, tunOK := tunnel["enabled"].(bool)
+		if sysOK && tunOK && len(proxy) == 1 && len(tunnel) == 1 && sys != tun {
+			return s.a.switchTakeover(from(ctx, "window"), tun)
+		}
+	}
 	if tun, ok := patch["tun"].(map[string]any); ok && tun["enabled"] == true && s.a.retryMissingTun() {
 		// Don't disable an existing system proxy until the explicit retry
 		// from the takeover dial has actually brought TUN back.

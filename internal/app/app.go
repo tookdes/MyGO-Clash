@@ -94,6 +94,7 @@ type App struct {
 
 	backupMu   sync.Mutex // serialize local backup naming and retention
 	activateMu sync.Mutex // select, apply and possibly restore the previous profile
+	takeoverMu sync.Mutex // serialize the dashboard's two-stage handoffs
 	startMu    sync.Mutex // includes launcher selection and service fallback
 	reapply    struct {
 		sync.Mutex
