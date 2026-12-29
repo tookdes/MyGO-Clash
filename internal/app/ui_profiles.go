@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
@@ -313,12 +314,7 @@ func (m *mainUI) profilesView() {
 		})
 		// Importing: a URL, a file, a new profile, or Sub-Store.
 		ui.Row().Style(style.Padding(10), style.Gap(8), style.Radius(tileRadius), style.Background(m.cCard), style.Align(style.Center)).Children(func() {
-			ui.TextInput(s.url).Placeholder(locales.ProfilesUrlPlaceholder).OnSubmit(func() {
-				m.importURL()
-			}).Key("url").Style(style.Grow(1), style.Basis(0), style.Height(34))
-			m.button("paste", func() string { return m.T("profiles.pasteImport") }, icCopy, "").Style(style.Height(34)).OnClick(func() {
-				m.importClipboard()
-			})
+			profileImportInput(s.url, m.importURL)
 			m.busySwap("import-busy", s.importing, func() {
 				m.button("import", locales.ProfilesImport, nil, "primary").Style(style.Height(34)).Disabled(func() bool {
 					return strings.TrimSpace(s.url.Get()) == ""
@@ -438,21 +434,39 @@ func cardGridItems[T any, K comparable, V ui.ListValue[T]](m *mainUI, key any, l
 		func(it T, box ui.Element) { box.Children(func() { card(it) }) })
 }
 
+// A single URL stays on one line. Unlike TextInput, a TextArea preserves
+// line breaks in pasted share lists and local YAML for ImportText.
+func profileImportInput(value *ui.Signal[string], submit func()) {
+	in := ui.TextArea(value).Lines(1, 4).Placeholder(locales.ProfilesUrlPlaceholder).OnSubmit(submit)
+	in.OnPaste(func(raw string) bool {
+		// A copied URL often includes a trailing newline. Keep the field
+		// compact without flattening multi-line imports or losing undo.
+		text := strings.TrimSpace(raw)
+		if text == raw || !isSubscriptionURL(text) {
+			return false
+		}
+		start, end := in.TextSelection()
+		if start != 0 || end != utf8.RuneCountInString(value.Peek()) {
+			return false
+		}
+		in.ReplaceText(start, end, text)
+		return true
+	})
+	in.OnTextKey(func(k ui.TextKey) bool {
+		if k.Key != ui.KeyEnter || k.Mods != 0 {
+			return false
+		}
+		submit()
+		return true
+	})
+	in.Key("url").Label(locales.ProfilesUrlPlaceholder).Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.MinHeight(34), style.NoWrap(true))
+}
+
 func (m *mainUI) importURL() {
-	s := &m.profs
-	s.ensure()
-	m.importText(strings.TrimSpace(s.url.Peek()))
-}
-
-func (m *mainUI) importClipboard() {
-	m.importText(strings.TrimSpace(mygo.Clipboard.ReadText()))
-}
-
-func (m *mainUI) importText(text string) {
 	s, a := &m.profs, m.a
-	s.ensure()
-	if strings.TrimSpace(text) == "" {
-		m.notice(Notice{Level: "warning", Message: m.T("profiles.clipboardEmpty")})
+	draft := s.url.Peek()
+	text := strings.TrimSpace(draft)
+	if text == "" || s.importing.Peek() {
 		return
 	}
 	s.importing.Set(true)
@@ -464,7 +478,7 @@ func (m *mainUI) importText(text string) {
 		return err
 	}, func(err error) {
 		s.importing.Set(false)
-		if err == nil {
+		if err == nil && s.url.Peek() == draft {
 			s.url.Set("")
 		}
 	})
@@ -889,11 +903,14 @@ func (m *mainUI) profileDialog() {
 			return true
 		}
 		u := strings.TrimSpace(s.dlgURL.Get())
-		return (strings.HasPrefix(strings.ToLower(u), "http://") || strings.HasPrefix(strings.ToLower(u), "https://")) && !strings.ContainsAny(u, " \t\n")
+		return (strings.HasPrefix(strings.ToLower(u), "http://") || strings.HasPrefix(strings.ToLower(u), "https://")) && !strings.ContainsAny(u, " \t\r\n")
 	}
 
 	m.modal("profile-dialog", s.dialog, func() {
-		ui.Column().Style(style.Width(560), style.Gap(14)).Children(func() {
+		size := ui.Current().Size()
+		gutter(ui.ScrollView().Style(style.Width(func() style.Length {
+			return style.Px(min(572, size.Get().Width-80))
+		}), style.Shrink(1), style.MinHeight(0), style.Gap(12)), 12).Children(func() {
 			ui.Text(func() string {
 				if editingFn() {
 					return locales.ProfilesEditInfo()
@@ -903,7 +920,7 @@ func (m *mainUI) profileDialog() {
 			ui.Show(func() bool { return !editingFn() }, func() {
 				m.segmentedFill("type", s.dlgType, nil, locales.ProfilesRemote, locales.ProfilesLocal)
 			})
-			ui.Row().Style(style.Gap(12)).Children(func() {
+			ui.Row().Style(style.Gap(12), style.Align(style.Start)).Children(func() {
 				nameHint := func() string {
 					if remoteFn() && !editingFn() {
 						return locales.ProfilesNameHint()
@@ -917,10 +934,10 @@ func (m *mainUI) profileDialog() {
 					return ""
 				}
 				m.rowField(locales.ProfilesName, nameHint, "", func() {
-					ui.TextInput(s.dlgName).Placeholder(namePH).Key("name")
+					ui.TextInput(s.dlgName).Placeholder(namePH).Key("name").Label(locales.ProfilesName).Style(style.MinWidth(0))
 				})
 				m.rowField(locales.ProfilesDesc, "", "", func() {
-					ui.TextInput(s.dlgDesc).Key("desc")
+					ui.TextInput(s.dlgDesc).Key("desc").Label(locales.ProfilesDesc).Style(style.MinWidth(0))
 				})
 			})
 			// The ways to fetch a remote profile fold in and away as the type changes.
@@ -932,34 +949,29 @@ func (m *mainUI) profileDialog() {
 					return ""
 				}
 				m.field(locales.ProfilesUrl, "", errFn, func() {
-					ui.TextArea(s.dlgURL).Placeholder("https://").Key("url").Style(style.Font("ui-monospace"), style.Height(64))
+					ui.TextInput(s.dlgURL).Placeholder("https://").Key("url").Label(locales.ProfilesUrl).Style(style.MinWidth(0))
 				})
-				ui.Row().Style(style.Gap(12)).Children(func() {
-					m.rowField(locales.ProfilesUserAgent, locales.ProfilesUserAgentHint, "", func() {
-						ui.TextInput(s.dlgUA).Placeholder("mihomo/1.19 clash-verge/v2.4 MyGO-Clash").Key("ua")
-					})
+				m.field(locales.ProfilesUserAgent, locales.ProfilesUserAgentHint, "", func() {
+					ui.TextInput(s.dlgUA).Placeholder("mihomo/1.19 clash-verge/v2.4 MyGO-Clash").Key("ua").Style(style.MinWidth(0))
+				})
+				m.rows("opts", func() {
 					intvlHint := func() string {
 						if s.dlgIntvl.Get() == "0" && s.dlgSuggst > 0 {
 							return locales.ProfilesIntervalFollow(fmt.Sprint(s.dlgSuggst))
 						}
 						return locales.ProfilesIntervalHint()
 					}
-					m.rowField(locales.ProfilesInterval, intvlHint, "", func() {
-						ui.TextInput(s.dlgIntvl).Key("interval").Disabled(func() bool { return !s.dlgAuto.Get() }).Style(style.Width(140))
-					})
-				})
-				ui.Row().Style(style.Gap(12)).Children(func() {
-					m.rowField(locales.ProfilesTimeout, "", "", func() {
-						ui.TextInput(s.dlgTO).Key("timeout").Style(style.Width(140))
-					})
-					ui.Box().Style(style.Grow(1), style.Basis(0))
-				})
-				m.rows("opts", func() {
-					m.setting("proxy", locales.ProfilesWithProxy, locales.ProfilesWithProxyHint, func() {
-						ui.Switch(s.dlgWithPxy, "")
-					})
 					m.setting("auto", locales.ProfilesAutoUpdate, locales.ProfilesAutoUpdateHint, func() {
 						ui.Switch(s.dlgAuto, "")
+					})
+					m.setting("interval", locales.ProfilesInterval, intvlHint, func() {
+						ui.TextInput(s.dlgIntvl).Key("interval").Label(locales.ProfilesInterval).Disabled(func() bool { return !s.dlgAuto.Get() }).Style(style.MinWidth(0), style.Width(96))
+					})
+					m.setting("timeout", locales.ProfilesTimeout, "", func() {
+						ui.TextInput(s.dlgTO).Key("timeout").Label(locales.ProfilesTimeout).Style(style.MinWidth(0), style.Width(96))
+					})
+					m.setting("proxy", locales.ProfilesWithProxy, locales.ProfilesWithProxyHint, func() {
+						ui.Switch(s.dlgWithPxy, "")
 					})
 					ui.Row().Key("insecure").Style(style.Padding(10, 14), style.Gap(14), style.Align(style.Center)).Children(func() {
 						ui.Column().Style(style.Grow(1), style.Basis(0), style.Gap(2)).Children(func() {
@@ -996,7 +1008,7 @@ func (m *mainUI) profileDialog() {
 					}
 					opt.UpdateInterval, _ = strconv.Atoi(strings.TrimSpace(s.dlgIntvl.Peek()))
 					opt.TimeoutSeconds, _ = strconv.Atoi(strings.TrimSpace(s.dlgTO.Peek()))
-					name, desc, url, uid := s.dlgName.Peek(), s.dlgDesc.Peek(), s.dlgURL.Peek(), s.dlgUID.Peek()
+					name, desc, url, uid := s.dlgName.Peek(), s.dlgDesc.Peek(), strings.TrimSpace(s.dlgURL.Peek()), s.dlgUID.Peek()
 					remote := s.dlgType.Peek() == 0
 					typ := "remote"
 					if !remote {
@@ -1375,6 +1387,15 @@ func (m *mainUI) seqDialog() {
 		panel.OverlayShortcut(0, ui.KeyEscape, closeIt)
 		ui.Column().Style(style.Width(640), style.MaxHeight(640), style.Gap(12)).Children(func() {
 			ui.Text(func() string { _ = s.seqOpenSeq.Get(); return s.seqName }).Style(style.FontSize(15), style.FontWeight(650), style.SingleLine(true))
+			ui.Show(func() bool { _ = s.seqOpenSeq.Get(); return s.seqKind == "rules" }, func() {
+				ui.Text(func() string {
+					_ = s.seqOpenSeq.Get()
+					if s.seqUID == profiles.GlobalRules {
+						return locales.RulesQuickTip()
+					}
+					return locales.RulesEditTip()
+				}).Style(style.FontSize(12.5), style.TextColor(m.cAccentFg))
+			})
 			m.tabs("tabs", s.seqTab, nil,
 				func() string {
 					_ = s.seqVer.Get()

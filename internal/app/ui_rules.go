@@ -19,6 +19,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
+	"github.com/mygo-clash/mygo-clash/internal/profiles"
 )
 
 // rulesPage is what the rules page keeps between frames.
@@ -238,7 +239,41 @@ func draftOf(target string) [2]string {
 	return [2]string{"DOMAIN-SUFFIX", cmp.Or(v, strings.TrimSpace(target))}
 }
 
+// Rule targets are opaque names. Only replace real regional-indicator
+// pairs, not country-like words or traffic amounts such as "100 GB".
+var ruleFlag = regexp.MustCompile(`[\x{1F1E6}-\x{1F1FF}]{2}`)
+
+func (m *mainUI) ruleTarget(name string, attrs ...style.Attr) {
+	flags := ruleFlag.FindAllStringIndex(name, -1)
+	if len(flags) == 0 {
+		ui.Text(name).Style(attrs...)
+		return
+	}
+	ui.Row().Style(style.Gap(4), style.Align(style.Center), style.MinWidth(0), style.Shrink(1)).Children(func() {
+		text := func(part string) {
+			if part = strings.TrimSpace(part); part != "" {
+				ui.Text(part).Style(attrs...).Style(style.Shrink(1))
+			}
+		}
+		start := 0
+		for _, pair := range flags {
+			code := flagOf(name[pair[0]:pair[1]])
+			if svgImage("assets/flags/"+strings.ToLower(code)+".svg") == nil {
+				continue
+			}
+			text(name[start:pair[0]])
+			m.flagSmall(code)
+			start = pair[1]
+		}
+		text(name[start:])
+	})
+}
+
 func (m *mainUI) rulesView() {
+	m.rulesViewWithEditor(m.openExt)
+}
+
+func (m *mainUI) rulesViewWithEditor(openExt func(owner, prof, title, kind string, draft *[2]string)) {
 	s, a := &m.rules, m.a
 	s.ensure()
 
@@ -290,7 +325,14 @@ func (m *mainUI) rulesView() {
 	})
 
 	profileFn := func() string { return m.stateRead().ProfileUID }
-	profileNameFn := func() string { return m.stateRead().ProfileName }
+	canEdit := func() bool { return runningFn() && profileFn() != "" }
+	quick := func(draft *[2]string) {
+		openExt(profiles.GlobalRules, profileFn(), locales.RulesQuickRules(), "rules", draft)
+	}
+	edit := func(draft *[2]string) {
+		p := profileFn()
+		openExt(p, p, locales.ProfilesExtRules()+" · "+m.stateRead().ProfileName, "rules", draft)
+	}
 
 	m.header(locales.NavRules, func() {
 		ui.Show(s.hasSig, func() {
@@ -302,18 +344,19 @@ func (m *mainUI) rulesView() {
 			m.button("test", locales.RulesTest, icCrosshair, "ghost").Tooltip(locales.RulesTestTip).OnClick(func() {
 				s.testing.Set(true)
 			})
+		})
+		ui.Show(canEdit, func() {
 			m.button("quick", locales.RulesQuickRules, icZap, "ghost").Tooltip(locales.RulesQuickTip).OnClick(func() {
-				m.openExt("Rules", profileFn(), locales.RulesQuickRules(), "rules", nil)
+				quick(nil)
 			})
 		})
 		m.button("sets", locales.RulesetsTitle, icLayers2, "ghost").Tooltip(locales.RulesetsHint).OnClick(func() {
 			s.custom.Set(false)
 			s.sets.Set(true)
 		})
-		ui.Show(func() bool { return runningFn() && profileFn() != "" }, func() {
+		ui.Show(canEdit, func() {
 			m.button("edit", locales.RulesEdit, icPencil, "ghost").Tooltip(locales.RulesEditTip).OnClick(func() {
-				p := profileFn()
-				m.openExt(p, p, locales.ProfilesExtRules()+" · "+profileNameFn(), "rules", nil)
+				edit(nil)
 			})
 		})
 		m.spinButton("reload", icRefreshCw, locales.CommonRefresh, s.loadingSig).OnClick(func() {
@@ -364,17 +407,20 @@ func (m *mainUI) rulesView() {
 						style.Background(m.cCard), style.Radius(tileRadius), style.Overflow(style.Clip),
 						style.Margin(0, 22, 22),
 					).Children(func() {
-						m.ruleList(profileFn, reload)
+						m.ruleList(canEdit, edit, reload)
 					})
 				})
 			})
 		}
 	})
-	m.ruleTestDialog(profileFn)
+	m.ruleTestDialog(canEdit, quick)
 	m.ruleSetsDialog()
+	// Both the sequence form and its YAML editor are page-local overlays.
+	m.editorDialog()
+	m.seqDialog()
 }
 
-func (m *mainUI) ruleList(profileFn func() string, reload func()) {
+func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload func()) {
 	c := ui.Current()
 	s, a := &m.rules, m.a
 
@@ -685,6 +731,10 @@ func (m *mainUI) ruleList(profileFn func() string, reload func()) {
 					}
 					ui.Spans(spans).Style(style.FontSize(12), style.Font("ui-monospace"), style.SingleLine(true)).Selectable().Tooltip(initR.Payload)
 				})
+				goGroup := func() {
+					m.proxies.focusGroup(initR.Proxy)
+					m.goTo("groups", "")
+				}
 				cell(cols[3], func() {
 					if group {
 						hot := ui.NewSignal(false)
@@ -692,18 +742,15 @@ func (m *mainUI) ruleList(profileFn func() string, reload func()) {
 						pressable(b)
 						b.OnHover(hot.Set)
 						b.Children(func() {
-							ui.Text(initR.Proxy).Style(
+							m.ruleTarget(initR.Proxy,
 								style.FontSize(12.5), style.FontWeight(560),
 								style.TextColor(m.cAccentFg), style.SingleLine(true),
 								style.Underline(hot),
 							)
 						})
-						b.OnClick(func() {
-							m.proxies.focusGroup(initR.Proxy)
-							m.goTo("proxies", "")
-						})
+						b.OnClick(goGroup)
 					} else {
-						ui.Text(initR.Proxy).Style(style.FontSize(12.5), style.FontWeight(560), style.SingleLine(true))
+						m.ruleTarget(initR.Proxy, style.FontSize(12.5), style.FontWeight(560), style.SingleLine(true))
 					}
 				})
 				cell(cols[4], func() {
@@ -734,24 +781,18 @@ func (m *mainUI) ruleList(profileFn func() string, reload func()) {
 				})
 				cell(cols[6], func() {
 					line := ruleLine(initR)
-					prof := ui.Untrack(profileFn)
-					draftable := slices.Contains(ruleTypes, syn) && syn != "MATCH" && prof != ""
+					draftable := slices.Contains(ruleTypes, syn) && syn != "MATCH"
 					m.iconButton("more", icMoreHorizontal, locales.RulesActions).Style(style.Width(24), style.Height(24)).PopoverMenuButton(func(menu *ui.Menu) {
 						menu.Item(locales.RulesCopy()).OnClick(func() {
 							mygo.Clipboard.WriteText(line)
 							c.Toast(locales.CommonCopied())
 						})
 						if group {
-							menu.Item(locales.RulesGoGroup()).OnClick(func() {
-								m.proxies.focusGroup(initR.Proxy)
-								m.goTo("proxies", "")
-							})
+							menu.Item(locales.RulesGoGroup()).OnClick(goGroup)
 						}
-						if draftable {
+						if draftable && canEdit() {
 							menu.Item(locales.RulesOverride()).OnClick(func() {
-								d := [2]string{syn, initR.Payload}
-								p := profileFn()
-								m.openExt(p, p, locales.ProfilesExtRules()+" · "+m.stateRead().ProfileName, "rules", &d)
+								edit(&[2]string{syn, initR.Payload})
 							})
 						}
 					}, menuOptions())
@@ -836,7 +877,7 @@ func (m *mainUI) ruleProviders(reload func()) {
 
 // ruleTestDialog answers which rule a connection to a domain, an address
 // or a URL would hit, and the proxy it would go through.
-func (m *mainUI) ruleTestDialog(profileFn func() string) {
+func (m *mainUI) ruleTestDialog(canEdit func() bool, quick func(*[2]string)) {
 	s, a := &m.rules, m.a
 	s.ensure()
 	run := func() {
@@ -921,7 +962,7 @@ func (m *mainUI) ruleTestDialog(profileFn func() string) {
 							ui.Text("—").Style(style.TextColor(style.Palette.TextMuted))
 						}
 					})
-					m.kvRow(locales.RulesTestPolicy, func() { ui.Text(r.Policy).Style(style.FontSize(12.5), style.FontWeight(600)) })
+					m.kvRow(locales.RulesTestPolicy, func() { m.ruleTarget(r.Policy, style.FontSize(12.5), style.FontWeight(600)) })
 					m.kvRow(locales.RulesTestChain, func() {
 						ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Wrap(true), style.Justify(style.End), style.Shrink(1)).Children(func() {
 							for i, h := range r.Chain {
@@ -934,7 +975,7 @@ func (m *mainUI) ruleTestDialog(profileFn func() string) {
 									bg = m.cAccentSoft
 								}
 								ui.Row().Key(i).Style(style.Gap(4), style.Padding(2, 7), style.Radius(6), style.Background(bg)).Tooltip(h.Type).Children(func() {
-									ui.Text(h.Name).Style(style.FontSize(12))
+									m.ruleTarget(h.Name, style.FontSize(12))
 									ui.Text(h.Type).Style(style.FontSize(11), style.TextColor(m.cFaint))
 								})
 							}
@@ -957,11 +998,11 @@ func (m *mainUI) ruleTestDialog(profileFn func() string) {
 						return foot
 					}
 					ui.Text(footFn).Style(style.FontSize(11.5), style.TextColor(m.cFaint), style.Grow(1))
-					ui.Show(func() bool { return strings.TrimSpace(s.target.Get()) != "" }, func() {
+					ui.Show(func() bool { return canEdit() && strings.TrimSpace(s.target.Get()) != "" }, func() {
 						m.button("add-rule", locales.RulesAddAsRule, icSquarePlus, "ghost").Tooltip(locales.RulesQuickTip).OnClick(func() {
 							d := draftOf(s.target.Peek())
 							s.testing.Set(false)
-							m.openExt("Rules", profileFn(), locales.RulesQuickRules(), "rules", &d)
+							quick(&d)
 						})
 					})
 				})

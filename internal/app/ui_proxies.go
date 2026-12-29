@@ -214,9 +214,11 @@ func (m *mainUI) banner(tone string, text any, action func()) {
 
 // modeSwitch is the mode's segments, in the header of the pages that
 // depend on it.
-func (m *mainUI) modeSwitch() {
+func (m *mainUI) modeSwitch() { m.modeSegments(false) }
+
+func (m *mainUI) modeSegments(fill bool) {
 	modes := []string{"rule", "global", "direct"}
-	m.segmented("mode", func() int { return slices.Index(modes, m.modeRead()) }, func(i int) {
+	m.segmentedBase("mode", func() int { return slices.Index(modes, m.modeRead()) }, fill, func(i int) {
 		m.run(locales.CommonFailed(), func() error { return Core{m.a}.SetMode(context.Background(), modes[i]) }, nil)
 	}, locales.ModeRule, locales.ModeGlobal, locales.ModeDirect)
 }
@@ -1022,7 +1024,7 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		return "grid"
 	}, func(mode string) {
 		if mode == "empty" {
-			m.empty(locales.ConnEmpty, nil)
+			m.empty(locales.ProxiesNoMatch, nil)
 			return
 		}
 		listMode := mode == "list"

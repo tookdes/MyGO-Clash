@@ -7693,6 +7693,18 @@ func (msgs Messages) ProxiesProviders() string {
 	return Catalog.Format(msgs.locale, "proxiesProviders", nil)
 }
 
+// ProxiesNoMatch says "No matching proxies"
+// in the language the app shows.
+func ProxiesNoMatch() string {
+	return Catalog.Say("proxiesNoMatch", nil)
+}
+
+// ProxiesNoMatch says "No matching proxies"
+// in the language of msgs.
+func (msgs Messages) ProxiesNoMatch() string {
+	return Catalog.Format(msgs.locale, "proxiesNoMatch", nil)
+}
+
 // ProxiesSearch says "Filter proxies"
 // in the language the app shows.
 func ProxiesSearch() string {
@@ -7945,13 +7957,13 @@ func (msgs Messages) RulesCount(n string) string {
 	return Catalog.Format(msgs.locale, "rulesCount", map[string]any{"n": n})
 }
 
-// RulesEdit says "Edit rules"
+// RulesEdit says "Profile rules"
 // in the language the app shows.
 func RulesEdit() string {
 	return Catalog.Say("rulesEdit", nil)
 }
 
-// RulesEdit says "Edit rules"
+// RulesEdit says "Profile rules"
 // in the language of msgs.
 func (msgs Messages) RulesEdit() string {
 	return Catalog.Format(msgs.locale, "rulesEdit", nil)
@@ -8185,25 +8197,25 @@ func (msgs Messages) RulesProvidersHint() string {
 	return Catalog.Format(msgs.locale, "rulesProvidersHint", nil)
 }
 
-// RulesQuickRules says "Quick rules"
+// RulesQuickRules says "Global rules"
 // in the language the app shows.
 func RulesQuickRules() string {
 	return Catalog.Say("rulesQuickRules", nil)
 }
 
-// RulesQuickRules says "Quick rules"
+// RulesQuickRules says "Global rules"
 // in the language of msgs.
 func (msgs Messages) RulesQuickRules() string {
 	return Catalog.Format(msgs.locale, "rulesQuickRules", nil)
 }
 
-// RulesQuickTip says "Applies to every profile, above its own rules"
+// RulesQuickTip says "Changes apply to all profiles. Only prepended rules come before each profile’s own rules."
 // in the language the app shows.
 func RulesQuickTip() string {
 	return Catalog.Say("rulesQuickTip", nil)
 }
 
-// RulesQuickTip says "Applies to every profile, above its own rules"
+// RulesQuickTip says "Changes apply to all profiles. Only prepended rules come before each profile’s own rules."
 // in the language of msgs.
 func (msgs Messages) RulesQuickTip() string {
 	return Catalog.Format(msgs.locale, "rulesQuickTip", nil)
