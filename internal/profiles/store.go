@@ -64,6 +64,22 @@ const indexLabel = "profiles/index"
 
 func contentLabel(uid string) string { return "profiles/item/" + uid }
 
+type globalExtension struct{ uid, kind, name string }
+
+var globalExtensions = []globalExtension{
+	{GlobalMerge, TypeMerge, "Global Merge"},
+	{GlobalScript, TypeScript, "Global Script"},
+	{GlobalRules, TypeRules, "Global Rules"},
+}
+
+var globalByKey = func() map[string]globalExtension {
+	byKey := make(map[string]globalExtension, len(globalExtensions))
+	for _, g := range globalExtensions {
+		byKey[uidKey(g.uid)] = g
+	}
+	return byKey
+}()
+
 // Open loads the profiles of dir.
 func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -80,12 +96,12 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 			return nil, fmt.Errorf("read the profiles: %w", err)
 		}
 	}
+	// Never bootstrap a global over a differently spelled legacy item.
+	if err := validateUIDs(nil, m.index.Items); err != nil {
+		return nil, fmt.Errorf("read the profiles: %w", err)
+	}
 	changed := false
-	for _, g := range []struct{ uid, kind, name string }{
-		{GlobalMerge, TypeMerge, "Global Merge"},
-		{GlobalScript, TypeScript, "Global Script"},
-		{GlobalRules, TypeRules, "Global Rules"},
-	} {
+	for _, g := range globalExtensions {
 		if m.find(g.uid) < 0 {
 			m.index.Items = append(m.index.Items, Profile{UID: g.uid, Type: g.kind, Name: g.name, Updated: time.Now().Unix()})
 			if err := m.writeContent(g.uid, []byte(template(g.kind))); err != nil {
@@ -690,7 +706,8 @@ func (m *Manager) DeleteFromSync(uid string) error {
 }
 
 func globalItem(uid string) bool {
-	return uid == GlobalMerge || uid == GlobalScript || uid == GlobalRules
+	_, reserved := globalByKey[uidKey(uid)]
+	return reserved
 }
 
 func (m *Manager) deleteItem(uid string, local bool) error {
@@ -940,10 +957,17 @@ func (m *Manager) Import(b Bundle) error {
 		writes = append(writes, itemWrite{uid: uid, data: data})
 	}
 	m.mu.Lock()
-	changed := m.OnSyncChange != nil && !m.sameSyncItemsLocked(b)
 	old := m.index.Items
+	// Older bundles may predate one or more global extensions.
+	b.Index.Items = slices.Clone(b.Index.Items)
+	for _, p := range old {
+		if globalItem(p.UID) && !keep[p.UID] {
+			b.Index.Items = append(b.Index.Items, p)
+			keep[p.UID] = true
+		}
+	}
+	changed := m.OnSyncChange != nil && !m.sameSyncItemsLocked(b)
 	next := diskIndex{Index: b.Index}
-	next.Items = slices.Clone(next.Items)
 	if err := m.commitLocked(next, writes...); err != nil {
 		m.mu.Unlock()
 		return err

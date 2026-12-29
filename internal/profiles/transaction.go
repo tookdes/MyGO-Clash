@@ -9,10 +9,41 @@ import (
 	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
+	"golang.org/x/text/unicode/norm"
 )
 
 func validUID(uid string) bool {
-	return uid != "" && !strings.ContainsAny(uid, `/\.:`) && !strings.EqualFold(uid, "index")
+	return uid != "" && !strings.ContainsAny(uid, `/\.:`) && uidKey(uid) != "INDEX"
+}
+
+// UIDs and sealing labels are case-sensitive, but their filenames may not
+// be. Compare both generations: after an import, cleanup still uses old UIDs.
+func validateUIDs(old, next []Profile) error {
+	type owner struct {
+		uid        string
+		generation int
+	}
+	seen := make(map[string]owner, len(next))
+	for generation, items := range [][]Profile{old, next} {
+		for _, p := range items {
+			if !validUID(p.UID) {
+				return fmt.Errorf("invalid item %q", p.UID)
+			}
+			key := uidKey(p.UID)
+			if g, reserved := globalByKey[key]; reserved && (p.UID != g.uid || p.Type != g.kind) {
+				return fmt.Errorf("invalid global extension %q", p.UID)
+			}
+			if prev, ok := seen[key]; ok && (prev.uid != p.UID || prev.generation == generation) {
+				return fmt.Errorf("conflicting profile UIDs %q and %q", prev.uid, p.UID)
+			}
+			seen[key] = owner{p.UID, generation}
+		}
+	}
+	return nil
+}
+
+func uidKey(uid string) string {
+	return strings.ToUpper(strings.ToLower(norm.NFD.String(uid)))
 }
 
 // Callers hold mu and replace (rather than mutate) nested profile fields.
@@ -32,6 +63,9 @@ type itemWrite struct {
 // commitLocked publishes the new index only after all writes succeed. Keep
 // the original file bytes (including legacy formats) for in-process rollback.
 func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) {
+	if err := validateUIDs(m.index.Items, next.Items); err != nil {
+		return err
+	}
 	var undo []func() error
 	defer func() {
 		if err != nil {
