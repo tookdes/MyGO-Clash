@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -45,8 +44,11 @@ type SpeedSample struct {
 // through the proxy, calling report as it goes. The last sample has the
 // phase "done".
 func SpeedTest(ctx context.Context, proxy string, report func(SpeedSample)) SpeedSample {
+	return speedWithClient(ctx, Client(proxy, 15*time.Second, true), report)
+}
+
+func speedWithClient(ctx context.Context, c *http.Client, report func(SpeedSample)) SpeedSample {
 	var s SpeedSample
-	c := Client(proxy, 15*time.Second, true)
 	send := func(phase string, progress float64) {
 		s.Phase, s.Progress = phase, progress
 		report(s)
@@ -93,15 +95,21 @@ func SpeedTest(ctx context.Context, proxy string, report func(SpeedSample)) Spee
 				n, err := resp.Body.Read(buf)
 				moved.Add(int64(n))
 				if err != nil {
+					resp.Body.Close()
+					if err != io.EOF {
+						return err
+					}
 					break
 				}
 			}
-			resp.Body.Close()
 		}
 		return nil
 	}, send)
 
 	// Upload.
+	if ctx.Err() != nil {
+		return s
+	}
 	chunk := make([]byte, 4<<20)
 	_, _ = rand.Read(chunk)
 	s.Upload = s.measure(ctx, "upload", func(ctx context.Context, moved *atomic.Int64) error {
@@ -117,8 +125,10 @@ func SpeedTest(ctx context.Context, proxy string, report func(SpeedSample)) Spee
 			if err != nil {
 				return err
 			}
-			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
 		}
 		return nil
 	}, send)
@@ -133,15 +143,16 @@ func (s *SpeedSample) measure(ctx context.Context, phase string, work func(conte
 	ctx, cancel := context.WithTimeout(ctx, speedPhase)
 	defer cancel()
 	var moved atomic.Int64
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	for i := 0; i < speedStreams; i++ {
-		wg.Add(1)
+	// Only the reporting goroutine may write the sample: send copies the
+	// entire struct. Finish early when all streams have already failed.
+	finished := make(chan error, speedStreams)
+	for range speedStreams {
 		go func() {
-			defer wg.Done()
-			if err := work(ctx, &moved); err != nil && ctx.Err() == nil {
-				errOnce.Do(func() { s.Error = shortError(err) })
+			err := work(ctx, &moved)
+			if ctx.Err() != nil {
+				err = nil // normal end of the timed phase, not a network error
 			}
+			finished <- err
 		}()
 	}
 	start := time.Now()
@@ -151,12 +162,13 @@ func (s *SpeedSample) measure(ctx context.Context, phase string, work func(conte
 	var markBytes int64
 	speed := 0.0
 	before := s.Bytes
-	for {
+	for remaining := speedStreams; remaining > 0; {
 		select {
-		case <-ctx.Done():
-			wg.Wait()
-			s.Bytes = before + moved.Load()
-			return speed
+		case err := <-finished:
+			remaining--
+			if err != nil && s.Error == "" {
+				s.Error = shortError(err)
+			}
 		case now := <-tick.C:
 			el := now.Sub(start)
 			cur := moved.Load()
@@ -177,6 +189,8 @@ func (s *SpeedSample) measure(ctx context.Context, phase string, work func(conte
 			send(phase, min(1, el.Seconds()/speedPhase.Seconds()))
 		}
 	}
+	s.Bytes = before + moved.Load()
+	return speed
 }
 
 type countingReader struct {
