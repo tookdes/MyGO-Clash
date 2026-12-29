@@ -130,47 +130,41 @@ func prevLabel(uid string) string { return "profiles/prev/" + uid }
 // undoes the first.
 func (m *Manager) Rollback(uid string) (Profile, error) {
 	m.mu.Lock()
+	p, changed, err := m.rollbackLocked(uid)
+	m.mu.Unlock()
+	if err == nil {
+		m.changed(uid, true)
+		m.syncChanged(nil, changed)
+	}
+	return p, err
+}
+
+func (m *Manager) rollbackLocked(uid string) (Profile, bool, error) {
 	i := m.find(uid)
 	if i < 0 {
-		m.mu.Unlock()
-		return Profile{}, ErrNotFound
+		return Profile{}, false, ErrNotFound
 	}
 	p := m.index.Items[i]
-	m.mu.Unlock()
 	if p.Prev == nil {
-		return Profile{}, errors.New("the profile has no previous version")
+		return Profile{}, false, errors.New("the profile has no previous version")
 	}
 	prev, err := m.sealer.ReadFile(m.prevPath(uid), prevLabel(uid))
 	if err != nil {
-		return Profile{}, fmt.Errorf("read the previous version: %w", err)
+		return Profile{}, false, fmt.Errorf("read the previous version: %w", err)
 	}
-	cur, err := m.Content(uid)
+	cur, err := m.readContent(uid)
 	if err != nil {
-		return Profile{}, err
+		return Profile{}, false, err
 	}
-	if err := m.sealer.WriteFile(m.prevPath(uid), cur, prevLabel(uid)); err != nil {
-		return Profile{}, err
-	}
-	if err := m.writeContent(uid, prev); err != nil {
-		return Profile{}, err
-	}
-	m.mu.Lock()
-	if i = m.find(uid); i < 0 {
-		m.mu.Unlock()
-		return Profile{}, ErrNotFound
-	}
-	it := &m.index.Items[i]
+	next := m.draft()
+	it := &next.Items[i]
 	old := Version{Updated: it.Updated, Size: it.Size, Proxies: it.Proxies, Groups: it.Groups}
 	it.Updated, it.Size, it.Proxies, it.Groups = it.Prev.Updated, it.Prev.Size, it.Prev.Proxies, it.Prev.Groups
 	it.Prev = &old
 	it.LastError = ""
-	delete(m.index.Retries, uid)
-	p = *it
-	err = m.saveIndex()
-	m.mu.Unlock()
-	m.changed(uid, true)
-	m.syncChanged(err, !bytes.Equal(cur, prev))
-	return p, err
+	delete(next.Retries, uid)
+	err = m.commitLocked(next, itemWrite{uid: uid, data: cur, prev: true}, itemWrite{uid: uid, data: prev})
+	return *it, !bytes.Equal(cur, prev), err
 }
 
 func (m *Manager) syncChanged(err error, changed bool) {
@@ -248,11 +242,14 @@ func SameURLWinner(a, b Profile) Profile {
 // Content returns what an item holds.
 func (m *Manager) Content(uid string) ([]byte, error) {
 	m.mu.Lock()
-	known := m.find(uid) >= 0
-	m.mu.Unlock()
-	if !known {
+	defer m.mu.Unlock()
+	if m.find(uid) < 0 {
 		return nil, ErrNotFound
 	}
+	return m.readContent(uid)
+}
+
+func (m *Manager) readContent(uid string) ([]byte, error) {
 	data, err := m.sealer.ReadFile(m.contentPath(uid), contentLabel(uid))
 	if errors.Is(err, secure.ErrNotSealed) {
 		return data, nil
@@ -270,6 +267,19 @@ type NewProfile struct {
 	Option  Option `json:"option"`
 }
 
+func (m *Manager) subscriptionLocked(url string) (winner Profile) {
+	for _, p := range m.index.Items {
+		if p.Type == TypeRemote && p.URL == url {
+			if winner.UID == "" {
+				winner = p
+			} else {
+				winner = SameURLWinner(winner, p)
+			}
+		}
+	}
+	return winner
+}
+
 // Create creates a profile: it downloads a remote one first. A remote
 // profile whose URL the app already has is reused: the same subscription
 // added twice, here or on another device that syncs with this one, would
@@ -277,11 +287,10 @@ type NewProfile struct {
 func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 	if np.Type == TypeRemote {
 		if url := strings.TrimSpace(np.URL); url != "" {
-			if dups := m.SameURL(url, ""); len(dups) > 0 {
-				winner := dups[0]
-				for _, d := range dups[1:] {
-					winner = SameURLWinner(winner, d)
-				}
+			m.mu.Lock()
+			winner := m.subscriptionLocked(url)
+			m.mu.Unlock()
+			if winner.UID != "" {
 				return winner, nil
 			}
 		}
@@ -333,16 +342,21 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 	default:
 		return Profile{}, fmt.Errorf("cannot create a profile of type %q", np.Type)
 	}
-	if err := m.writeContent(p.UID, content); err != nil {
-		return Profile{}, err
-	}
 	m.mu.Lock()
-	m.index.Items = append(m.index.Items, p)
-	first := m.index.Current == ""
-	if first {
-		m.index.Current = p.UID
+	// Another create may have finished while the subscription downloaded.
+	if p.Type == TypeRemote {
+		if winner := m.subscriptionLocked(p.URL); winner.UID != "" {
+			m.mu.Unlock()
+			return winner, nil
+		}
 	}
-	err := m.saveIndex()
+	next := m.draft()
+	next.Items = append(next.Items, p)
+	first := next.Current == ""
+	if first {
+		next.Current = p.UID
+	}
+	err := m.commitLocked(next, itemWrite{uid: p.UID, data: content})
 	m.mu.Unlock()
 	if err != nil {
 		return Profile{}, err
@@ -415,34 +429,33 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 	}
 	// All fields populated by applyFetched are refresh metadata. Only a
 	// changed normalized body warrants a sync, independently of rollback.
-	old, readErr := m.Content(uid)
-	bodyChanged := readErr != nil || !bytes.Equal(old, f.Content)
-	var prev *Version
-	if readErr == nil && len(old) > 0 && bodyChanged {
-		if err := m.sealer.WriteFile(m.prevPath(uid), old, prevLabel(uid)); err == nil {
-			prev = &Version{Updated: p.Updated, Size: p.Size, Proxies: p.Proxies, Groups: p.Groups}
-		}
-	}
-	if err := m.writeContent(uid, f.Content); err != nil {
-		m.updateFailed(uid, p.URL, err)
-		return Profile{}, err
-	}
 	m.mu.Lock()
 	i := m.find(uid)
-	if i < 0 {
+	if i < 0 || m.index.Items[i].Type != TypeRemote || m.index.Items[i].URL != p.URL {
 		m.mu.Unlock()
 		return Profile{}, ErrNotFound
 	}
-	if prev != nil {
-		m.index.Items[i].Prev = prev
+	next := m.draft()
+	it := &next.Items[i]
+	old, readErr := m.readContent(uid)
+	bodyChanged := readErr != nil || !bytes.Equal(old, f.Content)
+	var writes []itemWrite
+	if readErr == nil && len(old) > 0 && bodyChanged {
+		writes = append(writes, itemWrite{uid: uid, data: old, prev: true})
+		it.Prev = &Version{Updated: it.Updated, Size: it.Size, Proxies: it.Proxies, Groups: it.Groups}
 	}
-	applyFetched(&m.index.Items[i], f)
-	delete(m.index.Retries, uid)
-	p = m.index.Items[i]
-	err = m.saveIndex()
+	writes = append(writes, itemWrite{uid: uid, data: f.Content})
+	applyFetched(it, f)
+	delete(next.Retries, uid)
+	p = *it
+	err = m.commitLocked(next, writes...)
 	m.mu.Unlock()
+	if err != nil {
+		m.updateFailed(uid, p.URL, err)
+		return Profile{}, err
+	}
 	m.changed(uid, true)
-	m.syncChanged(err, bodyChanged)
+	m.syncChanged(nil, bodyChanged)
 	return p, err
 }
 
@@ -451,17 +464,23 @@ var retryMinutes = [...]int{5, 10, 20, 30}
 func (m *Manager) updateFailed(uid, url string, err error) {
 	failedAt := time.Now()
 	m.mu.Lock()
-	if i := m.find(uid); i >= 0 && m.index.Items[i].URL == url {
-		m.index.Items[i].LastError = err.Error()
-		if m.index.Retries == nil {
-			m.index.Retries = make(map[string]retryState)
-		}
-		step := min(m.index.Retries[uid].Step+1, len(retryMinutes))
-		m.index.Retries[uid] = retryState{FailedAt: failedAt, Step: step}
-		_ = m.saveIndex()
+	i := m.find(uid)
+	if i < 0 || m.index.Items[i].Type != TypeRemote || m.index.Items[i].URL != url {
+		m.mu.Unlock()
+		return
 	}
+	next := m.draft()
+	next.Items[i].LastError = err.Error()
+	if next.Retries == nil {
+		next.Retries = make(map[string]retryState)
+	}
+	step := min(next.Retries[uid].Step+1, len(retryMinutes))
+	next.Retries[uid] = retryState{FailedAt: failedAt, Step: step}
+	saved := m.commitLocked(next) == nil
 	m.mu.Unlock()
-	m.changed(uid, false)
+	if saved {
+		m.changed(uid, false)
+	}
 }
 
 func (m *Manager) nextUpdateLocked(p Profile) time.Time {
@@ -536,7 +555,8 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 		m.mu.Unlock()
 		return Profile{}, ErrNotFound
 	}
-	it := &m.index.Items[i]
+	next := m.draft()
+	it := &next.Items[i]
 	before := *it
 	if p.Name != nil {
 		it.Name = strings.TrimSpace(*p.Name)
@@ -547,7 +567,7 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 	if p.URL != nil && it.Type == TypeRemote {
 		it.URL = strings.TrimSpace(*p.URL)
 		if it.URL != before.URL {
-			delete(m.index.Retries, uid)
+			delete(next.Retries, uid)
 			it.LastError = ""
 		}
 	}
@@ -560,8 +580,11 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 		it.Option = o
 	}
 	out := *it
-	err := m.saveIndex()
+	err := m.commitLocked(next)
 	m.mu.Unlock()
+	if err != nil {
+		return Profile{}, err
+	}
 	m.changed(uid, false)
 	m.syncChanged(err, !before.SameSyncProperties(out))
 	return out, err
@@ -576,23 +599,27 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 	if err := Check(p.Type, content); err != nil {
 		return err
 	}
-	old, readErr := m.Content(uid)
-	if err := m.writeContent(uid, content); err != nil {
-		return err
-	}
 	m.mu.Lock()
-	if i := m.find(uid); i >= 0 {
-		it := &m.index.Items[i]
-		it.Updated = time.Now().Unix()
-		it.Size = len(content)
-		if it.IsProfile() {
-			if cfg, err := yamlx.Parse(content); err == nil {
-				it.Proxies, it.Groups = countOf(cfg)
-			}
+	i := m.find(uid)
+	if i < 0 || m.index.Items[i].Type != p.Type {
+		m.mu.Unlock()
+		return ErrNotFound
+	}
+	old, readErr := m.readContent(uid)
+	next := m.draft()
+	it := &next.Items[i]
+	it.Updated = time.Now().Unix()
+	it.Size = len(content)
+	if it.IsProfile() {
+		if cfg, err := yamlx.Parse(content); err == nil {
+			it.Proxies, it.Groups = countOf(cfg)
 		}
 	}
-	err = m.saveIndex()
+	err = m.commitLocked(next, itemWrite{uid: uid, data: content})
 	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	m.changed(uid, true)
 	m.syncChanged(err, readErr != nil || !bytes.Equal(old, content))
 	return err
@@ -634,18 +661,21 @@ func (m *Manager) extensionLocked(uid, kind string) (string, bool, error) {
 	if i < 0 {
 		return "", false, ErrNotFound
 	}
-	if ext := m.index.Items[i].Option.Extension(kind); ext != "" && m.find(ext) >= 0 {
-		return ext, false, nil
+	if ext := m.index.Items[i].Option.Extension(kind); ext != "" {
+		if j := m.find(ext); j >= 0 && m.index.Items[j].Type == kind && !globalItem(ext) {
+			return ext, false, nil
+		}
 	}
 	ext := Profile{UID: newUID(kind), Type: kind, Name: m.index.Items[i].Name + " · " + kind, Updated: time.Now().Unix()}
 	content := []byte(template(kind))
 	ext.Size = len(content)
-	if err := m.writeContent(ext.UID, content); err != nil {
+	next := m.draft()
+	next.Items = append(next.Items, ext)
+	next.Items[i].Option.setExtension(kind, ext.UID)
+	if err := m.commitLocked(next, itemWrite{uid: ext.UID, data: content}); err != nil {
 		return "", false, err
 	}
-	m.index.Items = append(m.index.Items, ext)
-	m.index.Items[i].Option.setExtension(kind, ext.UID)
-	return ext.UID, true, m.saveIndex()
+	return ext.UID, true, nil
 }
 
 // Delete deletes an item and its extensions. Deleting the current profile
@@ -659,47 +689,93 @@ func (m *Manager) DeleteFromSync(uid string) error {
 	return m.deleteItem(uid, false)
 }
 
+func globalItem(uid string) bool {
+	return uid == GlobalMerge || uid == GlobalScript || uid == GlobalRules
+}
+
 func (m *Manager) deleteItem(uid string, local bool) error {
-	if uid == GlobalMerge || uid == GlobalScript || uid == GlobalRules {
+	return m.removeItem(uid, local, true)
+}
+
+// Sync tombstones address one document at a time, unlike profile deletion.
+func (m *Manager) removeItem(uid string, local, cascade bool) error {
+	if globalItem(uid) {
 		return errors.New("the global extensions cannot be deleted")
 	}
 	m.mu.Lock()
 	i := m.find(uid)
 	if i < 0 {
 		m.mu.Unlock()
+		if !cascade {
+			return nil // replayed tombstone
+		}
 		return ErrNotFound
 	}
+	next := m.draft()
 	gone := []string{uid}
-	for _, k := range ExtensionKinds {
-		if ext := m.index.Items[i].Option.Extension(k); ext != "" {
-			gone = append(gone, ext)
-		}
-	}
-	m.index.Items = slices.DeleteFunc(m.index.Items, func(p Profile) bool { return slices.Contains(gone, p.UID) })
-	delete(m.index.Retries, uid)
-	wasCurrent := m.index.Current == uid
-	if wasCurrent {
-		m.index.Current = ""
-		for _, p := range m.index.Items {
-			if p.IsProfile() {
-				m.index.Current = p.UID
-				break
+	if cascade {
+		for _, kind := range ExtensionKinds {
+			ext := next.Items[i].Option.Extension(kind)
+			if ext == "" || globalItem(ext) {
+				continue
+			}
+			if j := m.find(ext); j >= 0 && next.Items[j].Type == kind && !referencedByOther(next.Items, uid, ext) {
+				gone = append(gone, ext)
 			}
 		}
 	}
-	err := m.saveIndex()
-	m.mu.Unlock()
+	next.Items = slices.DeleteFunc(next.Items, func(p Profile) bool { return slices.Contains(gone, p.UID) })
 	for _, g := range gone {
-		_ = os.Remove(m.contentPath(g))
-		_ = os.Remove(m.prevPath(g))
+		delete(next.Retries, g)
 	}
-	if wasCurrent {
-		m.changed("", true) // another profile (or none) runs now
+	affectsCurrent := next.Current == uid
+	for j := range next.Items {
+		for _, kind := range ExtensionKinds {
+			if next.Items[j].Option.Extension(kind) == uid {
+				affectsCurrent = affectsCurrent || next.Items[j].UID == next.Current
+				next.Items[j].Option.setExtension(kind, "")
+			}
+		}
+	}
+	if next.Current == uid {
+		next.Current = ""
+		if cascade {
+			for _, p := range next.Items {
+				if p.IsProfile() {
+					next.Current = p.UID
+					break
+				}
+			}
+		}
+	}
+	if err := m.commitLocked(next); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	for _, g := range gone {
+		m.removeFilesLocked(g)
+	}
+	m.mu.Unlock()
+	if affectsCurrent {
+		m.changed("", true) // the deleted UID no longer resolves in the runtime
 	} else {
-		m.changed(uid, false)
+		m.changed(uid, !cascade)
 	}
-	m.syncChanged(err, local)
-	return err
+	m.syncChanged(nil, local)
+	return nil
+}
+
+func referencedByOther(items []Profile, owner, ext string) bool {
+	for _, p := range items {
+		if p.UID != owner {
+			for _, kind := range ExtensionKinds {
+				if p.Option.Extension(kind) == ext {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Reorder puts the profiles in the order of uids; others keep theirs, after.
@@ -732,12 +808,15 @@ func (m *Manager) reorder(uids []string, local bool) error {
 		return 0
 	}
 	changed := !slices.IsSortedFunc(m.index.Items, compare)
+	next := m.draft()
 	if changed {
-		slices.SortStableFunc(m.index.Items, compare)
+		slices.SortStableFunc(next.Items, compare)
 	}
-	err := m.saveIndex()
+	err := m.commitLocked(next)
 	m.mu.Unlock()
-	m.changed("", false)
+	if err == nil {
+		m.changed("", false)
+	}
 	m.syncChanged(err, local && changed)
 	return err
 }
@@ -782,7 +861,7 @@ func (m *Manager) RecordSelection(group, now string) {
 	if i < 0 {
 		return
 	}
-	sel := m.index.Items[i].Selected
+	sel := slices.Clone(m.index.Items[i].Selected)
 	if j := slices.IndexFunc(sel, func(s Selected) bool { return s.Name == group }); j >= 0 {
 		if sel[j].Now == now {
 			return
@@ -791,8 +870,9 @@ func (m *Manager) RecordSelection(group, now string) {
 	} else {
 		sel = append(sel, Selected{Name: group, Now: now})
 	}
-	m.index.Items[i].Selected = sel
-	_ = m.saveIndex()
+	next := m.draft()
+	next.Items[i].Selected = sel
+	_ = m.commitLocked(next)
 }
 
 // Bundle is every item with its content, for backups and sync.
@@ -803,10 +883,12 @@ type Bundle struct {
 
 // Export returns every item with its content.
 func (m *Manager) Export() (Bundle, error) {
-	idx := m.List()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := Index{Current: m.index.Current, Items: slices.Clone(m.index.Items)}
 	b := Bundle{Index: idx, Contents: map[string][]byte{}}
 	for _, p := range idx.Items {
-		data, err := m.Content(p.UID)
+		data, err := m.readContent(p.UID)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Bundle{}, fmt.Errorf("%s: %w", p.Name, err)
 		}
@@ -821,10 +903,10 @@ func (p Profile) SameSyncProperties(q Profile) bool {
 	return p.UID == q.UID && p.Type == q.Type && p.Name == q.Name && p.Desc == q.Desc && p.URL == q.URL && p.Option == q.Option
 }
 
-// sameSyncItems compares item order, editable properties and bodies, not
+// sameSyncItemsLocked compares item order, editable properties and bodies, not
 // device selections, rollback history or fields derived from downloads.
-func (m *Manager) sameSyncItems(b Bundle) bool {
-	items := m.List().Items
+func (m *Manager) sameSyncItemsLocked(b Bundle) bool {
+	items := m.index.Items
 	if len(items) != len(b.Index.Items) {
 		return false
 	}
@@ -833,7 +915,7 @@ func (m *Manager) sameSyncItems(b Bundle) bool {
 			return false
 		}
 		if body, ok := b.Contents[p.UID]; ok {
-			if old, err := m.Content(p.UID); err != nil || !bytes.Equal(old, body) {
+			if old, err := m.readContent(p.UID); err != nil || !bytes.Equal(old, body) {
 				return false
 			}
 		}
@@ -843,73 +925,76 @@ func (m *Manager) sameSyncItems(b Bundle) bool {
 
 // Import replaces every item with those of a bundle.
 func (m *Manager) Import(b Bundle) error {
-	changed := m.OnSyncChange != nil && !m.sameSyncItems(b)
+	keep := make(map[string]bool, len(b.Index.Items))
+	for _, p := range b.Index.Items {
+		if !validUID(p.UID) || keep[p.UID] {
+			return fmt.Errorf("invalid item %q", p.UID)
+		}
+		keep[p.UID] = true
+	}
+	writes := make([]itemWrite, 0, len(b.Contents))
 	for uid, data := range b.Contents {
-		if strings.ContainsAny(uid, `/\.`) {
+		if !keep[uid] {
 			return fmt.Errorf("invalid item %q", uid)
 		}
-		if err := m.writeContent(uid, data); err != nil {
-			return err
-		}
+		writes = append(writes, itemWrite{uid: uid, data: data})
 	}
 	m.mu.Lock()
+	changed := m.OnSyncChange != nil && !m.sameSyncItemsLocked(b)
 	old := m.index.Items
-	m.index = diskIndex{Index: b.Index}
-	err := m.saveIndex()
-	m.mu.Unlock()
+	next := diskIndex{Index: b.Index}
+	next.Items = slices.Clone(next.Items)
+	if err := m.commitLocked(next, writes...); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	for _, p := range old {
-		if _, keep := b.Contents[p.UID]; !keep {
-			_ = os.Remove(m.contentPath(p.UID))
+		if !keep[p.UID] {
+			m.removeFilesLocked(p.UID)
 		}
 	}
+	m.mu.Unlock()
 	m.changed(b.Index.Current, true)
-	m.syncChanged(err, changed)
-	return err
+	m.syncChanged(nil, changed)
+	return nil
 }
 
 // UpsertItem adds or replaces one item with its content, as sync does.
-// A nil content deletes the item.
+// A nil profile deletes just this item; tombstones may be replayed.
 func (m *Manager) UpsertItem(p *Profile, uid string, content []byte) error {
-	if strings.ContainsAny(uid, `/\.`) {
+	if !validUID(uid) || (p != nil && p.UID != uid) {
 		return fmt.Errorf("invalid item %q", uid)
 	}
 	if p == nil {
-		m.mu.Lock()
-		delete(m.index.Retries, uid)
-		m.index.Items = slices.DeleteFunc(m.index.Items, func(q Profile) bool { return q.UID == uid })
-		if m.index.Current == uid {
-			m.index.Current = ""
-		}
-		err := m.saveIndex()
-		m.mu.Unlock()
-		_ = os.Remove(m.contentPath(uid))
-		m.changed(uid, true)
-		return err
-	}
-	if err := m.writeContent(uid, content); err != nil {
-		return err
+		return m.removeItem(uid, false, false)
 	}
 	m.mu.Lock()
+	next := m.draft()
 	if i := m.find(uid); i >= 0 {
-		if m.index.Items[i].URL != p.URL || p.Type != TypeRemote {
-			delete(m.index.Retries, uid)
+		if next.Items[i].URL != p.URL || p.Type != TypeRemote {
+			delete(next.Retries, uid)
 		}
-		m.index.Items[i] = *p
+		next.Items[i] = *p
 	} else {
-		m.index.Items = append(m.index.Items, *p)
+		next.Items = append(next.Items, *p)
 	}
-	err := m.saveIndex()
+	err := m.commitLocked(next, itemWrite{uid: uid, data: content})
 	m.mu.Unlock()
-	m.changed(uid, true)
+	if err == nil {
+		m.changed(uid, true)
+	}
 	return err
 }
 
 // SetCurrentQuiet sets the current profile without checks, as sync does.
 func (m *Manager) SetCurrentQuiet(uid string) error {
 	m.mu.Lock()
-	m.index.Current = uid
-	err := m.saveIndex()
+	next := m.index
+	next.Current = uid
+	err := m.commitLocked(next)
 	m.mu.Unlock()
-	m.changed(uid, true)
+	if err == nil {
+		m.changed(uid, true)
+	}
 	return err
 }
