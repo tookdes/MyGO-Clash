@@ -540,8 +540,7 @@ func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections
 	if err != nil {
 		return err
 	}
-	var last time.Time
-	prev := map[string][2]int64{}
+	var speeds speedSampler
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -549,19 +548,8 @@ func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections
 		if err != nil {
 			return err
 		}
-		now := time.Now()
-		seconds := max(now.Sub(last).Seconds(), 0.001)
-		last = now
-		next := make(map[string][2]int64, len(snap.Connections))
-		for i := range snap.Connections {
-			cn := &snap.Connections[i]
-			if p, ok := prev[cn.ID]; ok {
-				cn.UploadSpeed = int64(float64(max(0, cn.Upload-p[0])) / seconds)
-				cn.DownloadSpeed = int64(float64(max(0, cn.Download-p[1])) / seconds)
-			}
-			next[cn.ID] = [2]int64{cn.Upload, cn.Download}
-		}
-		prev = next
+		// Accounting uses absolute counters, not UI speed samples.
+		speeds.sample(snap.Connections, time.Now(), a.conns.hasForeground())
 		emit(snap)
 		select {
 		case <-ctx.Done():
@@ -571,11 +559,39 @@ func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections
 	}
 }
 
+type speedSampler struct {
+	last       time.Time
+	prev, next map[string][2]int64
+}
+
+func (s *speedSampler) sample(conns []coreapi.Connection, now time.Time, needed bool) {
+	if !needed {
+		*s = speedSampler{}
+		return
+	}
+	seconds := max(now.Sub(s.last).Seconds(), 0.001)
+	s.last = now
+	if s.next == nil || (len(s.next) > 1024 && len(conns)*4 < len(s.next)) {
+		s.next = make(map[string][2]int64, len(conns))
+	} else {
+		clear(s.next)
+	}
+	for i := range conns {
+		cn := &conns[i]
+		if p, ok := s.prev[cn.ID]; ok {
+			cn.UploadSpeed = int64(float64(max(0, cn.Upload-p[0])) / seconds)
+			cn.DownloadSpeed = int64(float64(max(0, cn.Download-p[1])) / seconds)
+		}
+		s.next[cn.ID] = [2]int64{cn.Upload, cn.Download}
+	}
+	s.prev, s.next = s.next, s.prev
+}
+
 // collectUsage counts the traffic of the connections for the statistics,
 // from the same snapshots the connections page gets. Being a subscriber
 // keeps them coming while the page is not open.
 func (a *App) collectUsage() {
-	ch, stop := a.conns.Subscribe()
+	ch, stop := a.conns.subscribeBackground()
 	defer stop()
 	for {
 		select {
@@ -599,7 +615,7 @@ type logRing struct {
 	buf  []coreapi.LogEvent
 	max  int
 	hub  *hub[coreapi.LogEvent]
-	stop func()
+	head int
 }
 
 func newLogRing(n int) *logRing { return &logRing{max: n} }
@@ -614,36 +630,52 @@ func (r *logRing) follow(a *App) {
 		return c.StreamLogs(ctx, a.settings.Get().Clash.LogLevel, emit)
 	})
 	ch, stop := r.hub.Subscribe()
-	r.stop = stop
 	go func() {
-		for e := range ch {
-			r.mu.Lock()
-			r.buf = append(r.buf, e)
-			if len(r.buf) > r.max {
-				r.buf = r.buf[len(r.buf)-r.max:]
+		defer stop()
+		for {
+			select {
+			case <-a.ctx.Done():
+				return
+			case e, ok := <-ch:
+				if !ok {
+					return
+				}
+				r.record(e)
 			}
-			r.mu.Unlock()
 		}
 	}()
+}
+
+func (r *logRing) record(e coreapi.LogEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.max <= 0 {
+		return
+	}
+	if len(r.buf) < r.max {
+		r.buf = append(r.buf, e)
+		return
+	}
+	r.buf[r.head] = e
+	r.head = (r.head + 1) % r.max
 }
 
 func (r *logRing) recent() []coreapi.LogEvent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.buf)
+	return slices.Concat(r.buf[r.head:], r.buf[:r.head])
 }
 
 func (r *logRing) clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.buf = nil
+	r.buf, r.head = nil, 0
 }
 
 // ---- Background ----
 
 // background runs the periodic work: automatic delay tests and backups.
 func (a *App) background() {
-	a.logs.follow(a)
 	go a.collectUsage()
 	minute := time.NewTicker(time.Minute)
 	defer minute.Stop()

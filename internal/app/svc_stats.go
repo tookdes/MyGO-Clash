@@ -304,6 +304,9 @@ func (g *geoCache) prepare(snap coreapi.Connections) {
 		}
 	}
 	g.mu.Unlock()
+	if len(want) == 0 && len(names) == 0 {
+		return
+	}
 	ctx, cancel := context.WithTimeout(g.a.ctx, 2*time.Second)
 	defer cancel()
 	if len(names) > 0 {

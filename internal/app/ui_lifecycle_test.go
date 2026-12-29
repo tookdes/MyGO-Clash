@@ -9,6 +9,63 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 )
 
+func TestBackgroundUsageDoesNotRequestSpeeds(t *testing.T) {
+	h := newHub(func(ctx context.Context, emit func(int)) error { <-ctx.Done(); return ctx.Err() })
+	_, stop := h.subscribeBackground()
+	defer stop()
+	if h.hasForeground() {
+		t.Fatal("accounting treated as UI")
+	}
+	_, hide := h.subscribe(1)
+	var s speedSampler
+	start := time.Unix(123, 0)
+	sample := func(sec, up, down int64) coreapi.Connection {
+		cs := []coreapi.Connection{{ID: "one", Upload: up, Download: down}}
+		s.sample(cs, start.Add(time.Duration(sec)*time.Second), h.hasForeground())
+		return cs[0]
+	}
+	sample(0, 10, 20)
+	if c := sample(2, 20, 50); c.UploadSpeed != 5 || c.DownloadSpeed != 15 {
+		t.Fatal("wrong foreground speed", c)
+	}
+	hide()
+	hide()
+	sample(3, 50, 80)
+	if s.prev != nil || s.next != nil || !s.last.IsZero() {
+		t.Fatal("speed tables pinned while hidden")
+	}
+	_, unsub := h.Subscribe()
+	defer unsub()
+	if c := sample(10, 100, 200); c.UploadSpeed != 0 || c.DownloadSpeed != 0 || len(s.prev) != 1 {
+		t.Fatal("stale or missing service sample")
+	}
+	stop()
+	stop()
+	unsub()
+	if h.hasForeground() {
+		t.Fatal("duplicate unsubscribe changed tracking")
+	}
+}
+
+func TestLogRingWrapClearAndReuse(t *testing.T) {
+	r := newLogRing(3)
+	for i := range 10 {
+		r.record(coreapi.LogEvent{Payload: strconv.Itoa(i)})
+	}
+	logs := r.recent()
+	if len(logs) != 3 || logs[0].Payload != "7" || logs[2].Payload != "9" {
+		t.Fatal(logs)
+	}
+	if n := testing.AllocsPerRun(10, func() { r.record(coreapi.LogEvent{}) }); n != 0 {
+		t.Fatal("overflow reallocations", n)
+	}
+	r.clear()
+	r.record(coreapi.LogEvent{Payload: "new"})
+	if len(r.recent()) != 1 || r.recent()[0].Payload != "new" || logs[0].Payload != "7" {
+		t.Fatal("snapshot alias or stale entries")
+	}
+}
+
 func TestSnapshotMailboxAndRetiredUpstream(t *testing.T) {
 	emitters := make(chan func(int), 2)
 	h := newHub(func(ctx context.Context, emit func(int)) error {

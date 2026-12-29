@@ -12,12 +12,13 @@ import (
 type hub[T any] struct {
 	run func(ctx context.Context, emit func(T)) error
 
-	mu      sync.Mutex
-	subs    map[int]chan T
-	next    int
-	cancel  context.CancelFunc
-	last    T
-	hasLast bool
+	mu         sync.Mutex
+	subs       map[int]chan T
+	next       int
+	background int
+	cancel     context.CancelFunc
+	last       T
+	hasLast    bool
 }
 
 func newHub[T any](run func(ctx context.Context, emit func(T)) error) *hub[T] {
@@ -33,12 +34,26 @@ func (h *hub[T]) Subscribe() (<-chan T, func()) {
 // A single slot is a latest-only mailbox for UI snapshots. Event streams
 // and usage accounting retain their normal FIFO delivery.
 func (h *hub[T]) subscribe(size int) (<-chan T, func()) {
+	return h.listen(size, false)
+}
+
+func (h *hub[T]) subscribeBackground() (<-chan T, func()) { return h.listen(16, true) }
+func (h *hub[T]) hasForeground() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs) > h.background
+}
+
+func (h *hub[T]) listen(size int, background bool) (<-chan T, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	ch := make(chan T, size)
 	id := h.next
 	h.next++
 	h.subs[id] = ch
+	if background {
+		h.background++
+	}
 	if h.hasLast {
 		ch <- h.last
 	}
@@ -54,6 +69,9 @@ func (h *hub[T]) subscribe(size int) (<-chan T, func()) {
 			return
 		}
 		delete(h.subs, id)
+		if background {
+			h.background--
+		}
 		close(ch) // sends happen under the lock too
 		if len(h.subs) == 0 && h.cancel != nil {
 			h.cancel()

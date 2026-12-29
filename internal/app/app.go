@@ -317,6 +317,7 @@ func (a *App) init() error {
 	a.geo = newGeoCache(a)
 	a.applyStatsOptions(st)
 	a.logs = newLogRing(2000)
+	a.logs.follow(a) // publish the log hub before the UI or control API can read it
 	a.ts = newTailscaleManager(a)
 	a.et = &easyTierManager{a: a}
 	a.syncer = newSyncer(a)
