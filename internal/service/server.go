@@ -47,6 +47,7 @@ type server struct {
 	mu       sync.Mutex
 	core     *exec.Cmd
 	coreIn   io.WriteCloser
+	coreKill func() error
 	coreDone chan struct{}
 	coreErr  string
 	tail     *logx.Tail
@@ -95,7 +96,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("listen on %s: %w", p.Socket, err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+PathStatus, func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.status()) })
+	mux.HandleFunc("GET "+PathStatus, s.handleStatus)
 	mux.HandleFunc("POST "+PathCoreStart, s.handleStart)
 	mux.HandleFunc("POST "+PathCoreStop, s.handleStop)
 	mux.HandleFunc("POST "+PathUpdateStage, s.handleUpdateStage)
@@ -115,11 +116,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	log.Printf("service %s %s listening on %s for %s", cfg.Slug, Version, p.Socket, cfg.Owner)
 	err = srv.Serve(ln)
-	s.stopCore()
+	stopErr := s.stopCore()
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		return stopErr
 	}
-	return err
+	return errors.Join(err, stopErr)
 }
 
 // authorize lets only the owner and the administrator in.
@@ -148,6 +149,18 @@ func (s *server) status() Status {
 	return st
 }
 
+func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	st := s.status()
+	if !st.CoreRunning {
+		// A lost Start response may trigger a status probe while the new
+		// process is still being created. Never publish that gap as idle.
+		s.lifecycle.Lock()
+		st = s.status()
+		s.lifecycle.Unlock()
+	}
+	writeJSON(w, st)
+}
+
 func (s *server) handleStop(w http.ResponseWriter, r *http.Request) {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
@@ -167,7 +180,10 @@ func (s *server) handleStop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.stopCoreLocked()
+	if err := s.stopCoreLocked(); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -179,7 +195,13 @@ func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	s.stopCoreLocked()
+	if err := s.stopCoreLocked(); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	if err := s.startCore(req); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -201,8 +223,8 @@ func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, fmt.Errorf("the core exited: %s", s.status().CoreError))
 			return
 		case <-ctx.Done():
-			s.stopCoreLocked()
-			writeError(w, http.StatusGatewayTimeout, errors.New("the core did not answer"))
+			err := errors.Join(errors.New("the core did not answer"), s.stopCoreLocked())
+			writeError(w, http.StatusGatewayTimeout, err)
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -236,7 +258,11 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
-	s.stopCoreLocked()
+	if err := s.stopCoreLocked(); err != nil {
+		s.updating.Unlock()
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	if err := apply(s.paths); err != nil {
 		s.updating.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
@@ -283,14 +309,9 @@ func (s *server) startCore(req StartRequest) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if _, err := stdin.Write(append(line, '\n')); err != nil {
-		_ = stdin.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return err
-	}
 	done := make(chan struct{})
 	s.mu.Lock()
+	s.coreKill = cmd.Process.Kill
 	s.core, s.coreIn, s.coreDone, s.coreErr = cmd, stdin, done, ""
 	s.mu.Unlock()
 	go func() {
@@ -309,32 +330,45 @@ func (s *server) startCore(req StartRequest) error {
 		s.mu.Unlock()
 		close(done)
 	}()
+	if _, err := stdin.Write(append(line, '\n')); err != nil {
+		return errors.Join(err, s.stopCoreLocked())
+	}
 	return nil
 }
 
 // stopCore stops the core: closing its input makes it clean its routes up
 // and exit; it is killed if it has not within five seconds.
-func (s *server) stopCore() {
+func (s *server) stopCore() error {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
-	s.stopCoreLocked()
+	return s.stopCoreLocked()
 }
 
-func (s *server) stopCoreLocked() {
+func (s *server) stopCoreLocked() error {
 	s.mu.Lock()
-	cmd, in, done := s.core, s.coreIn, s.coreDone
-	s.core, s.coreIn = nil, nil
+	cmd, in, done, kill := s.core, s.coreIn, s.coreDone, s.coreKill
+	s.coreIn = nil // only close stdin once, even if a later stop retries Kill
 	s.mu.Unlock()
 	if cmd == nil {
-		return
+		return nil
 	}
-	_ = in.Close()
+	if in != nil {
+		_ = in.Close()
+	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
+		err := kill()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			return errors.Join(fmt.Errorf("core PID %d exit not confirmed", cmd.Process.Pid), err)
+		}
 	}
+	s.mu.Lock()
+	s.core, s.coreKill, s.coreDone = nil, nil, nil
+	s.mu.Unlock()
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -127,6 +127,78 @@ func TestServiceLossIsNotExit(t *testing.T) {
 	})
 }
 
+type lostStart struct {
+	status service.Status
+	err    error
+	starts int
+}
+
+func (s *lostStart) StartCore(context.Context, service.StartRequest) (service.Status, error) {
+	s.starts++
+	return service.Status{}, io.ErrUnexpectedEOF
+}
+
+func (s *lostStart) Status(context.Context) (service.Status, error) { return s.status, s.err }
+func (*lostStart) StopCore(context.Context, int) error {
+	panic("must not stop an unverified PID")
+}
+
+func TestLostServiceStartResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   service.Status
+		err  error
+	}{
+		{"idle", service.Status{}, nil},
+		{"running", service.Status{CoreRunning: true, CorePID: 42}, nil},
+		{"missing PID", service.Status{CoreRunning: true}, nil},
+		{"unreachable", service.Status{}, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &lostStart{status: tc.st, err: tc.err}
+				m := &Manager{Bootstrap: fakeBoot}
+				ctx := t.Context()
+				defer func() {
+					synctest.Wait()
+					s.status, s.err = service.Status{}, nil
+					m.Stop(ctx)
+				}()
+				if err := m.Start(ctx, ServiceLauncher{Client: s}); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("start: %v", err)
+				}
+				called := errors.New("fallback called")
+				fallback := fakeLaunch(func() (Process, error) { return nil, called })
+				if tc.err != nil || tc.st.CoreRunning {
+					if err := m.Start(ctx, fallback); err == nil || errors.Is(err, called) {
+						t.Fatalf("premature fallback: %v", err)
+					}
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					if s.starts != 1 || m.proc == nil || exited(m.proc) {
+						t.Fatalf("lost guard, starts=%d", s.starts)
+					}
+					s.status, s.err = service.Status{CoreRunning: true, CorePID: 99}, nil
+					time.Sleep(4 * time.Second)
+					synctest.Wait()
+					if m.proc == nil || exited(m.proc) || s.starts != 1 {
+						t.Fatal("different PID is not proof the service is idle")
+					}
+					s.status = service.Status{}
+					select {
+					case <-m.proc.Done():
+					case <-time.After(4 * time.Second):
+						t.Fatal("missed idle status")
+					}
+				}
+				if err := m.Start(ctx, fallback); !errors.Is(err, called) {
+					t.Fatalf("fallback after confirmed idle: %v", err)
+				}
+			})
+		})
+	}
+}
+
 func TestFailedLaunchRetainsProcess(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failed, denied := errors.New("bootstrap failed"), errors.New("kill denied")

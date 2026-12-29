@@ -58,7 +58,9 @@ const (
 // subnet and preserves sequence routing on reload.
 // Revision 7 verifies Windows EasyTier thread startup and installs SCM
 // recovery actions. An older service cannot acquire them from a GUI update.
-const Revision = 7
+// Revision 8 reports a core as running until Wait confirms exit and refuses
+// replacement or self-update while the previous process is still alive.
+const Revision = 8
 
 // Status describes the service.
 type Status struct {
