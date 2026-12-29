@@ -302,5 +302,11 @@ func (m *mainUI) logLines(shownMemo *ui.Memo[[]logEntry], label func(string) str
 		}).FollowEnd().FollowAnimation(ui.Smooth)
 		list.Key("logs").Style(style.Grow(1))
 		s.listEl = list
+		// The machine sheet can keep the log stream alive after this list leaves.
+		ui.OnCleanup(func() {
+			if s.listEl == list {
+				s.listEl = nil
+			}
+		})
 	})
 }

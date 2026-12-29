@@ -624,11 +624,18 @@ func newLogRing(n int) *logRing { return &logRing{max: n} }
 // follow collects the core's logs at level until the app quits.
 func (r *logRing) follow(a *App) {
 	r.hub = newHub(func(ctx context.Context, emit func(coreapi.LogEvent)) error {
+		level := a.settings.Get().Clash.LogLevel
+		if level == "silent" {
+			// A level change restarts the hub. No stream (or reconnect loop)
+			// is needed while the core is explicitly configured to be silent.
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		c, err := a.core.Must()
 		if err != nil {
 			return err
 		}
-		return c.StreamLogs(ctx, a.settings.Get().Clash.LogLevel, emit)
+		return c.StreamLogs(ctx, level, emit)
 	})
 	ch, stop := r.hub.Subscribe()
 	go func() {

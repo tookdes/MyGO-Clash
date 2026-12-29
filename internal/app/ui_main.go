@@ -53,9 +53,10 @@ type mainUI struct {
 	// while the home page builds its cards, whose cells are buttons.
 	fillCard bool
 
-	mu     sync.Mutex
-	win    *mygo.Window
-	cancel context.CancelFunc
+	mu          sync.Mutex
+	win         *mygo.Window
+	cancel      context.CancelFunc
+	stopStreams context.CancelFunc // UI thread only, one visible interval
 
 	pal    *palette
 	palSig *ui.Signal[*palette]
@@ -334,14 +335,18 @@ func (m *mainUI) detach() {
 	if cancel != nil {
 		cancel()
 	}
+	if m.stopStreams != nil {
+		m.stopStreams()
+		m.stopStreams = nil
+	}
 	m.logs.release()
 	m.connPage.release()
 	m.syncPg.release()
 	m.connList, m.routeHist = nil, nil
 }
 
-// attach makes win the window the view shows in, and follows the core's
-// streams for it until it is destroyed.
+// attach binds the view to its window. Stream subscriptions have shorter
+// lifetimes, managed separately by watchWindowStreams.
 func (m *mainUI) attach(win *mygo.Window) {
 	m.ensure()
 	m.mu.Lock()
@@ -366,6 +371,37 @@ func (m *mainUI) attach(win *mygo.Window) {
 			m.infoSig.Set(info)
 		})
 	}()
+}
+
+// Hidden windows can stay mounted in the tray indefinitely. Stop only the
+// view's subscriptions: accounting, the tray and API clients have their own.
+func (m *mainUI) watchWindowStreams(c *ui.Context) {
+	hidden := c.WindowHidden()
+	ui.Effect(func() {
+		if hidden.Get() {
+			m.connList, m.routeHist = nil, nil
+			if m.connPage.started && !m.connPage.paused.Peek() {
+				m.connPage.accept(coreapi.Connections{})
+			}
+			return
+		}
+		ctx, cancel := context.WithCancel(m.a.ctx)
+		m.stopStreams = cancel
+		ui.OnCleanup(func() {
+			cancel()
+			m.stopStreams = nil
+		})
+		m.followStreams(ctx, func(fn func()) {
+			m.postUI(c, func() {
+				if ctx.Err() == nil {
+					fn()
+				}
+			})
+		})
+	})
+}
+
+func (m *mainUI) followStreams(ctx context.Context, post func(func())) {
 	go follow(ctx, m.a.traffic, func(t coreapi.Traffic) {
 		post(func() {
 			m.now, m.sampleAt = t, time.Now()
@@ -625,6 +661,7 @@ type themeChoice struct {
 func (m *mainUI) view() {
 	c := ui.Current()
 	m.ensure()
+	m.watchWindowStreams(c)
 
 	ui.Watch(func() themeChoice {
 		st := m.stSig.Get()

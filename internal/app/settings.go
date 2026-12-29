@@ -175,11 +175,11 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 				errs = append(errs, err)
 			}
 		}
-		if old.Clash.LogLevel != cur.Clash.LogLevel && a.logs.hub != nil {
-			a.logs.hub.restart()
-		}
 	}
-	if changed(func(s config.Settings) any { return []any{s.SystemProxy, s.Clash.MixedPort} }) {
+	if old.Clash.LogLevel != cur.Clash.LogLevel && a.logs != nil && a.logs.hub != nil {
+		a.logs.hub.restart()
+	}
+	if sysChange {
 		if err := a.applySystemProxy(cur); err != nil {
 			errs = append(errs, err)
 		}

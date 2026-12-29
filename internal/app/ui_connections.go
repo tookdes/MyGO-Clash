@@ -269,6 +269,9 @@ func (m *mainUI) connectionsView() {
 		ui.OnCleanup(cancel)
 	})
 	ui.Effect(func() {
+		if c.WindowHidden().Get() {
+			return // resume with a fresh page instead of polling a hidden window
+		}
 		v := s.view.Get()
 		paused := s.paused.Get()
 		every := 15 * time.Second
