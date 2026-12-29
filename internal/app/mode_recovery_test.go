@@ -119,6 +119,31 @@ func TestOfflineModeRequest(t *testing.T) {
 	}
 }
 
+func TestModeRetryAfterUnreadableResponse(t *testing.T) {
+	var calls atomic.Int32
+	a := modeApp(t, "rule", func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "response lost", http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "cannot read back", http.StatusServiceUnavailable)
+	})
+	ctx := t.Context()
+	if _, err := ctlMode(ctx, a, []byte(`{"mode":"direct"}`)); err == nil || a.snapshot().Mode != "rule" {
+		t.Fatal("lost confirmation must not bypass rules on screen", err)
+	}
+	result, err := ctlMode(ctx, a, []byte(`{"mode":"direct"}`))
+	if err != nil || result.(map[string]string)["mode"] != "direct" || calls.Load() != 2 {
+		t.Fatal("retry did not confirm direct mode", result, err)
+	}
+	v, err := (Proxies{a}).View(ctx)
+	if err != nil || v.Mode != "direct" || exitOf(v).Node != "DIRECT" {
+		t.Fatal("exit disagrees with confirmed mode", v.Mode, err)
+	}
+}
+
 func TestEnvCommandUsesConfirmedPort(t *testing.T) {
 	a := newDashTestApp(t)
 	a.updateState(func(s *AppState) { s.Ready = true; s.MixedPort = 8123 })

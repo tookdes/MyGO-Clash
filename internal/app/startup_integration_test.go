@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -402,6 +403,17 @@ func TestProxySwitchUsesLastVerifiedPort(t *testing.T) {
 	}
 	if st := a.snapshot(); !st.Ready || st.MixedPort != 8000 || live.Load() != 8000 || a.settings.Get().Clash.MixedPort != 8001 {
 		t.Fatalf("lost committed listener: system=%d, state=%+v", live.Load(), st)
+	}
+	// The copy command is another consumer of the port. Changing the shell
+	// must not accidentally put a rejected listener back into circulation.
+	for _, shell := range []string{"cmd", "powershell", "fish", "nushell", "posix"} {
+		if _, _, err := a.settings.Update(func(s *config.Settings) { s.CopyEnvType = shell }); err != nil {
+			t.Fatal(err)
+		}
+		cmd := (AppService{a}).EnvCommand()
+		if !strings.Contains(cmd, ":8000") || strings.Contains(cmd, ":8001") {
+			t.Errorf("%s command uses unconfirmed listener: %s", shell, cmd)
+		}
 	}
 }
 

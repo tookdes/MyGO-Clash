@@ -68,6 +68,62 @@ func TestHiddenWindowReleasesStreams(t *testing.T) {
 	})
 }
 
+// A pending UI callback must not block the independent accounting stream.
+// A remount consumes just the latest snapshot, not the hidden interval.
+func TestHiddenWindowKeepsAccountingAndResumesAtLatest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		emitters := make(chan func(coreapi.Connections), 1)
+		a := &App{ctx: t.Context(), conns: newHub(func(ctx context.Context, emit func(coreapi.Connections)) error {
+			emitters <- emit
+			<-ctx.Done()
+			return ctx.Err()
+		})}
+		accounting, stop := a.conns.subscribeBackground()
+		defer stop()
+		emit := <-emitters
+		m := newMainUI(a)
+		m.connPage.started = true
+		tt := ui.NewTester(func() { m.watchWindowStreams(ui.Current()) }, 320, 180)
+		defer tt.Close()
+		tt.Frame()
+		synctest.Wait()
+		send := func(id string) {
+			t.Helper()
+			emit(coreapi.Connections{Connections: []coreapi.Connection{{ID: id}}})
+			synctest.Wait()
+			select {
+			case snapshot := <-accounting:
+				if len(snapshot.Connections) != 1 || snapshot.Connections[0].ID != id {
+					t.Fatal("wrong accounting frame", id)
+				}
+			default:
+				t.Fatal("missing accounting frame", id)
+			}
+		}
+		send("visible")
+		tt.Frame()
+		if len(m.connList) != 1 || m.connList[0].ID != "visible" {
+			t.Fatal("missing initial frame")
+		}
+		send("queued") // deliberately do not run its UI callback here
+		tt.SetWindowHidden(true)
+		synctest.Wait()
+		before := m.connsVer.Peek()
+		send("hidden")
+		send("latest")
+		tt.Frame()
+		if m.connList != nil || m.connsVer.Peek() != before || a.conns.hasForeground() {
+			t.Fatal("hidden UI kept consuming connection snapshots")
+		}
+		tt.SetWindowHidden(false)
+		synctest.Wait()
+		tt.Frame()
+		if len(m.connList) != 1 || m.connList[0].ID != "latest" || m.connsVer.Peek() != before+1 || len(emitters) != 0 {
+			t.Fatal("did not resume from the existing stream's latest frame")
+		}
+	})
+}
+
 func TestSilentLogLevelDoesNotDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := newDashTestApp(t)
