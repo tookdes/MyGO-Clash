@@ -27,7 +27,7 @@ func (s *syncer) start() {
 	}
 	s.cancel, s.trigger = nil, nil
 	st := s.a.settings.Get().Sync
-	if !autoSync(st) {
+	if s.stateErr != nil || !autoSync(st) {
 		return
 	}
 	ctx, cancel := context.WithCancel(s.a.ctx)
@@ -76,6 +76,9 @@ func (s *syncer) categoryChanged(category string) {
 func (s *syncer) changed() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stateErr != nil {
+		return
+	}
 	s.changes++
 	s.status.Pending = true
 	if st := s.a.settings.Get().Sync; autoSync(st) && st.OnChange {

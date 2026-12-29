@@ -17,8 +17,9 @@ func (s *syncer) recordDAV(reason string, eng *cloudsync.Engine) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if at.After(s.state.RetryAt) {
-			s.state.RetryAt = at
-			s.save()
+			next := *s.state
+			next.RetryAt = at
+			s.commitLocked(&next)
 		}
 	}
 }
@@ -27,6 +28,10 @@ func (s *syncer) recordDAV(reason string, eng *cloudsync.Engine) {
 // it separately for the device list and activity after every sync. A manual
 // refresh can still list remote backups without syncing any local changes.
 func (s *syncer) overview(ctx context.Context, refresh, first bool, previous []cloudsync.BackupInfo) (cloudsync.Manifest, []cloudsync.BackupInfo, error) {
+	if err := s.enter(); err != nil {
+		return cloudsync.Manifest{}, s.a.localBackups(), err
+	}
+	defer s.account.RUnlock()
 	st := s.a.settings.Get().Sync
 	s.mu.Lock()
 	m := s.lastManifest

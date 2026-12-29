@@ -68,7 +68,10 @@ type SyncStatus struct {
 type syncer struct {
 	a *App
 
+	// Account changes exclude all DAV operations, including overview and backups.
+	account             sync.RWMutex
 	mu                  sync.Mutex
+	stateErr            error // sticky until restart: never overwrite unreadable state
 	state               *cloudsync.State
 	status              SyncStatus
 	running             bool
@@ -90,26 +93,64 @@ const syncStateLabel = "sync/state"
 func newSyncer(a *App) *syncer {
 	s := &syncer{a: a, state: &cloudsync.State{}}
 	data, err := a.sealer.ReadFile(s.statePath(), syncStateLabel)
-	if err == nil {
-		_ = json.Unmarshal(data, s.state)
+	if errors.Is(err, os.ErrNotExist) {
+		// A dangling link is not a missing state file.
+		if _, statErr := os.Lstat(s.statePath()); errors.Is(statErr, os.ErrNotExist) {
+			id := strings.ToLower(base64.RawURLEncoding.EncodeToString(secure.RandomBytes(6)))
+			s.commitLocked(&cloudsync.State{DeviceID: id})
+			return s
+		}
 	}
-	if s.state.DeviceID == "" {
-		s.state.DeviceID = strings.ToLower(base64.RawURLEncoding.EncodeToString(secure.RandomBytes(6)))
-		s.save()
+	var state cloudsync.State
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+		if err == nil && strings.TrimSpace(state.DeviceID) == "" {
+			err = errors.New("missing device ID")
+		}
+	}
+	if err != nil {
+		s.stateErr = fmt.Errorf("read sync state: %w", err)
+		log.Print(s.stateErr)
+	} else {
+		s.state = &state
 	}
 	return s
 }
 
 func (s *syncer) statePath() string { return filepath.Join(s.a.dirs.Sync, "state.bin") }
 
-func (s *syncer) save() {
-	data, err := json.Marshal(s.state)
+func (s *syncer) commitLocked(next *cloudsync.State) error {
+	if s.stateErr != nil {
+		return s.stateErr
+	}
+	data, err := json.Marshal(next)
+	if err == nil {
+		err = s.a.sealer.WriteFile(s.statePath(), data, syncStateLabel)
+	}
 	if err != nil {
-		return
+		s.stateErr = fmt.Errorf("save sync state: %w", err)
+		log.Print(s.stateErr)
+		return s.stateErr
 	}
-	if err := s.a.sealer.WriteFile(s.statePath(), data, syncStateLabel); err != nil {
-		log.Printf("save the sync state: %v", err)
+	s.state = next
+	return nil
+}
+
+func (s *syncer) checkState() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stateErr
+}
+
+func (s *syncer) enter() error {
+	if !s.account.TryRLock() {
+		return errors.New(tr(s.a, "syncBusy"))
 	}
+	if err := s.checkState(); err != nil {
+		s.account.RUnlock()
+		return err
+	}
+	return nil
 }
 
 func (s *syncer) deviceName() string {
@@ -122,6 +163,10 @@ func (s *syncer) deviceName() string {
 }
 
 func (s *syncer) configured() bool {
+	return s.checkState() == nil && s.hasCredentials()
+}
+
+func (s *syncer) hasCredentials() bool {
 	st := s.a.settings.Get().Sync
 	return st.URL != "" && s.a.secrets.Has(secretSyncKey)
 }
@@ -132,7 +177,7 @@ func (s *syncer) statusSnapshot() SyncStatus {
 	defer s.mu.Unlock()
 	st := s.a.settings.Get().Sync
 	out := s.status
-	out.Configured = s.configured()
+	out.Configured = s.hasCredentials()
 	out.Enabled = st.Enabled && out.Configured
 	out.Running = s.running
 	out.LastSync, out.LastError = s.state.LastSync, s.state.LastError
@@ -141,7 +186,10 @@ func (s *syncer) statusSnapshot() SyncStatus {
 		out.Conflicts = []cloudsync.Conflict{}
 	}
 	out.DeviceID, out.DeviceName, out.KeyID = s.state.DeviceID, s.deviceName(), s.state.KeyID
-	if k, err := s.keys(); err == nil {
+	if s.stateErr != nil {
+		out.LastError = s.stateErr.Error()
+		out.Enabled, out.NeedPassphrase = false, false
+	} else if k, err := s.savedKeys(); err == nil {
 		out.Plain = k.Plain()
 	}
 	out.Labels = s.labels()
@@ -242,6 +290,13 @@ func syncLabel(path string, data []byte) string {
 
 // keys returns the vault's keys this device keeps.
 func (s *syncer) keys() (*cloudsync.Keys, error) {
+	if err := s.checkState(); err != nil {
+		return nil, err
+	}
+	return s.savedKeys()
+}
+
+func (s *syncer) savedKeys() (*cloudsync.Keys, error) {
 	raw, err := base64.StdEncoding.DecodeString(s.a.secrets.Get(secretSyncKey))
 	if err != nil || len(raw) == 0 {
 		return nil, errors.New(tr(s.a, "syncNotSetUp"))
@@ -278,6 +333,10 @@ func (s *syncer) engine() (*cloudsync.Engine, error) {
 // withEngine runs fn on an engine with a copy of the state, which replaces
 // the state when fn is done, as a sync does; no sync runs meanwhile.
 func (s *syncer) withEngine(fn func(eng *cloudsync.Engine) error) error {
+	if err := s.enter(); err != nil {
+		return err
+	}
+	defer s.account.RUnlock()
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
@@ -306,10 +365,9 @@ func (s *syncer) withEngine(fn func(eng *cloudsync.Engine) error) error {
 	if s.state.RetryAt.After(work.RetryAt) {
 		work.RetryAt = s.state.RetryAt
 	}
-	*s.state = *work
-	s.save()
+	saveErr := s.commitLocked(work)
 	s.mu.Unlock()
-	return err
+	return errors.Join(err, saveErr)
 }
 
 // run syncs now.
@@ -318,6 +376,10 @@ func (s *syncer) run(ctx context.Context) (cloudsync.Report, error) {
 }
 
 func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report, error) {
+	if err := s.enter(); err != nil {
+		return cloudsync.Report{}, err
+	}
+	defer s.account.RUnlock()
 	s.mu.Lock()
 	st := s.a.settings.Get().Sync
 	if reason != "manual" && (ctx.Err() != nil || !autoSync(st) || time.Now().Before(s.autoAfterLocked())) {
@@ -366,7 +428,8 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 		retryAt = until
 	}
 	newConflict := len(rep.Conflicts) > 0 && !slices.Equal(s.state.Conflicts, rep.Conflicts)
-	*s.state = *work
+	before, status := s.state, s.status
+	s.state = work
 	s.cache, s.cacheURL, s.cacheUser = eng.Cache, st.URL, st.Username
 	s.noteResultLocked(err, retryAt)
 	ev := cloudsync.Event{At: started, Duration: time.Since(started).Milliseconds()}
@@ -405,11 +468,15 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 	if err != nil || newConflict || len(ev.Pushed)+len(ev.Pulled)+len(ev.Merged) > 0 {
 		s.state.Record(ev)
 	}
-	s.save()
+	if saveErr := s.commitLocked(work); saveErr != nil {
+		s.state, s.status = before, status
+		s.clearCacheLocked()
+		s.mu.Unlock()
+		return rep, errors.Join(err, saveErr)
+	}
 	s.mu.Unlock()
 	if errors.As(err, &removed) {
-		s.removed(removed.By)
-		return rep, err
+		return rep, errors.Join(err, s.removed(removed.By))
 	}
 	if errors.Is(err, cloudsync.ErrKeyReplaced) {
 		s.a.notify(Notice{Level: "warning", Message: tr(s.a, "syncKeyReplaced"), Action: "open-sync", Page: "settings/sync", Important: true})
@@ -429,26 +496,21 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 
 // removed turns sync off after another device removed this one, and
 // forgets the vault's keys; the data stays.
-func (s *syncer) removed(by string) {
+func (s *syncer) removed(by string) error {
 	if by == "" {
 		by = "?"
 	}
-	_, _ = s.a.updateSettings(s.a.ctx, func(cs *config.Settings) { cs.Sync.Enabled = false })
-	_ = s.a.secrets.Set(secretSyncKey, "")
-	s.mu.Lock()
-	id := s.state.DeviceID
-	*s.state = cloudsync.State{DeviceID: id}
-	s.clearCacheLocked()
-	s.status.RemovedBy = by
-	s.save()
-	s.mu.Unlock()
-	s.a.clearRemoteUsage()
+	next := &cloudsync.State{DeviceID: s.deviceID()}
+	if err := s.replaceAccount(s.a.ctx, next, s.a.secrets.Get(secretSyncPassword), "", by, func(st *config.Sync) { st.Enabled = false }); err != nil {
+		return err
+	}
 	msg := tr(s.a, "syncRemoved")
 	if by != "?" {
 		msg = fmt.Sprintf(tr(s.a, "syncRemovedBy"), by)
 	}
 	s.a.notify(Notice{Level: "warning", Message: msg, Page: "settings/sync", Important: true})
 	s.broadcast()
+	return nil
 }
 
 // appSource is the app's data, as sync sees it: settings, the DNS
@@ -582,6 +644,29 @@ func (s appSource) Apply(ctx context.Context, changes map[string][]byte) error {
 
 func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *backupRouting) error {
 	var errs []error
+	var order, remove []string
+	var duplicates []profiles.Profile
+	// Decode every item before writing, and defer destructive operations
+	// until all replacements have committed. Map iteration order is random.
+	items := make(map[string]itemFile)
+	for path, data := range changes {
+		if data == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(path, itemPrefix):
+			uid := strings.TrimPrefix(path, itemPrefix)
+			var it itemFile
+			if json.Unmarshal(data, &it) != nil || it.Meta.UID != uid || uid == "" || it.Meta.Type == "" {
+				return errors.New("invalid profile in sync or backup")
+			}
+			items[uid] = it
+		case path == pathOrder:
+			if err := json.Unmarshal(data, &order); err != nil || order == nil {
+				return errors.New("invalid profile order")
+			}
+		}
+	}
 	settingsPatch := map[string]any{}
 	for path, data := range changes {
 		switch {
@@ -612,24 +697,29 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 			mergeSyncable(settingsPatch, m)
 		case path == pathTailscale && data != nil:
 			var m map[string]any
-			if err := json.Unmarshal(data, &m); err == nil {
-				mergeSyncable(settingsPatch, map[string]any{"tailscale": m})
+			if err := json.Unmarshal(data, &m); err != nil || m == nil {
+				return errors.New("invalid Tailscale settings")
 			}
+			mergeSyncable(settingsPatch, map[string]any{"tailscale": m})
 		case path == pathTSKey:
 			if data == nil {
 				errs = append(errs, s.a.secrets.Set(secretTSAuthKey, ""))
 				continue
 			}
 			var k sharedKey
-			if json.Unmarshal(data, &k) == nil && k.Key != "" {
-				errs = append(errs, s.a.secrets.Set(secretTSAuthKey, string(canonical(k))))
-				s.a.ts.autoLogin(s.a.ts.current())
+			if err := json.Unmarshal(data, &k); err != nil || k.Key == "" {
+				return errors.New("invalid shared key")
 			}
+			if err := s.a.secrets.Set(secretTSAuthKey, string(canonical(k))); err != nil {
+				return err
+			}
+			s.a.ts.autoLogin(s.a.ts.current())
 		case path == pathDNS && data != nil:
-			var d config.DNS
-			if err := json.Unmarshal(data, &d); err == nil {
-				settingsPatch["dns"] = d
+			var d *config.DNS
+			if err := json.Unmarshal(data, &d); err != nil || d == nil {
+				return errors.New("invalid DNS settings")
 			}
+			settingsPatch["dns"] = *d
 		case strings.HasPrefix(path, usagePrefix):
 			if id := strings.TrimPrefix(path, usagePrefix); id != s.a.syncer.deviceID() {
 				errs = append(errs, s.a.writeRemoteUsage(id, data))
@@ -637,14 +727,10 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 		case strings.HasPrefix(path, itemPrefix):
 			uid := strings.TrimPrefix(path, itemPrefix)
 			if data == nil {
-				errs = append(errs, s.a.profiles.UpsertItem(nil, uid, nil))
+				remove = append(remove, uid)
 				continue
 			}
-			var it itemFile
-			if err := json.Unmarshal(data, &it); err != nil {
-				errs = append(errs, err)
-				continue
-			}
+			it := items[uid]
 			// The same subscription added on two devices twice exists twice
 			// in the vault. Keep one, the same one everywhere, by the winner
 			// rule; a copy dropped here is deleted from the server by the
@@ -659,9 +745,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 					if winner.UID != uid {
 						continue
 					}
-					for _, d := range dups {
-						errs = append(errs, s.a.profiles.DeleteFromSync(d.UID))
-					}
+					duplicates = append(duplicates, dups...)
 				}
 			}
 			if local, err := s.a.profiles.Get(uid); err == nil {
@@ -669,12 +753,10 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 				it.Meta.Selected, it.Meta.Prev = local.Selected, local.Prev
 			}
 			errs = append(errs, s.a.profiles.UpsertItem(&it.Meta, uid, it.Content))
-		case path == pathOrder && data != nil:
-			var order []string
-			if json.Unmarshal(data, &order) == nil {
-				errs = append(errs, s.a.profiles.ReorderFromSync(order))
-			}
 		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 	if local != nil {
 		local.patch(settingsPatch)
@@ -682,7 +764,26 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 	if len(settingsPatch) > 0 {
 		data, _ := json.Marshal(settingsPatch)
 		if _, err := s.a.changeSettings(from(ctx, "sync"), data); err != nil {
-			errs = append(errs, err)
+			return err
+		}
+	}
+	for _, d := range duplicates {
+		// Another item in this batch may itself have replaced the loser.
+		if current, err := s.a.profiles.Get(d.UID); err != nil || current.URL != d.URL || current.Updated != d.Updated {
+			continue
+		}
+		if err := s.a.profiles.DeleteFromSync(d.UID); err != nil {
+			return err
+		}
+	}
+	for _, uid := range remove {
+		if err := s.a.profiles.UpsertItem(nil, uid, nil); err != nil {
+			return err
+		}
+	}
+	if order != nil {
+		if err := s.a.profiles.ReorderFromSync(order); err != nil {
+			return err
 		}
 	}
 	if _, ok := s.a.profiles.Current(); !ok {
@@ -866,9 +967,18 @@ func (a *App) restoreSnapshot(ctx context.Context, snap cloudsync.Snapshot) erro
 		changes[p] = d
 	}
 	// Profiles the backup does not have are deleted.
-	if _, ok := snap.Files[pathOrder]; ok {
+	if data, ok := snap.Files[pathOrder]; ok {
+		var order []string
+		if err := json.Unmarshal(data, &order); err != nil || len(order) == 0 {
+			return errors.New("incomplete profile order in backup")
+		}
+		for _, uid := range order {
+			if len(snap.Files[itemPrefix+uid]) == 0 {
+				return errors.New("missing profile in backup")
+			}
+		}
 		for _, p := range a.profiles.List().Items {
-			if _, keep := snap.Files[itemPrefix+p.UID]; !keep && p.UID != profiles.GlobalMerge && p.UID != profiles.GlobalScript {
+			if _, keep := snap.Files[itemPrefix+p.UID]; !keep && p.UID != profiles.GlobalMerge && p.UID != profiles.GlobalScript && p.UID != profiles.GlobalRules {
 				changes[itemPrefix+p.UID] = nil
 			}
 		}
@@ -889,8 +999,14 @@ func (a *App) localBackups() []cloudsync.BackupInfo {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".bin") {
 			continue
 		}
-		fi, _ := e.Info()
+		fi, err := e.Info()
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
 		t, dev := cloudsync.ParseBackupName(e.Name())
+		if t.IsZero() {
+			continue
+		}
 		out = append(out, cloudsync.BackupInfo{Name: e.Name(), Size: fi.Size(), Created: t, Device: dev})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
@@ -904,7 +1020,10 @@ func (a *App) createLocalBackup() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data, _ := json.Marshal(snap)
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return "", err
+	}
 	name := cloudsync.BackupName(snap.Created, a.syncer.deviceName())
 	if err := a.sealer.WriteFile(filepath.Join(a.dirs.Backups, name), data, localBackupLabel); err != nil {
 		return "", err
@@ -977,6 +1096,11 @@ func (s Sync) setupClient(setup SyncSetup) (*webdav.Client, config.Sync, string,
 // Probe tests a server without changing anything.
 func (s Sync) Probe(ctx context.Context, setup SyncSetup) SyncProbe {
 	var p SyncProbe
+	if err := s.a.syncer.enter(); err != nil {
+		p.Error = err.Error()
+		return p
+	}
+	defer s.a.syncer.account.RUnlock()
 	if strings.HasPrefix(setup.URL, "https://") {
 		p.Fingerprint, p.Trusted, _ = webdav.ServerKey(ctx, setup.URL)
 	}
@@ -1005,6 +1129,14 @@ func (s Sync) Setup(ctx context.Context, setup SyncSetup) (bool, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return false, err
 	}
+	sy := s.a.syncer
+	if !sy.account.TryLock() {
+		return false, errors.New(tr(s.a, "syncBusy"))
+	}
+	defer sy.account.Unlock()
+	if err := sy.checkState(); err != nil {
+		return false, err
+	}
 	c, st, password, err := s.setupClient(setup)
 	if err != nil {
 		return false, err
@@ -1013,16 +1145,13 @@ func (s Sync) Setup(ctx context.Context, setup SyncSetup) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := s.a.secrets.Set(secretSyncPassword, password); err != nil {
-		return false, err
+	next, err := sy.join(ctx, &cloudsync.Engine{Client: c, Dir: st.Dir, Keys: keys})
+	if err != nil {
+		return created, err
 	}
-	if err := s.a.syncer.keepKeys(keys); err != nil {
-		return false, err
-	}
-	s.a.syncer.join(ctx, &cloudsync.Engine{Client: c, Dir: st.Dir, Keys: keys})
-	if _, err := s.a.updateSettings(ctx, func(cs *config.Settings) {
-		cs.Sync.Enabled, cs.Sync.URL, cs.Sync.Username, cs.Sync.Dir = true, st.URL, st.Username, st.Dir
-		cs.Sync.AllowInsecure, cs.Sync.PinnedKey = st.AllowInsecure, st.PinnedKey
+	if err := sy.replaceAccount(ctx, next, password, base64.StdEncoding.EncodeToString(keys.Raw()), "", func(cs *config.Sync) {
+		cs.Enabled, cs.URL, cs.Username, cs.Dir = true, st.URL, st.Username, st.Dir
+		cs.AllowInsecure, cs.PinnedKey = st.AllowInsecure, st.PinnedKey
 	}); err != nil {
 		return created, err
 	}
@@ -1033,12 +1162,15 @@ func (s Sync) Setup(ctx context.Context, setup SyncSetup) (bool, error) {
 	return created, nil
 }
 
-// join records that the device joins the vault now, which lifts an old
+// join prepares the state for joining the vault, which lifts an old
 // removal of it. A device that lost its state (the app was installed again)
 // takes the place of its old self, found by the computer and its name,
 // instead of becoming another device.
-func (s *syncer) join(ctx context.Context, eng *cloudsync.Engine) {
-	m, _ := eng.Manifest(ctx)
+func (s *syncer) join(ctx context.Context, eng *cloudsync.Engine) (*cloudsync.State, error) {
+	m, err := eng.Manifest(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	me := s.state.DeviceID
@@ -1053,17 +1185,53 @@ func (s *syncer) join(ctx context.Context, eng *cloudsync.Engine) {
 			}
 		}
 	}
+	next := &cloudsync.State{DeviceID: me, History: s.state.History}
 	if me == s.state.DeviceID && s.state.KeyID == eng.Keys.ID {
 		// The same vault again, as when the server's password changes.
-		s.state.Joined = time.Now()
-	} else {
-		*s.state = cloudsync.State{DeviceID: me, Joined: time.Now(), History: s.state.History}
-		// Another vault: the statistics of the old one's devices go.
-		s.a.clearRemoteUsage()
+		*next = *s.state
+	}
+	next.Joined = time.Now()
+	return next, nil
+}
+
+// Keep the previous account intact on a failed write. Settings callbacks
+// re-enter the syncer, so publish changes only after releasing mu.
+func (s *syncer) replaceAccount(ctx context.Context, next *cloudsync.State, password, key, removedBy string, change func(*config.Sync)) error {
+	s.mu.Lock()
+	previous := s.state
+	secrets := s.a.secrets
+	oldPassword, oldKey := secrets.Get(secretSyncPassword), secrets.Get(secretSyncKey)
+	if err := s.commitLocked(next); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	var old, cur config.Settings
+	err := secrets.Set(secretSyncPassword, password)
+	if err == nil {
+		err = secrets.Set(secretSyncKey, key)
+	}
+	if err == nil {
+		old, cur, err = s.a.settings.Update(func(cs *config.Settings) { change(&cs.Sync) })
+	}
+	if err != nil {
+		rollback := errors.Join(secrets.Set(secretSyncPassword, oldPassword), secrets.Set(secretSyncKey, oldKey), s.commitLocked(previous))
+		if rollback != nil {
+			s.stateErr = fmt.Errorf("restore previous sync account: %w", rollback)
+		}
+		s.mu.Unlock()
+		return errors.Join(err, rollback)
 	}
 	s.clearCacheLocked()
-	s.status.RemovedBy, s.status.NeedPassphrase = "", false
-	s.save()
+	s.status = SyncStatus{RemovedBy: removedBy}
+	s.mu.Unlock()
+	if next.KeyID == "" {
+		s.a.clearRemoteUsage()
+	}
+	if err := s.a.settingsChanged(ctx, old, cur); err != nil {
+		return err
+	}
+	s.broadcast()
+	return nil
 }
 
 // Status returns the state of sync.
@@ -1084,13 +1252,20 @@ func (s Sync) Now(ctx context.Context) (cloudsync.Report, error) {
 
 // Resolve resolves a conflict (local, remote or both) and syncs.
 func (s Sync) Resolve(ctx context.Context, path, choice string) error {
+	if err := s.a.syncer.enter(); err != nil {
+		return err
+	}
+	defer s.a.syncer.account.RUnlock()
 	s.a.syncer.mu.Lock()
 	if s.a.syncer.running {
 		s.a.syncer.mu.Unlock()
 		return errors.New(tr(s.a, "syncBusy"))
 	}
-	err := s.a.syncer.state.Resolve(path, choice)
-	s.a.syncer.save()
+	next := cloneState(s.a.syncer.state)
+	err := next.Resolve(path, choice)
+	if err == nil {
+		err = s.a.syncer.commitLocked(next)
+	}
 	s.a.syncer.mu.Unlock()
 	if err != nil {
 		return err
@@ -1102,26 +1277,27 @@ func (s Sync) Resolve(ctx context.Context, path, choice string) error {
 // Disable turns sync off; forget also deletes the saved credentials and
 // keys from this device. The server keeps its data.
 func (s Sync) Disable(ctx context.Context, forget bool) error {
-	if _, err := s.a.updateSettings(ctx, func(cs *config.Settings) { cs.Sync.Enabled = false }); err != nil {
+	sy := s.a.syncer
+	if !sy.account.TryLock() {
+		return errors.New(tr(s.a, "syncBusy"))
+	}
+	defer sy.account.Unlock()
+	if err := sy.checkState(); err != nil {
 		return err
 	}
 	if forget {
-		_ = s.a.secrets.Set(secretSyncPassword, "")
-		_ = s.a.secrets.Set(secretSyncKey, "")
-		s.a.syncer.mu.Lock()
-		id := s.a.syncer.state.DeviceID
-		s.a.syncer.clearCacheLocked()
-		*s.a.syncer.state = cloudsync.State{DeviceID: id}
-		s.a.syncer.save()
-		s.a.syncer.mu.Unlock()
-		s.a.clearRemoteUsage()
+		return sy.replaceAccount(ctx, &cloudsync.State{DeviceID: sy.deviceID()}, "", "", "", func(st *config.Sync) { st.Enabled = false })
 	}
-	s.a.syncer.broadcast()
-	return nil
+	_, err := s.a.updateSettings(ctx, func(cs *config.Settings) { cs.Sync.Enabled = false })
+	return err
 }
 
 // ChangePassphrase wraps the vault's key with a new passphrase.
 func (s Sync) ChangePassphrase(ctx context.Context, passphrase string) error {
+	if err := s.a.syncer.enter(); err != nil {
+		return err
+	}
+	defer s.a.syncer.account.RUnlock()
 	eng, err := s.a.syncer.engine()
 	if err != nil {
 		return err
@@ -1154,6 +1330,10 @@ type DeviceInfo struct {
 
 // Devices lists the devices that sync with the vault, the latest first.
 func (s Sync) Devices(ctx context.Context) ([]DeviceInfo, error) {
+	if err := s.a.syncer.enter(); err != nil {
+		return nil, err
+	}
+	defer s.a.syncer.account.RUnlock()
 	eng, err := s.a.syncer.engine()
 	if err != nil {
 		return nil, err
@@ -1201,6 +1381,10 @@ func (s Sync) RenameDevice(ctx context.Context, id, label string) error {
 // they can no longer read what it holds; the devices that stay follow by
 // themselves (or, for older versions, with the new passphrase).
 func (s Sync) RemoveDevices(ctx context.Context, ids []string, revoke bool, passphrase string) error {
+	if err := s.a.syncer.enter(); err != nil {
+		return err
+	}
+	defer s.a.syncer.account.RUnlock()
 	var paths []string
 	for _, id := range ids {
 		if id == s.a.syncer.deviceID() {
@@ -1232,6 +1416,10 @@ func (s Sync) RemoveDevices(ctx context.Context, ids []string, revoke bool, pass
 // Rejoin follows a vault whose key another device replaced, with the new
 // passphrase, and syncs.
 func (s Sync) Rejoin(ctx context.Context, passphrase string) error {
+	if err := s.a.syncer.enter(); err != nil {
+		return err
+	}
+	defer s.a.syncer.account.RUnlock()
 	err := s.a.syncer.withEngine(func(eng *cloudsync.Engine) error {
 		keys, err := eng.Rejoin(ctx, passphrase)
 		if err != nil {
@@ -1263,6 +1451,10 @@ type SyncActivity struct {
 
 // Activity lists what the devices did to the vault, the latest first.
 func (s Sync) Activity(ctx context.Context) ([]SyncActivity, error) {
+	if err := s.a.syncer.enter(); err != nil {
+		return nil, err
+	}
+	defer s.a.syncer.account.RUnlock()
 	eng, err := s.a.syncer.engine()
 	if err != nil {
 		return nil, err
@@ -1314,6 +1506,10 @@ func (s Sync) Backups(ctx context.Context) ([]cloudsync.BackupInfo, error) {
 		out = []cloudsync.BackupInfo{}
 	}
 	if s.a.syncer.configured() {
+		if err := s.a.syncer.enter(); err != nil {
+			return out, err
+		}
+		defer s.a.syncer.account.RUnlock()
 		if eng, err := s.a.syncer.engine(); err == nil {
 			defer s.a.syncer.recordDAV("backup-list", eng)
 			if remote, err := eng.ListBackups(ctx); err == nil {
@@ -1331,6 +1527,10 @@ func (s Sync) CreateBackup(ctx context.Context, remote bool) (string, error) {
 	if !remote {
 		return s.a.createLocalBackup()
 	}
+	if err := s.a.syncer.enter(); err != nil {
+		return "", err
+	}
+	defer s.a.syncer.account.RUnlock()
 	eng, err := s.a.syncer.engine()
 	if err != nil {
 		return "", err
@@ -1347,6 +1547,10 @@ func (s Sync) load(ctx context.Context, name string, remote bool) (cloudsync.Sna
 	if !remote {
 		return s.a.readLocalBackup(name)
 	}
+	if err := s.a.syncer.enter(); err != nil {
+		return cloudsync.Snapshot{}, err
+	}
+	defer s.a.syncer.account.RUnlock()
 	eng, err := s.a.syncer.engine()
 	if err != nil {
 		return cloudsync.Snapshot{}, err
@@ -1360,6 +1564,12 @@ func (s Sync) load(ctx context.Context, name string, remote bool) (cloudsync.Sna
 // RestoreBackup replaces the app's data with a backup's. A backup of the
 // current data is made first.
 func (s Sync) RestoreBackup(ctx context.Context, name string, remote bool) error {
+	if remote {
+		if err := s.a.syncer.enter(); err != nil {
+			return err
+		}
+		defer s.a.syncer.account.RUnlock()
+	}
 	snap, err := s.load(ctx, name, remote)
 	if err != nil {
 		return err
@@ -1378,6 +1588,10 @@ func (s Sync) DeleteBackup(ctx context.Context, name string, remote bool) error 
 		}
 		return os.Remove(filepath.Join(s.a.dirs.Backups, name))
 	}
+	if err := s.a.syncer.enter(); err != nil {
+		return err
+	}
+	defer s.a.syncer.account.RUnlock()
 	eng, err := s.a.syncer.engine()
 	if err != nil {
 		return err
@@ -1407,7 +1621,7 @@ func (s Sync) ExportBackup(ctx context.Context, name string, remote bool, passwo
 	if err != nil || path == "" {
 		return "", err
 	}
-	return path, os.WriteFile(path, data, 0o600)
+	return path, secure.WriteFileAtomic(path, data, 0o600)
 }
 
 // ImportBackup restores a file made by ExportBackup.
