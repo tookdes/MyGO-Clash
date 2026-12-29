@@ -40,8 +40,9 @@ func (k flowKey) get(dim string) string {
 
 // dayFlows are the combinations of a day.
 type dayFlows struct {
-	m     map[flowKey]Entry
-	dirty bool
+	m       map[flowKey]Entry
+	dirty   bool
+	writing bool // retain the snapshot in memory until disk has caught up
 }
 
 func (f *dayFlows) add(k flowKey, e Entry) {
@@ -135,7 +136,7 @@ func (s *Store) flowsFor(date string) *dayFlows {
 	// Only the days being counted stay in memory; queries read the others.
 	today := s.now().Format(dateFormat)
 	for k, o := range s.flows {
-		if k != date && k != today && !o.dirty {
+		if k != date && k != today && !o.dirty && !o.writing {
 			delete(s.flows, k)
 		}
 	}
@@ -170,20 +171,22 @@ func (s *Store) dirtyFlows() map[string][]byte {
 			out = map[string][]byte{}
 		}
 		out[date] = encodeFlows(f.m)
-		f.dirty = false
+		f.dirty, f.writing = false, true
 	}
 	return out
 }
 
 func (s *Store) writeFlows(date string, data []byte) error {
 	err := writeAtomic(s.flowPath(date), data)
-	if err != nil {
-		s.mu.Lock()
-		if f, ok := s.flows[date]; ok {
-			f.dirty = true
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	if f, ok := s.flows[date]; ok && f.writing {
+		f.writing = false
+		f.dirty = f.dirty || err != nil
+	} else if err == nil {
+		// Retention may have pruned this day while the write was in flight.
+		_ = os.Remove(s.flowPath(date))
 	}
+	s.mu.Unlock()
 	return err
 }
 

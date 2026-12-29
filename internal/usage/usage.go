@@ -120,18 +120,28 @@ type Options struct {
 	HostCountry func(host string) string
 }
 
+// Keep the counters by value: a caller may reuse its snapshot buffer.
+type observation struct {
+	conn     *coreapi.Connection
+	up, down int64
+	frame    uint64
+}
+
 // Store collects the traffic and keeps it in files.
 type Store struct {
 	path string
 	dir  string
 	now  func() time.Time
 
+	flushMu    sync.Mutex // serialize disk commits and destructive clears
 	mu         sync.Mutex
 	opts       Options
 	days       map[string]*Day // by local date
 	flows      map[string]*dayFlows
-	last       map[string]Entry
-	open       map[string]*coreapi.Connection
+	open       map[string]observation
+	frame      uint64
+	peakOpen   int
+	ahead      Entry    // connection bytes seen before the core totals caught up
 	closed     []Closed // circular buffer, oldest at closedHead
 	closedHead int
 	total      Entry // the core's counters at the last snapshot
@@ -150,7 +160,7 @@ func Open(path string) *Store {
 	s := &Store{
 		path: path, dir: filepath.Join(filepath.Dir(path), "usage"), now: time.Now,
 		opts: Options{Keep: KeepDays},
-		days: map[string]*Day{}, flows: map[string]*dayFlows{}, last: map[string]Entry{}, open: map[string]*coreapi.Connection{},
+		days: map[string]*Day{}, flows: map[string]*dayFlows{}, open: map[string]observation{},
 	}
 	if data, err := os.ReadFile(path); err == nil {
 		var f file
@@ -209,8 +219,7 @@ func (s *Store) Observe(snap coreapi.Connections) {
 	defer s.mu.Unlock()
 	now := s.now()
 	total := Entry{Up: snap.UploadTotal, Down: snap.DownloadTotal}
-	seen := make(map[string]Entry, len(snap.Connections))
-	open := make(map[string]*coreapi.Connection, len(snap.Connections))
+	s.frame++
 	type part struct {
 		c        *coreapi.Connection
 		up, down int64
@@ -220,47 +229,55 @@ func (s *Store) Observe(snap coreapi.Connections) {
 	var named, excluded Entry
 	for i := range snap.Connections {
 		c := &snap.Connections[i]
-		cur := Entry{Up: c.Upload, Down: c.Download}
-		seen[c.ID] = cur
-		open[c.ID] = c
+		prev, known := s.open[c.ID]
+		s.open[c.ID] = observation{c, c.Upload, c.Download, s.frame}
 		if !s.seeded {
 			continue
 		}
-		prev, known := s.last[c.ID] // zero for a connection not seen before
-		up, down := cur.Up-prev.Up, cur.Down-prev.Down
+		up, down := c.Upload-prev.up, c.Download-prev.down
 		if up < 0 || down < 0 { // the counters started over
-			up, down = cur.Up, cur.Down
+			up, down = c.Upload, c.Download
+		}
+		if up == 0 && down == 0 && known {
+			continue
 		}
 		if s.opts.Exclude != nil && s.opts.Exclude(c) {
 			excluded.add(up, down)
 			continue
 		}
-		if up == 0 && down == 0 && known {
-			continue
-		}
 		parts = append(parts, part{c, up, down, !known})
 		named.add(up, down)
 	}
-	if s.seeded {
-		for id, c := range s.open {
-			if _, ok := seen[id]; !ok {
-				s.recordClosed(c, s.last[id], now)
-			}
+	s.peakOpen = max(s.peakOpen, len(s.open))
+	for id, prev := range s.open {
+		if prev.frame != s.frame {
+			s.recordClosed(prev.conn, Entry{Up: prev.up, Down: prev.down}, now)
+			delete(s.open, id)
 		}
+	}
+	// A transient burst must not pin a large map for the whole session.
+	if s.peakOpen > 1024 && len(s.open)*4 < s.peakOpen {
+		live := make(map[string]observation, len(s.open))
+		for id, obs := range s.open {
+			live[id] = obs
+		}
+		s.open, s.peakOpen = live, len(live)
 	}
 	moved := Entry{Up: total.Up - s.total.Up, Down: total.Down - s.total.Down}
 	if moved.Up < 0 || moved.Down < 0 { // the core started over
 		moved = total
+		s.ahead = Entry{}
 	}
 	seeded := s.seeded
-	s.last, s.open, s.total, s.seeded = seen, open, total, true
+	s.total, s.seeded = total, true
 	if !seeded {
 		return
 	}
-	moved.Up, moved.Down = max(moved.Up-excluded.Up, 0), max(moved.Down-excluded.Down, 0)
-	// The totals and the connections come from one snapshot, but stay
-	// safe should they disagree.
-	moved.Up, moved.Down = max(moved.Up, named.Up), max(moved.Down, named.Down)
+	// The aggregate and per-connection counters are not read atomically.
+	// Spend bytes already attributed (including exclusions) before assigning
+	// any aggregate surplus to short-lived connections.
+	moved.Up, s.ahead.Up = reconcileBytes(moved.Up, named.Up, excluded.Up, s.ahead.Up)
+	moved.Down, s.ahead.Down = reconcileBytes(moved.Down, named.Down, excluded.Down, s.ahead.Down)
 	var opened int64
 	for _, p := range parts {
 		if p.opened {
@@ -305,6 +322,11 @@ func (s *Store) Observe(snap coreapi.Connections) {
 		fl.add(otherFlow(hour), e)
 	}
 	s.dirty = true
+}
+
+func reconcileBytes(delta, named, excluded, ahead int64) (counted, credit int64) {
+	balance := delta - ahead - excluded - named
+	return named + max(balance, 0), max(-balance, 0)
 }
 
 // day returns the day of t, adding it (and pruning the old ones).
@@ -488,12 +510,18 @@ func (s *Store) pruneAt(t time.Time) {
 
 // Flush writes the history if it changed.
 func (s *Store) Flush() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	return s.flush()
+}
+
+func (s *Store) flush() error {
 	s.mu.Lock()
 	var data []byte
 	var err error
 	if s.dirty {
 		data, err = json.Marshal(file{s.days})
-		s.dirty = false
+		s.dirty = err != nil
 	}
 	flows := s.dirtyFlows()
 	closed := s.closedData()
@@ -543,6 +571,8 @@ func writeAtomic(path string, data []byte) error {
 
 // Clear forgets the history and the closed connections.
 func (s *Store) Clear() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	s.days = map[string]*Day{}
 	s.flows = map[string]*dayFlows{}
@@ -551,5 +581,5 @@ func (s *Store) Clear() error {
 	_ = os.Remove(s.snapshotPath())
 	_ = os.RemoveAll(filepath.Join(s.dir, "flows"))
 	s.mu.Unlock()
-	return s.Flush()
+	return s.flush()
 }

@@ -110,11 +110,13 @@ func closedMatches(c Closed, f string) bool {
 
 // ClearClosed forgets the closed connections.
 func (s *Store) ClearClosed() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	s.closed, s.closedHead = nil, 0
 	s.closedDirty = true
 	s.mu.Unlock()
-	return s.Flush()
+	return s.flush()
 }
 
 func (s *Store) closedPath() string { return filepath.Join(s.dir, "closed.json") }
