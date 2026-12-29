@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/logx"
@@ -58,13 +59,7 @@ func (s Sidecar) Start(ctx context.Context, boot coreapi.Bootstrap) (Process, er
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start the core: %w", err)
 	}
-	if _, err := stdin.Write(append(line, '\n')); err != nil {
-		_ = stdin.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("start the core: %w", err)
-	}
-	p := &sidecarProc{cmd: cmd, stdin: stdin, tail: tail, done: make(chan struct{})}
+	p := &sidecarProc{pid: cmd.Process.Pid, kill: cmd.Process.Kill, stdin: stdin, done: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
 		p.mu.Lock()
@@ -74,13 +69,17 @@ func (s Sidecar) Start(ctx context.Context, boot coreapi.Bootstrap) (Process, er
 		p.mu.Unlock()
 		close(p.done)
 	}()
+	if _, err := stdin.Write(append(line, '\n')); err != nil {
+		// The manager still owns this child until Wait confirms exit.
+		return p, fmt.Errorf("start the core: %w", err)
+	}
 	return p, nil
 }
 
 type sidecarProc struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	tail  *logx.Tail
+	pid   int
+	kill  func() error
+	stdin io.Closer
 	done  chan struct{}
 
 	mu       sync.Mutex
@@ -96,7 +95,7 @@ func (p *sidecarProc) Err() error {
 	return p.err
 }
 
-func (p *sidecarProc) PID() int { return p.cmd.Process.Pid }
+func (p *sidecarProc) PID() int { return p.pid }
 
 // Stop closes the core's input, which makes it clean up (routes, DNS) and
 // exit, and kills it if it has not by the deadline.
@@ -109,9 +108,21 @@ func (p *sidecarProc) Stop(ctx context.Context) error {
 	case <-p.done:
 		return nil
 	case <-ctx.Done():
-		_ = p.cmd.Process.Kill()
-		<-p.done
-		return ctx.Err()
+		select {
+		case <-p.done:
+			return nil
+		default:
+		}
+		if err := p.kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return errors.Join(ctx.Err(), fmt.Errorf("kill core: %w", err))
+		}
+		// Kill does not wait for exit; Wait may also be draining output.
+		select {
+		case <-p.done:
+			return ctx.Err()
+		case <-time.After(time.Second):
+			return fmt.Errorf("core exit not confirmed after kill: %w", ctx.Err())
+		}
 	}
 }
 

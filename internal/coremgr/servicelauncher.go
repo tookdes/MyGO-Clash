@@ -36,9 +36,12 @@ func (l ServiceLauncher) Start(ctx context.Context, boot coreapi.Bootstrap) (Pro
 }
 
 type serviceProc struct {
-	client *service.Client
-	pid    int
-	done   chan struct{}
+	client interface {
+		Status(context.Context) (service.Status, error)
+		StopCore(context.Context, int) error
+	}
+	pid  int
+	done chan struct{}
 
 	mu       sync.Mutex
 	err      error
@@ -50,33 +53,31 @@ type serviceProc struct {
 func (p *serviceProc) watch() {
 	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
-	misses := 0
-	for range t.C {
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-t.C:
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		st, err := p.client.Status(ctx)
 		cancel()
-		p.mu.Lock()
-		stopping := p.stopping
-		p.mu.Unlock()
-		if stopping {
-			p.finish(nil)
-			return
-		}
-		switch {
-		case err != nil:
-			if misses++; misses >= 3 {
-				p.finish(errors.New("the service stopped answering: " + err.Error()))
+		// An unreachable service is not proof of exit. The manager's health
+		// checks handle loss of connectivity; keep watching the owned PID.
+		if err == nil && (!st.CoreRunning || st.CorePID != p.pid) {
+			p.mu.Lock()
+			stopping := p.stopping
+			p.mu.Unlock()
+			if stopping {
+				p.finish(nil)
 				return
 			}
-		case !st.CoreRunning || st.CorePID != p.pid:
 			msg := st.CoreError
 			if msg == "" {
 				msg = "the service's core stopped"
 			}
 			p.finish(errors.New(msg))
 			return
-		default:
-			misses = 0
 		}
 	}
 }
@@ -104,7 +105,9 @@ func (p *serviceProc) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	p.stopping = true
 	p.mu.Unlock()
-	err := p.client.StopCore(ctx, p.pid)
+	if err := p.client.StopCore(ctx, p.pid); err != nil {
+		return err
+	}
 	p.finish(nil)
-	return err
+	return nil
 }

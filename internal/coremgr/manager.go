@@ -50,7 +50,7 @@ type Process interface {
 type Launcher interface {
 	Mode() string
 	// Start starts a core with the bootstrap and returns once it runs or
-	// failed to.
+	// failed to. A non-nil process on failure still needs cleanup.
 	Start(ctx context.Context, boot coreapi.Bootstrap) (Process, error)
 }
 
@@ -65,6 +65,7 @@ type Manager struct {
 	OnReady func(ctx context.Context, c *coreapi.Client)
 
 	lifecycle sync.Mutex // stop, launch and supervisor recovery use one lane
+	stopErr   error      // under lifecycle; retained until proc.Done closes
 	events    sync.Mutex // publish transitions in commit order, outside mu
 	mu        sync.Mutex
 	checks    context.Context
@@ -212,7 +213,15 @@ func (m *Manager) Start(ctx context.Context, launcher Launcher) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m.stopLocked(ctx)
+	if m.stopErr != nil && !exited(m.proc) {
+		return m.stopErr
+	}
+	if err := m.stopLocked(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	m.launcher = launcher
 	m.wantRun = true
@@ -251,24 +260,23 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	proc, err := launcher.Start(sctx, boot)
+	m.mu.Lock()
+	m.proc = proc
+	m.mu.Unlock()
 	if err != nil {
-		m.setState(func(s *State) { s.Status, s.Error = StatusError, err.Error() })
-		return err
+		return m.launchFailed(err)
 	}
 	client := coreapi.New(boot.Socket)
 	health, err := waitHealthy(sctx, client, proc)
 	if err != nil {
-		stopProcess(proc)
 		client.Close()
-		m.setState(func(s *State) { s.Status, s.Error = StatusError, err.Error() })
-		return err
+		return m.launchFailed(err)
 	}
 	m.mu.Lock()
 	if gen != m.gen || !m.wantRun || ctx.Err() != nil {
 		m.mu.Unlock()
 		client.Close()
-		stopProcess(proc)
-		return context.Canceled
+		return m.launchFailed(context.Canceled)
 	}
 	if m.client != nil {
 		m.client.Close()
@@ -279,7 +287,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	m.setState(func(s *State) {
 		// Publish the control client atomically with its privileges. An
 		// early settings change must not generate a sidecar configuration.
-		m.proc, m.client = proc, client
+		m.client = client
 		s.Status, s.PID = StatusStarting, proc.PID()
 		if s.PID == 0 {
 			s.PID = health.PID
@@ -311,10 +319,47 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	return nil
 }
 
-func stopProcess(proc Process) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	_ = proc.Stop(ctx)
+func exited(proc Process) bool {
+	select {
+	case <-proc.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// stopProcess runs under lifecycle. A Stop result alone is not proof of exit.
+func (m *Manager) stopProcess(parent context.Context) error {
+	proc := m.proc
+	if proc == nil {
+		return nil
+	}
+	if !exited(proc) {
+		ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+		err := proc.Stop(ctx)
+		cancel()
+		if !exited(proc) {
+			m.stopErr = errors.Join(fmt.Errorf("core PID %d exit not confirmed", proc.PID()), err)
+			return m.stopErr
+		}
+	}
+	m.mu.Lock()
+	m.proc, m.stopErr = nil, nil
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) launchFailed(err error) error {
+	if stopErr := m.stopProcess(context.Background()); stopErr != nil {
+		err = errors.Join(err, stopErr)
+	}
+	m.setState(func(s *State) {
+		s.Status, s.Error = StatusError, err.Error()
+		if m.proc != nil {
+			s.PID = m.proc.PID()
+		}
+	})
+	return err
 }
 
 func waitHealthy(ctx context.Context, c *coreapi.Client, proc Process) (coreapi.Health, error) {
@@ -394,9 +439,6 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 		if !m.state.StartedAt.IsZero() && time.Since(m.state.StartedAt) > 2*time.Minute {
 			m.restarts = 0 // it ran a while: a new incident, not a crash loop
 		}
-		m.restarts++
-		n := m.restarts
-		m.proc = nil
 		m.cancelChecksLocked()
 		client := m.client
 		m.client = nil
@@ -408,14 +450,22 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 		if proc != nil && proc.Err() != nil {
 			reason = proc.Err().Error()
 		}
+		if err := m.stopProcess(ctx); err != nil {
+			m.setState(func(s *State) {
+				s.Status, s.Error, s.Privileged = StatusError, err.Error(), false
+			})
+			m.lifecycle.Unlock()
+			continue // no control client: watch only for exit or cancellation
+		}
+		m.mu.Lock()
+		m.restarts++
+		n := m.restarts
+		m.mu.Unlock()
 		delay := min(time.Duration(1<<min(n-1, 5))*time.Second, 30*time.Second)
 		m.setState(func(s *State) {
 			s.Privileged = false
 			s.Status, s.Error, s.Restarts, s.PID = StatusError, fmt.Sprintf("%s; restarting in %s", reason, delay), n, 0
 		})
-		if proc != nil && failures >= 3 {
-			stopProcess(proc)
-		}
 		m.lifecycle.Unlock()
 		select {
 		case <-ctx.Done():
@@ -443,7 +493,7 @@ func (m *Manager) Stop(ctx context.Context) {
 	m.stopLocked(ctx)
 }
 
-func (m *Manager) stopLocked(ctx context.Context) {
+func (m *Manager) stopLocked(ctx context.Context) error {
 	m.mu.Lock()
 	m.wantRun = false
 	m.gen++
@@ -451,19 +501,21 @@ func (m *Manager) stopLocked(ctx context.Context) {
 		m.cancel()
 		m.cancel = nil
 	}
-	proc, client := m.proc, m.client
-	m.proc, m.client = nil, nil
+	client := m.client
+	m.client = nil
 	m.cancelChecksLocked()
 	m.mu.Unlock()
 	if client != nil {
 		client.Close()
 	}
-	m.setState(func(s *State) { *s = State{Status: StatusStopped, Mode: s.Mode} })
-	if proc != nil {
-		sctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		_ = proc.Stop(sctx)
-		cancel()
-	}
+	err := m.stopProcess(ctx)
+	m.setState(func(s *State) {
+		*s = State{Status: StatusStopped, Mode: s.Mode}
+		if err != nil {
+			s.Status, s.Error, s.PID = StatusError, err.Error(), m.proc.PID()
+		}
+	})
+	return err
 }
 
 // Restart stops the core and starts it again with the same launcher.
