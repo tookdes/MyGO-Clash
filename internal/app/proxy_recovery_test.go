@@ -5,6 +5,8 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/paths"
@@ -93,6 +95,71 @@ func TestOfflineProxyRecoveryAndLateCrash(t *testing.T) {
 	a.suspendProxyIfOffline()
 	if !a.snapshot().SystemProxy || off != 1 || on != 2 {
 		t.Fatal("stale crash disconnected a ready session")
+	}
+}
+
+func TestProxyRestoreRetryWhileOffline(t *testing.T) {
+	for _, scenario := range []string{"offline", "saved off", "reconnected", "shutdown", "startup"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				off := 0
+				a := proxySwitchApp(t, func(p sysproxy.Proxy) error {
+					if !p.Enabled {
+						off++
+						if off <= 2 {
+							return errors.New("busy")
+						}
+					}
+					return nil
+				})
+				if scenario == "startup" {
+					a.proxyLease = &sysproxy.Lease{} // only the injected setter runs
+					a.clearStaleProxy(a.settings.Get())
+				} else {
+					a.setSystemProxy("quick panel", true)
+					if scenario == "saved off" {
+						a.updateState(func(s *AppState) { s.Ready = true })
+						a.setSystemProxy("quick panel", false)
+					} else {
+						a.suspendProxyIfOffline()
+					}
+				}
+				if off != 1 || a.snapshot().SystemProxyError == "" {
+					t.Fatal("missing initial restore error", off)
+				}
+				time.Sleep(1500 * time.Millisecond)
+				synctest.Wait()
+				if off != 2 || !a.proxyPending {
+					t.Fatalf("expected one automatic retry, got %d restores", off)
+				}
+				switch scenario {
+				case "reconnected":
+					a.updateState(func(s *AppState) { s.Ready = true })
+					if err := a.applySystemProxy(a.settings.Get()); err != nil {
+						t.Fatal(err)
+					}
+				case "shutdown":
+					a.releaseSystem()
+				}
+				time.Sleep(5 * time.Minute)
+				synctest.Wait()
+				if scenario == "reconnected" {
+					if off != 2 || !a.snapshot().SystemProxy || a.proxyPending {
+						t.Fatal("stale retry disconnected new session", off)
+					}
+					return
+				}
+				if off != 3 || a.proxyPending {
+					t.Fatal("restore was lost or repeated", off)
+				}
+				if scenario != "shutdown" && (a.snapshot().SystemProxy || a.snapshot().SystemProxyError != "") {
+					t.Fatal("stale state after recovery")
+				}
+				if a.settings.Get().SystemProxy.Enabled != (scenario != "saved off" && scenario != "startup") {
+					t.Fatal("changed preference while recovering")
+				}
+			})
+		})
 	}
 }
 

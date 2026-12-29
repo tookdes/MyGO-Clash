@@ -1,15 +1,10 @@
-//go:build !windows
-
 package app
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,21 +43,16 @@ func (p *startupProc) Stop(context.Context) error { p.once.Do(func() { close(p.d
 
 func startupApp(t *testing.T, handler http.Handler) (*App, *startupLauncher) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "mc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "api")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sock, ln := startupSocket(t)
 	srv := &http.Server{Handler: handler}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 	a := newDashTestApp(t)
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.Notifications = false }); err != nil {
+		t.Fatal(err)
+	}
 	a.setSysProxy = func(sysproxy.Proxy) error { t.Error("unexpected system proxy change"); return nil }
+	var err error
 	a.sealer, err = secure.NewSealer(secure.RandomBytes(32), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +314,49 @@ func TestStartupProfileSwitchRollbackAndPort(t *testing.T) {
 	}
 	if back.ctx.Err() == nil || a.proxyURL() != "http://127.0.0.1:8789" || l.starts.Load() != 1 || calls.Load() != 5 {
 		t.Fatal("port change kept stale probe or restarted the process")
+	}
+}
+
+func TestProxySwitchUsesLastVerifiedPort(t *testing.T) {
+	var a *App
+	var calls, live atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc(coreapi.PathHealth, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"pid":42,"features":1}`) })
+	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"proxies":{}}`) })
+	mux.HandleFunc(coreapi.PathApply, func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"mixedPort":7897,"tunEnabled":false}`)
+		case 2:
+			// The next change arrives while the first one is committing.
+			if _, _, err := a.settings.Update(func(s *config.Settings) { s.Clash.MixedPort = 8001 }); err != nil {
+				t.Error(err)
+			}
+			fmt.Fprint(w, `{"mixedPort":8000,"tunEnabled":false}`)
+		default:
+			http.Error(w, `{"message":"next port refused"}`, http.StatusBadRequest)
+		}
+	})
+	var l *startupLauncher
+	a, l = startupApp(t, mux)
+	a.setSysProxy = func(p sysproxy.Proxy) error { live.Store(int32(p.Port)); return nil }
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Enabled = true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.core.Start(t.Context(), l); err != nil || live.Load() != 7897 {
+		t.Fatal(err, live.Load())
+	}
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.Clash.MixedPort = 8000 }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyConfig(t.Context()); err == nil {
+		t.Fatal("expected rejection")
+	}
+	if st := a.snapshot(); !st.Ready || st.MixedPort != 8000 || live.Load() != 8000 || a.settings.Get().Clash.MixedPort != 8001 {
+		t.Fatalf("lost committed listener: system=%d, state=%+v", live.Load(), st)
 	}
 }
 

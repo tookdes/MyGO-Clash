@@ -107,7 +107,9 @@ type App struct {
 	tunApplying atomic.Int32  // in-flight TUN applies/restarts; tray keeps expected state until 0
 
 	lastSysApplied bool
-	proxyPending   bool // a failed restore must be retried even after saving "off"
+	proxyPending   bool        // a failed restore must be retried even after saving "off"
+	proxyRetry     *time.Timer // pending restoration, under sysproxyMu
+	proxyRetryWait time.Duration
 	lastSysSpec    sysProxySpec
 	setSysProxy    func(sysproxy.Proxy) error // test seam for sysproxy.Set; nil uses sysproxy.Set
 
@@ -656,6 +658,7 @@ func (a *App) releaseSystem() {
 	if done && !a.proxyPending {
 		return
 	}
+	a.stopProxyRetry()
 	a.guard.Stop()
 	if a.proxyLease != nil || a.snapshot().SystemProxy || a.proxyPending {
 		err := a.sysproxySet(sysproxy.Proxy{})
@@ -664,7 +667,10 @@ func (a *App) releaseSystem() {
 			log.Printf("restore the system proxy: %v", err)
 		}
 	}
-	a.pac.Close()
+	// cleanup retries a failed beforeQuit restore before closing the PAC.
+	if !a.proxyPending {
+		a.pac.Close()
+	}
 	// Only the first call owns browser cleanup. Simulations never touch it.
 	if done || a.setSysProxy != nil {
 		return
@@ -691,8 +697,13 @@ func (a *App) clearStaleProxy(st config.Settings) {
 		// a PAC path that might belong to a different client.
 		if err := a.sysproxySet(sysproxy.Proxy{}); err != nil {
 			a.proxyPending = true
+			a.scheduleProxyRetry()
 			a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
 			log.Printf("restore the system proxy: %v", err)
+		} else if a.proxyPending {
+			a.stopProxyRetry()
+			a.proxyPending = false
+			a.updateState(func(s *AppState) { s.SystemProxyError = "" })
 		}
 		return
 	}

@@ -396,6 +396,38 @@ func (a *App) suspendProxyIfOffline() {
 	}
 }
 
+// Only retry a failed restore, never a takeover. Each attempt goes through
+// Lease again so an external edit during the delay wins. The timer identity
+// also retires a callback already waiting on sysproxyMu during a new apply.
+// All restore/retry state is protected by sysproxyMu.
+func (a *App) scheduleProxyRetry() {
+	if a.proxyRetry != nil || a.ctx == nil || a.ctx.Err() != nil || a.isReleased() || (a.proxyLease == nil && a.setSysProxy == nil) {
+		return
+	}
+	a.proxyRetryWait = min(max(time.Second, 2*a.proxyRetryWait), time.Minute)
+	var timer *time.Timer
+	timer = time.AfterFunc(a.proxyRetryWait, func() {
+		a.sysproxyMu.Lock()
+		defer a.sysproxyMu.Unlock()
+		if timer != a.proxyRetry {
+			return
+		}
+		a.proxyRetry = nil
+		if a.proxyPending && a.ctx.Err() == nil && !a.isReleased() {
+			_ = a.disableSystemProxy() // records the error and schedules the next attempt
+		}
+	})
+	a.proxyRetry = timer
+}
+
+func (a *App) stopProxyRetry() {
+	if a.proxyRetry != nil {
+		a.proxyRetry.Stop()
+		a.proxyRetry = nil
+	}
+	a.proxyRetryWait = 0
+}
+
 // Caller holds sysproxyMu. Keep the PAC alive if the OS still points at it.
 func (a *App) disableSystemProxy() error {
 	a.guard.Stop()
@@ -413,6 +445,11 @@ func (a *App) disableSystemProxy() error {
 	}
 	a.lastSysApplied = err == nil
 	a.proxyPending = err != nil
+	if err == nil {
+		a.stopProxyRetry()
+	} else {
+		a.scheduleProxyRetry()
+	}
 	a.updateState(func(s *AppState) {
 		if err == nil {
 			s.SystemProxy = false
@@ -467,10 +504,14 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 	if !sp.Enabled {
 		return a.disableSystemProxy()
 	}
-	if a.core != nil && (a.core.Client() == nil || !a.snapshot().Ready || a.snapshot().MixedPort != st.Clash.MixedPort) {
-		// The proxy goes on once the core runs: until then it would break
-		// every connection.
-		return nil
+	if a.core != nil {
+		s := a.snapshot()
+		if !s.Ready || s.MixedPort <= 0 || a.core.Client() == nil {
+			return nil // don't expose a listener before it is confirmed
+		}
+		// A later preference edit may already have superseded this apply.
+		// Until that edit commits, only the verified port is safe to use.
+		st.Clash.MixedPort = s.MixedPort
 	}
 	// A routine profile reload should not take control back from a different
 	// client. Explicit clicks and an enabled guard are allowed to do so.
@@ -558,6 +599,7 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 		a.lastSysApplied = false
 	}
 	if err == nil {
+		a.stopProxyRetry()
 		a.proxyPending = false
 	} else if a.proxyLease != nil {
 		a.proxyPending = true // a partial write may have a pending rollback
