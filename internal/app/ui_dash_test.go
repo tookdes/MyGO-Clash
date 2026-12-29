@@ -84,8 +84,6 @@ func TestHomeCardsLayoutAndGlideOnResize(t *testing.T) {
 	m.st = config.Defaults()
 	m.st.Theme = "light"
 	m.state.Core.Status = coremgr.StatusStopped
-	m.home.ipFor = m.runtime + 1
-	m.home.sitesTested = true
 	m.home.sites = tools.ConnectivitySites[:6]
 	m.ts = coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}}
 	m.tsPage.edited, m.tsPage.sysMode, m.tsPage.groupsAt = true, "off", m.runtime+1
@@ -157,7 +155,7 @@ func TestHomeSheetNodeKeysGlidesOnResize(t *testing.T) {
 		c.SetTheme(m.pal.Theme)
 		winSize := c.Size()
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-			m.nodeKeys("exit", true, func() string { return "Node-A" }, func() float32 { return winSize.Get().Width })
+			m.nodeKeys("exit", func() string { return "Node-A" }, func() float32 { return winSize.Get().Width })
 		})
 	}, 620, 400)
 	tt.Frame()

@@ -78,12 +78,10 @@ func TestViewsHaveCleanReactivity(t *testing.T) {
 			m.st.Theme = "light"
 			m.st.UI.OnboardingSeen = tc.name != "onboarding"
 			m.state.Core.Status = coremgr.StatusStopped
-			m.home.ipFor = m.runtime + 1
 			m.dash.totalsAt = time.Now()
 			m.ts = coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}}
 			m.up = make([]int64, trafficLen)
 			m.down = make([]int64, trafficLen)
-			m.cty.started = true
 			m.cty.sites = tools.ConnectivitySites
 			m.cty.rounds = map[string][]int{}
 			m.cty.checking = map[string]bool{}

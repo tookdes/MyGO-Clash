@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -80,7 +79,7 @@ func (m *mainUI) connectivityView() {
 	m.ensure()
 	m.ctyInit()
 	s, a := m.cty.ensure(), m.a
-	runningFn := func() bool { return m.stateRead().Core.Status == coremgr.StatusRunning }
+	runningFn := func() bool { return m.stateRead().Ready }
 
 	// Keep lists synced when settings change.
 	ui.Watch(m.ctySettingsKey, func(_, _ string) { m.ctyFollow() })
@@ -115,32 +114,14 @@ func (m *mainUI) connectivityView() {
 		st := m.stateRead()
 		running := st.Core.Status == coremgr.StatusRunning
 		updateExit(homeKey{m.runtime, m.selection, running, m.modeRead()}, homeKey{})
-		m.ctyStart(running)
 	})
 	ui.Watch(func() homeKey {
 		st := m.stateRead()
 		return homeKey{m.runtimeSig.Get(), m.selectionSig.Get(), st.Core.Status == coremgr.StatusRunning, m.modeRead()}
 	}, updateExit)
-	ui.Watch(func() uint64 { return m.stateRead().Core.Session }, func(_, _ uint64) {
-		m.ctyStart(runningFn())
-	})
-
-	busyFn := func() bool {
-		_ = s.sitesVer.Get()
-		_ = s.roundsVerSig.Get()
-		_ = s.unlocksVer.Get()
-		_ = s.ipsVer.Get()
-		return s.sitesBusy || len(s.checking) > 0 || slices.ContainsFunc(exitViews, func(v string) bool { return s.ips[v] != nil && s.ips[v].loading })
-	}
-	m.header(locales.NavConnectivity, func() {
-		m.button("all", locales.UnlockCheckAll, icPlay, "primary").Disabled(func() bool { return busyFn() || !runningFn() }).OnClick(func() {
-			m.loadExitIPs()
-			m.testCtySites()
-			m.checkUnlock(nil)
-		})
-	})
+	m.header(locales.NavConnectivity, nil)
 	ui.ScrollView().Key("cty").TrackScroll(m.keepScroll("cty")).Style(style.Grow(1), style.Gap(14), style.Padding(4, 22, 22)).Children(func() {
-		ui.Show(func() bool { return !runningFn() }, func() {
+		ui.Show(func() bool { return m.stateRead().Core.Status != coremgr.StatusRunning }, func() {
 			m.banner("warning", locales.CommonCoreNotRunning, func() {
 				m.button("start", locales.CoreStart, icRotateCw, "").OnClick(func() {
 					m.run(locales.CommonFailed(), func() error { return Core{a}.Restart(context.Background()) }, nil)
@@ -172,11 +153,109 @@ func (m *mainUI) connectivityView() {
 			})
 		})
 	})
-	m.sitesDialog(runningFn)
+	m.sitesDialog()
 	m.unlockDialog()
 }
 
 // ---- The tiles ----
+
+// A tile opens its details. Only its separate, labelled action can spend
+// traffic. Show the batch size (or the speed test's cost) before the click.
+func (m *mainUI) tileTest(i int, title func() string) {
+	s := m.cty.ensure()
+	busy := func() bool {
+		switch i {
+		case ctyExit:
+			return m.exitLoading()
+		case ctySites:
+			_ = m.ctyRoundsVer()
+			return s.sitesBusy
+		case ctyUnlock:
+			_ = m.ctyUnlocksVer()
+			return len(s.checking) > 0
+		default:
+			_ = m.ctySpeedVer()
+			return s.speedBusy
+		}
+	}
+	count := func() int {
+		switch i {
+		case ctySites:
+			return len(s.selectedSites())
+		case ctyUnlock:
+			_ = m.ctyUnlocksVer()
+			return len(s.unlocks)
+		}
+		return 1
+	}
+	caption := func() string {
+		switch i {
+		case ctySites, ctyUnlock:
+			return fmt.Sprintf("%s %d", locales.RulesTestRun(), count())
+		case ctySpeed:
+			return "100 MB+"
+		}
+		return locales.RulesTestRun()
+	}
+	label := func() string {
+		if i == ctySpeed {
+			return locales.SpeedStart() + " · " + caption()
+		}
+		text := locales.RulesTestRun() + " · " + title()
+		if i != ctyExit {
+			text += fmt.Sprintf(" (%d)", count())
+		}
+		return text
+	}
+	tip := func() string {
+		switch i {
+		case ctySpeed:
+			return locales.SpeedHint()
+		case ctySites:
+			return m.siteScope() + " · " + locales.ConnectivitySitesHint(fmt.Sprint(siteRounds))
+		}
+		return label()
+	}
+	ui.Show(busy, func() {
+		m.iconButton("stop-check", icSquare, func() string {
+			return locales.SpeedStop() + " · " + title()
+		}).Style(style.Background(m.cAccentSoft)).OnClick(func() { s.stopCheck(i) })
+	}, func() {
+		b := m.button("run", caption, icPlay, "").Style(style.Height(26), style.Padding(0, 8), style.Gap(4), style.Background(m.cAccentSoft))
+		b.Label(label).Tooltip(tip).Disabled(func() bool {
+			return !m.stateRead().Ready || count() == 0
+		}).OnClick(func() {
+			if !m.state.Ready || ui.Untrack(busy) {
+				return
+			}
+			m.ctySetView(i)
+			switch i {
+			case ctyExit:
+				m.loadExitIPs()
+			case ctySites:
+				m.testCtySites(ui.Untrack(s.selectedSites))
+			case ctyUnlock:
+				m.checkUnlock(nil)
+			case ctySpeed:
+				m.startSpeed()
+			}
+		})
+	})
+}
+
+func (m *mainUI) exitLoading() bool {
+	_ = m.ctyIpsVer()
+	return m.cty.cancel[ctyExit] != nil || slices.ContainsFunc(exitViews, func(v string) bool { return m.cty.ips[v] != nil && m.cty.ips[v].loading })
+}
+
+func (m *mainUI) siteScope() string {
+	s := m.cty.ensure()
+	cat := s.catSig.Get()
+	if cat == tools.CategoryRegion && s.regionOpenSig.Get() {
+		return m.countryName(tools.RegionCode(s.regionSig.Get()))
+	}
+	return m.catLabel(cat)
+}
 
 func (m *mainUI) ctyTiles() {
 	s := m.cty.ensure()
@@ -188,6 +267,23 @@ func (m *mainUI) ctyTiles() {
 			return 2
 		}
 		return 4
+	}
+	// Keep actions stationary as results arrive, especially in two rows.
+	idle := func(i int) bool {
+		switch i {
+		case ctyExit:
+			_ = m.ctyIpsVer()
+			return len(s.ips) == 0
+		case ctySites:
+			_ = m.ctyRoundsVer()
+			return len(s.rounds) == 0 && !s.sitesBusy
+		case ctyUnlock:
+			_ = m.ctyUnlocksVer()
+			return len(s.results) == 0 && len(s.checking) == 0
+		default:
+			_ = m.ctySpeedVer()
+			return s.speed == nil
+		}
 	}
 	var tilesFlip *gridFlip[int]
 	tile := func(i int, title any, extra func(), body func()) {
@@ -204,8 +300,8 @@ func (m *mainUI) ctyTiles() {
 			return p.Card
 		}, ui.Animation{Duration: 180 * time.Millisecond})
 		t := ui.ButtonBase().Key(i).Style(
-			style.Direction(style.Vertical), style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(150),
-			style.Gap(0), style.Padding(16, 16, 14), style.Radius(tileRadius), style.Align(style.Stretch),
+			style.Direction(style.Vertical), style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(118),
+			style.Gap(0), style.Padding(12, 14), style.Radius(tileRadius), style.Align(style.Stretch),
 			style.Justify(style.Start), style.Overflow(style.Clip), style.Background(bg.Get),
 		).Label(readStrFn(title))
 		if tilesFlip != nil {
@@ -225,16 +321,30 @@ func (m *mainUI) ctyTiles() {
 				if extra != nil {
 					extra()
 				}
+				m.tileTest(i, readStrFn(title))
 			})
-			body()
+			ui.Show(func() bool { return idle(i) && i != ctyUnlock }, func() {
+				ui.Spacer()
+				hint := func() string {
+					switch i {
+					case ctyExit:
+						return strings.Join([]string{locales.ConnectivityGroupDomestic(), locales.ConnectivityGroupGlobal(), "Cloudflare"}, " · ")
+					case ctySites:
+						return fmt.Sprintf("%s · %d × %d", m.siteScope(), len(s.selectedSites()), siteRounds)
+					default:
+						return "Cloudflare · " + locales.UnlockPending()
+					}
+				}
+				ui.Text(hint).Style(style.FontSize(13), style.TextColor(m.cText2), style.SingleLine(true)).Tooltip(hint)
+			}, body)
 		})
 		t.OnClick(func() {
 			m.ctySetView(i)
 		})
 	}
 	big := func(value any, of any) {
-		ui.Row().Style(style.Gap(4), style.Align(style.Baseline), style.Padding(8, 0, 0)).Children(func() {
-			ui.Text(readStrFn(value)).Style(style.FontSize(30), style.FontWeight(700), style.FontFeatures("tnum")).ContentTransition(numRoll)
+		ui.Row().Style(style.Gap(4), style.Align(style.Baseline), style.Padding(3, 0, 0)).Children(func() {
+			ui.Text(readStrFn(value)).Style(style.FontSize(25), style.FontWeight(700), style.FontFeatures("tnum")).ContentTransition(numRoll)
 			if of != nil && of != "" {
 				ui.Text(readStrFn(of)).Style(style.FontSize(15), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.FontFeatures("tnum"))
 			}
@@ -250,213 +360,219 @@ func (m *mainUI) ctyTiles() {
 		)
 		tilesFlip = newGridFlip[int](tilesWrap, grid, 12)
 		grid.Children(func() {
-		// Where the traffic leaves.
-		tile(ctyExit, locales.ConnectivityIp, func() { m.splitBadge() }, func() {
-			ui.DynamicOn(m.ctyIpsVer, func(_ uint64) {
-				home, abroad := s.ips["domestic"], s.ips["global"]
-				switch {
-				case abroad == nil || (abroad.loading && abroad.info == nil):
-					ui.Column().Style(style.Padding(12, 0, 0), style.Gap(8)).Children(func() {
-						m.skeleton(22).Style(style.Width(120))
-						m.skeleton(14).Style(style.Width(150))
-					})
-				case abroad.info == nil:
-					ui.Text(cmp.Or(abroad.err, "—")).Style(style.FontSize(12), style.TextColor(m.cFaint), style.MaxLines(3), style.Padding(12, 0, 0))
-				default:
-					info := abroad.info
-					maskedFn := func() bool { return !m.reveal() }
-					ui.Row().Style(style.Gap(10), style.Align(style.Center), style.Padding(12, 0, 0)).Children(func() {
-						m.flag(info.CountryCode, maskedFn)
-						ui.Text(func() string { return m.ctyMask(cmp.Or(info.Country, "—")) }).ContentTransition(maskRoll(false)).Style(style.FontSize(20), style.FontWeight(700), style.SingleLine(true), style.Shrink(1))
-					})
-					ui.Text(func() string { return m.ctyMask(info.IP) }).ContentTransition(maskRoll(false)).Style(style.FontSize(12.5), style.Font("ui-monospace"), style.TextColor(m.cText2), style.SingleLine(true), style.Padding(6, 0, 0))
-				}
-				ui.Spacer()
-				if home != nil && home.info != nil {
-					maskedFn := func() bool { return !m.reveal() }
-					ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-						m.flagMasked(home.info.CountryCode, maskedFn)
-						ui.Text(func() string {
-							return locales.ConnectivityGroupDomestic() + " " + m.ctyMask(cmp.Or(home.info.ISP, home.info.Country))
-						}).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Shrink(1))
-					})
-				}
-			})
-		})
-		// How many sites open, with every round as a cell.
-		tile(ctySites, locales.ConnectivitySites, func() { m.siteVerdict() }, func() {
-			big(func() string {
-				_ = m.ctyRoundsVer()
-				_ = m.ctySitesVer()
-				d := m.derived()
-				if d.done > 0 {
-					return fmt.Sprint(d.ok)
-				}
-				return "—"
-			}, func() string {
-				_ = m.ctySitesVer()
-				return fmt.Sprintf("/%d", len(s.sites))
-			})
-			ui.Spacer()
-			m.siteMosaic()
-		})
-		// Which services work.
-		unlockCountsSnapshot := func() (yes, part, no, checked, total int, busy bool) {
-			total = len(s.unlocks)
-			busy = len(s.checking) > 0
-			for _, u := range s.unlocks {
-				r, has := s.results[u.ID]
-				if !has || s.checking[u.ID] {
-					continue
-				}
-				checked++
-				switch r.Status {
-				case "yes":
-					yes++
-				case "partial":
-					part++
-				case "no":
-					no++
-				}
-			}
-			return
-		}
-		unlockCounts := func() (yes, part, no, checked, total int, busy bool) {
-			_ = m.ctyUnlocksVer()
-			return unlockCountsSnapshot()
-		}
-		tile(ctyUnlock, locales.ConnectivityUnlock, func() {
-			ui.DynamicOn(m.ctyUnlocksVer, func(_ uint64) {
-				_, part, no, _, _, busy := unlockCountsSnapshot()
-				if busy {
-					ui.Spinner()
-					return
-				}
-				if no > 0 {
-					ui.Textf("✕ %d", no).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Danger))
-				}
-				if part > 0 {
-					ui.Textf("◐ %d", part).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Warning))
-				}
-			})
-		}, func() {
-			big(func() string {
-				yes, part, _, checked, _, _ := unlockCounts()
-				if checked > 0 {
-					return fmt.Sprint(yes + part)
-				}
-				return "—"
-			}, func() string {
-				_, _, _, _, total, _ := unlockCounts()
-				return fmt.Sprintf("/%d", total)
-			})
-			ui.Spacer()
-			// The logos share the tile's width, 16 to 20 points each; those
-			// that do not fit are counted at the end.
-			row := ui.Row().Key("logos").Style(style.Gap(6), style.Align(style.Center))
-			rowSize := row.Size()
-			row.Children(func() {
-				ui.Dynamic(func() {
-					_ = m.ctyUnlocksVer()
-					w := rowSize.Get().Width
-					size, shown := float32(20), len(s.unlocks)
-					if n := float32(len(s.unlocks)); w > 0 && n > 0 {
-						size = min(20, max(16, (w-6*(n-1))/n))
-						if fit := int((w + 6) / (size + 6)); fit < len(s.unlocks) {
-							shown = max(1, fit-1)
-						}
-					}
-					for i, u := range s.unlocks {
-						u := u
-						if i == shown {
-							ui.Textf("+%d", len(s.unlocks)-shown).Key("more").Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.FontFeatures("tnum"), style.SingleLine(true))
-							break
-						}
-						stateFn := func() string {
-							_ = m.ctyUnlocksVer()
-							if s.checking[u.ID] {
-								return "checking"
-							}
-							if r, has := s.results[u.ID]; has {
-								return r.Status
-							}
-							return "pending"
-						}
-						box := ui.Box().Key(u.ID).Style(style.Width(size), style.Height(size), style.NoShrink(true)).Tooltip(func() string {
-							return u.Name + " · " + m.T("unlock."+stateFn())
+			// Where the traffic leaves.
+			tile(ctyExit, locales.ConnectivityIp, func() { m.splitBadge() }, func() {
+				ui.DynamicOn(m.ctyIpsVer, func(_ uint64) {
+					home, abroad := s.ips["domestic"], s.ips["global"]
+					switch {
+					case abroad == nil:
+						big("—", nil)
+					case abroad.loading && abroad.info == nil:
+						ui.Column().Style(style.Padding(12, 0, 0), style.Gap(8)).Children(func() {
+							m.skeleton(22).Style(style.Width(120))
+							m.skeleton(14).Style(style.Width(150))
 						})
-						box.Children(func() {
-							ui.Box().Style(style.Width(size), style.Height(size), style.Opacity(func() float32 {
-								st := stateFn()
-								if st == "no" || st == "failed" {
-									return 0.35
-								}
-								return 1
-							})).Children(func() { m.logo(cmp.Or(u.Site, u.ID), u.Name, size) })
-							dotCol := ui.AnimateColorTo(func() style.Color {
-								p := m.palette()
-								switch stateFn() {
-								case "yes":
-									return p.Success
-								case "partial":
-									return p.Warning
-								case "no":
-									return p.Danger
-								}
-								return p.BorderStrong
-							}, ui.Animation{Duration: 200 * time.Millisecond})
-							pulse := pulseWhen(func() bool { return stateFn() == "checking" })
-							ui.Box().Style(
-								style.Position(style.Absolute), style.Right(-2), style.Bottom(-2), style.Width(8), style.Height(8),
-								style.Radius(4), style.BorderWidth(2), style.BorderColor(m.cCard),
-								style.Background(dotCol.Get),
-								style.Opacity(func() float32 {
-									if stateFn() == "checking" {
-										return 1 - 0.55*pulse.Get()
-									}
-									return 1
-								}),
-							)
+					case abroad.info == nil:
+						ui.Text(cmp.Or(abroad.err, "—")).Style(style.FontSize(12), style.TextColor(m.cFaint), style.MaxLines(3), style.Padding(12, 0, 0))
+					default:
+						info := abroad.info
+						maskedFn := func() bool { return !m.reveal() }
+						ui.Row().Style(style.Gap(10), style.Align(style.Center), style.Padding(5, 0, 0)).Children(func() {
+							m.flag(info.CountryCode, maskedFn)
+							ui.Text(func() string { return m.ctyMask(cmp.Or(info.Country, "—")) }).ContentTransition(maskRoll(false)).Style(style.FontSize(20), style.FontWeight(700), style.SingleLine(true), style.Shrink(1))
+						})
+						ui.Text(func() string { return m.ctyMask(info.IP) }).ContentTransition(maskRoll(false)).Style(style.FontSize(12.5), style.Font("ui-monospace"), style.TextColor(m.cText2), style.SingleLine(true), style.Padding(2, 0, 0))
+					}
+					ui.Spacer()
+					if home != nil && home.info != nil {
+						maskedFn := func() bool { return !m.reveal() }
+						ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+							m.flagMasked(home.info.CountryCode, maskedFn)
+							ui.Text(func() string {
+								return locales.ConnectivityGroupDomestic() + " " + m.ctyMask(cmp.Or(home.info.ISP, home.info.Country))
+							}).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Shrink(1))
 						})
 					}
 				})
 			})
-		})
-		// The speed, from the last test.
-		tile(ctySpeed, locales.SpeedTitle, func() {
-			ui.Show(func() bool {
-				_ = m.ctySpeedVer()
-				return s.speedBusy
-			}, func() {
-				ui.Spinner()
+			// How many sites open, with every round as a cell.
+			tile(ctySites, locales.ConnectivitySites, func() { m.siteVerdict() }, func() {
+				big(func() string {
+					_ = m.ctyRoundsVer()
+					_ = m.ctySitesVer()
+					d := m.derived()
+					if d.done > 0 {
+						return fmt.Sprint(d.ok)
+					}
+					return "—"
+				}, func() string {
+					_ = m.ctySitesVer()
+					_ = m.ctyRoundsVer()
+					if n := m.derived().done; n > 0 {
+						return fmt.Sprintf("/%d", n)
+					}
+					return ""
+				})
+				ui.Spacer()
+				m.siteMosaic()
 			})
-		}, func() {
-			vals := func() (down, up, lat string) {
-				_ = m.ctySpeedVer()
-				down, up, lat = "—", "—", "—"
-				if r := s.speed; r != nil && r.Error == "" {
-					if r.Download > 0 {
-						down = mbps(r.Download)
+			// Which services work.
+			unlockCountsSnapshot := func() (yes, part, no, checked int, busy bool) {
+				busy = len(s.checking) > 0
+				for _, u := range s.unlocks {
+					r, has := s.results[u.ID]
+					if !has || s.checking[u.ID] {
+						continue
 					}
-					if r.Upload > 0 {
-						up = mbps(r.Upload)
-					}
-					if r.Latency > 0 {
-						lat = fmt.Sprintf("%.0f", r.Latency)
+					checked++
+					switch r.Status {
+					case "yes":
+						yes++
+					case "partial":
+						part++
+					case "no":
+						no++
 					}
 				}
 				return
 			}
-			big(func() string { d, _, _ := vals(); return d }, "Mbps")
-			ui.Spacer()
-			ui.Row().Style(style.Gap(14), style.Align(style.Center)).Children(func() {
-				ui.Row().Style(style.Gap(3), style.Align(style.Center)).Children(func() {
-					ui.Icon(icArrowUp).Style(style.FontSize(12), style.TextColor(m.cAccent2))
-					ui.Text(func() string { _, u, _ := vals(); return u }).Style(style.FontSize(12.5), style.FontWeight(600), style.TextColor(m.cText2), style.FontFeatures("tnum")).ContentTransition(numRoll)
+			unlockCounts := func() (yes, part, no, checked int, busy bool) {
+				_ = m.ctyUnlocksVer()
+				return unlockCountsSnapshot()
+			}
+			tile(ctyUnlock, locales.ConnectivityUnlock, func() {
+				ui.DynamicOn(m.ctyUnlocksVer, func(_ uint64) {
+					_, part, no, _, busy := unlockCountsSnapshot()
+					if busy {
+						return
+					}
+					if no > 0 {
+						ui.Textf("✕ %d", no).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Danger))
+					}
+					if part > 0 {
+						ui.Textf("◐ %d", part).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Warning))
+					}
 				})
-				ui.Text(func() string { _, _, l := vals(); return l + " ms" }).Style(style.FontSize(12.5), style.TextColor(style.Palette.TextMuted), style.FontFeatures("tnum")).ContentTransition(numRoll)
+			}, func() {
+				ui.Show(func() bool { return !idle(ctyUnlock) }, func() {
+					big(func() string {
+						yes, part, _, checked, _ := unlockCounts()
+						if checked > 0 {
+							return fmt.Sprint(yes + part)
+						}
+						return "—"
+					}, func() string {
+						_, _, _, checked, _ := unlockCounts()
+						if checked == 0 {
+							return ""
+						}
+						return fmt.Sprintf("/%d", checked)
+					})
+				})
+				ui.Spacer()
+				// The logos share the tile's width, 16 to 20 points each; those
+				// that do not fit are counted at the end.
+				row := ui.Row().Key("logos").Style(style.Gap(6), style.Align(style.Center))
+				rowSize := row.Size()
+				row.Children(func() {
+					ui.Dynamic(func() {
+						_ = m.ctyUnlocksVer()
+						w := rowSize.Get().Width
+						size, shown := float32(20), len(s.unlocks)
+						if n := float32(len(s.unlocks)); w > 0 && n > 0 {
+							size = min(20, max(16, (w-6*(n-1))/n))
+							if fit := int((w + 6) / (size + 6)); fit < len(s.unlocks) {
+								shown = max(1, fit-1)
+							}
+						}
+						for i, u := range s.unlocks {
+							u := u
+							if i == shown {
+								ui.Textf("+%d", len(s.unlocks)-shown).Key("more").Style(style.FontSize(11.5), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.FontFeatures("tnum"), style.SingleLine(true))
+								break
+							}
+							stateFn := func() string {
+								_ = m.ctyUnlocksVer()
+								if s.checking[u.ID] {
+									return "checking"
+								}
+								if r, has := s.results[u.ID]; has {
+									return r.Status
+								}
+								return "pending"
+							}
+							box := ui.Box().Key(u.ID).Style(style.Width(size), style.Height(size), style.NoShrink(true)).Tooltip(func() string {
+								return u.Name + " · " + m.T("unlock."+stateFn())
+							})
+							box.Children(func() {
+								ui.Box().Style(style.Width(size), style.Height(size), style.Opacity(func() float32 {
+									st := stateFn()
+									if st == "no" || st == "failed" {
+										return 0.35
+									}
+									return 1
+								})).Children(func() { m.logo(cmp.Or(u.Site, u.ID), u.Name, size) })
+								dotCol := ui.AnimateColorTo(func() style.Color {
+									p := m.palette()
+									switch stateFn() {
+									case "yes":
+										return p.Success
+									case "partial":
+										return p.Warning
+									case "no":
+										return p.Danger
+									}
+									return p.BorderStrong
+								}, ui.Animation{Duration: 200 * time.Millisecond})
+								pulse := pulseWhen(func() bool { return stateFn() == "checking" })
+								ui.Box().Style(
+									style.Position(style.Absolute), style.Right(-2), style.Bottom(-2), style.Width(8), style.Height(8),
+									style.Radius(4), style.BorderWidth(2), style.BorderColor(m.cCard),
+									style.Background(dotCol.Get),
+									style.Opacity(func() float32 {
+										if stateFn() == "checking" {
+											return 1 - 0.55*pulse.Get()
+										}
+										return 1
+									}),
+								)
+							})
+						}
+					})
+				})
 			})
-		})
+			// The speed, from the last test.
+			tile(ctySpeed, locales.SpeedTitle, func() {
+				ui.Show(func() bool { return s.speedError() != "" }, func() {
+					ui.Icon(icHelpCircle).Style(style.FontSize(15), style.TextColor(style.Palette.Warning)).Tooltip(s.speedError)
+				})
+			}, func() {
+				vals := func() (down, up, lat string) {
+					_ = m.ctySpeedVer()
+					down, up, lat = "—", "—", "—"
+					if r := s.speed; r != nil {
+						if r.Download > 0 {
+							down = mbps(r.Download)
+						}
+						if r.Upload > 0 {
+							up = mbps(r.Upload)
+						}
+						if r.Latency > 0 {
+							lat = fmt.Sprintf("%.0f", r.Latency)
+						}
+					}
+					return
+				}
+				big(func() string { d, _, _ := vals(); return d }, "Mbps")
+				ui.Spacer()
+				ui.Row().Style(style.Gap(14), style.Align(style.Center)).Children(func() {
+					ui.Row().Style(style.Gap(3), style.Align(style.Center)).Children(func() {
+						ui.Icon(icArrowUp).Style(style.FontSize(12), style.TextColor(m.cAccent2))
+						ui.Text(func() string { _, u, _ := vals(); return u }).Style(style.FontSize(12.5), style.FontWeight(600), style.TextColor(m.cText2), style.FontFeatures("tnum")).ContentTransition(numRoll)
+					})
+					ui.Text(func() string { _, _, l := vals(); return l + " ms" }).Style(style.FontSize(12.5), style.TextColor(style.Palette.TextMuted), style.FontFeatures("tnum")).ContentTransition(numRoll)
+				})
+			})
 		})
 	})
 	type tilesSnap struct {
@@ -537,13 +653,11 @@ func (m *mainUI) siteVerdict() {
 	})
 }
 
-// siteMosaic is every site's every round as a small cell, lit as the
-// round lands, as the bars of the sites below are; with more sites than
-// would fit so, every site is one cell, lit as its first round lands, in
-// the color of its best.
+// Only draw measured or pending sites. A single check should not paint
+// hundreds of unrequested sites as if they were still in the queue.
 func (m *mainUI) siteMosaic() {
 	s := m.cty.ensure()
-	const height = 56
+	const height = 28
 	layoutFor := func(w float32, n int) (cell, gap float32, perRow int, rounds bool) {
 		if w <= 0 {
 			w = 200
@@ -570,7 +684,8 @@ func (m *mainUI) siteMosaic() {
 		return 2, 1, 1, false
 	}
 	tipAt := func(x, y, w float32) string {
-		n := len(s.sites)
+		sites := m.derived().measured
+		n := len(sites)
 		if n == 0 {
 			return ""
 		}
@@ -580,14 +695,14 @@ func (m *mainUI) siteMosaic() {
 			rowH := float32(siteRounds)*cell + float32(siteRounds-1)*gap + gap*1.5
 			col, row := int(x/(colW+gap*1.5)), int(y/rowH)
 			if i := row*perRow + col; col < perRow && i >= 0 && i < n {
-				return s.sites[i].Name
+				return sites[i].Name
 			}
 			return ""
 		}
 		colW := (w - float32(perRow-1)*gap) / float32(perRow)
 		col, row := int(x/(colW+gap)), int(y/(cell+gap))
 		if i := row*perRow + col; col < perRow && i >= 0 && i < n {
-			return s.sites[i].Name
+			return sites[i].Name
 		}
 		return ""
 	}
@@ -610,7 +725,8 @@ func (m *mainUI) siteMosaic() {
 		wrap.Repaint()
 	})
 	wrap.Draw(func(pt *ui.Painter, r ui.Rect) {
-		n := len(s.sites)
+		sites := m.derived().measured
+		n := len(sites)
 		if n == 0 {
 			return
 		}
@@ -647,7 +763,7 @@ func (m *mainUI) siteMosaic() {
 		}
 		if !rounds {
 			colW := (r.W - float32(perRow-1)*gap) / float32(perRow)
-			for i, st := range s.sites {
+			for i, st := range sites {
 				x, y := float32(i%perRow)*(colW+gap), float32(i/perRow)*(cell+gap)
 				rs := s.rounds[st.ID]
 				col, wait := p.Surface3, false
@@ -657,7 +773,7 @@ func (m *mainUI) siteMosaic() {
 				case best == 0:
 					col = p.Danger.Alpha(0.45)
 				default:
-					wait = s.sitesBusy
+					wait = s.siteTargets[st.ID]
 				}
 				var at time.Time
 				if len(rs) > 0 {
@@ -670,7 +786,7 @@ func (m *mainUI) siteMosaic() {
 		} else {
 			colW := (r.W - float32(perRow-1)*gap*1.5) / float32(perRow)
 			rowH := float32(siteRounds)*cell + float32(siteRounds-1)*gap + gap*1.5
-			for i, st := range s.sites {
+			for i, st := range sites {
 				x, y0 := float32(i%perRow)*(colW+gap*1.5), float32(i/perRow)*rowH
 				rs := s.rounds[st.ID]
 				l := s.landed[st.ID]
@@ -681,7 +797,7 @@ func (m *mainUI) siteMosaic() {
 						col = siteColorOf(p, rs[k])
 					case k < len(rs):
 						col = p.Danger.Alpha(0.45)
-					case s.sitesBusy && k == len(rs):
+					case s.siteTargets[st.ID] && k == len(rs):
 						col, from, wait = p.BorderStrong, p.BorderStrong, true
 					}
 					var at time.Time
@@ -703,7 +819,7 @@ func (m *mainUI) siteMosaic() {
 // siteBars are a site's rounds as bars, on one scale for every site: a
 // bar grows from its floor as its round lands and sinks back as the sites
 // are tested again.
-func (m *mainUI) siteBars(r any, slowest any, h float32) []ui.Element {
+func (m *mainUI) siteBars(id string, r any, slowest any, h float32) []ui.Element {
 	s := m.cty.ensure()
 	roundsFn := func() []int {
 		_ = m.ctyRoundsVer()
@@ -736,7 +852,7 @@ func (m *mainUI) siteBars(r any, slowest any, h float32) []ui.Element {
 					col = p.Danger.Alpha(0.45)
 					landed = true
 					tip = locales.ConnectivityRound(fmt.Sprint(k+1), locales.ConnectivityUnreachable())
-				case s.sitesBusy && k == len(rs):
+				case s.siteTargets[id] && k == len(rs):
 					col = p.BorderStrong
 					waiting = true
 				}
@@ -750,7 +866,7 @@ func (m *mainUI) siteBars(r any, slowest any, h float32) []ui.Element {
 				if !landed {
 					return 0
 				}
-				return s.sitesRun<<8 | uint64(k+1)
+				return uint64(k + 1)
 			}, func(run, _ uint64) {
 				if run != 0 {
 					grow.Jump(0)
@@ -789,7 +905,7 @@ func (m *mainUI) siteBars(r any, slowest any, h float32) []ui.Element {
 }
 
 // siteDelay is a site's fastest round, in the site's colors.
-func (m *mainUI) siteDelay(r any) {
+func (m *mainUI) siteDelay(id string, r any) {
 	s := m.cty.ensure()
 	roundsFn := func() []int {
 		_ = m.ctyRoundsVer()
@@ -799,7 +915,7 @@ func (m *mainUI) siteDelay(r any) {
 	stateFn := func() string {
 		best := bestFn()
 		switch {
-		case s.sitesBusy && best < 0:
+		case s.siteTargets[id] && best < 0:
 			return "busy"
 		case best == 0:
 			return "bad"
@@ -853,6 +969,7 @@ type siteTallies struct {
 	favorite        *siteTally
 	slowest, median int
 	// done sites have a round, ok of them one that opened.
+	measured []*tools.Site // samples or outstanding work, in catalog order
 	done, ok int
 }
 
@@ -864,8 +981,12 @@ func (m *mainUI) tallySites() siteTallies {
 	tl := siteTallies{byCat: map[string]*siteTally{}, byRegion: map[string]*siteTally{}, favorite: &siteTally{}, slowest: 1}
 	favorites := favoriteSet(s.favoriteOrder)
 	var times []int
-	for _, st := range s.sites {
+	for i := range s.sites {
+		st := s.sites[i]
 		r := s.rounds[st.ID]
+		if len(r) > 0 || s.siteTargets[st.ID] {
+			tl.measured = append(tl.measured, &s.sites[i])
+		}
 		best := bestRound(r)
 		count := func(m map[string]*siteTally, key string) {
 			t := m[key]
@@ -877,7 +998,7 @@ func (m *mainUI) tallySites() siteTallies {
 			if best == 0 {
 				t.failed++
 			}
-			if s.sitesBusy && len(r) < siteRounds {
+			if s.siteTargets[st.ID] && len(r) < siteRounds {
 				t.pending++
 			}
 		}
@@ -887,7 +1008,7 @@ func (m *mainUI) tallySites() siteTallies {
 			if best == 0 {
 				tl.favorite.failed++
 			}
-			if s.sitesBusy && len(r) < siteRounds {
+			if s.siteTargets[st.ID] && len(r) < siteRounds {
 				tl.favorite.pending++
 			}
 		}
@@ -1058,9 +1179,6 @@ func (m *mainUI) sitesDetail(running any) {
 		s.catSig.Set(s.cat)
 		s.regionOpenSig.Set(s.regionOpen)
 		s.regionSig.Set(s.region)
-		if s.queue != nil {
-			s.queue.prefer(s.cat, s.region)
-		}
 	}
 	inRegionFn := func() bool { return s.catSig.Get() == tools.CategoryRegion }
 	regionExpandedFn := func() bool { return inRegionFn() && s.regionOpenSig.Get() }
@@ -1153,9 +1271,6 @@ func (m *mainUI) sitesDetail(running any) {
 			}
 			s.catSig.Set(s.cat)
 			s.regionOpenSig.Set(s.regionOpen)
-			if s.queue != nil {
-				s.queue.prefer(s.cat, s.region)
-			}
 		}
 		// The countries' rows stand in slots, each gliding to its own on a
 		// spring. A row dragged (as soon as it moves, or once held) lifts
@@ -1403,23 +1518,7 @@ func (m *mainUI) sitesDetail(running any) {
 			reg := s.regionSig.Peek()
 			regOpen := s.regionOpenSig.Peek()
 			regExp := cat == tools.CategoryRegion && regOpen
-			if cat == tools.CategoryGeneral {
-				byID := map[string]tools.Site{}
-				for _, st := range s.sites {
-					byID[st.ID] = st
-				}
-				for _, id := range s.favoriteOrder {
-					if st, ok := byID[id]; ok {
-						of = append(of, st)
-					}
-				}
-			} else {
-				for _, st := range s.sites {
-					if tools.SiteCategory(st) == cat && (!regExp || tools.SiteRegion(st) == reg) {
-						of = append(of, st)
-					}
-				}
-			}
+			of = s.categorySites(cat, reg, regExp)
 			view = cat
 			title = m.catLabel(cat)
 			if regExp {
@@ -1480,19 +1579,21 @@ func (m *mainUI) sitesDetail(running any) {
 					s.tabSig.Set(0)
 					s.custErrSig.Set("")
 				})
-				m.spinButton("retest", icRefreshCw, locales.CommonRetest, func() bool {
-					_ = m.ctySitesVer()
-					_ = m.ctyRoundsVer()
-					return s.sitesBusy
-				}).Disabled(func() bool { return !runningFn() }).OnClick(func() {
-					m.testCtySites()
+				ui.Show(func() bool { _ = m.ctyRoundsVer(); return s.sitesBusy }, func() {
+					m.button("stop-sites", locales.SpeedStop, icSquare, "").OnClick(func() { s.stopCheck(ctySites) })
+				}, func() {
+					m.button("test-category", func() string {
+						return locales.RulesTestRun() + " · " + locales.ConnectivityImportCount(fmt.Sprint(len(s.selectedSites())))
+					}, icPlay, "primary").Tooltip(func() string { return locales.ConnectivitySitesHint(fmt.Sprint(siteRounds)) }).Disabled(func() bool {
+						return !runningFn() || len(s.selectedSites()) == 0
+					}).OnClick(func() { m.testCtySites(ui.Untrack(s.selectedSites)) })
 				})
 			})
 			ui.DynamicOn(viewKeyFn, func(vk string) {
 				of, view, _ := viewSitesSnapshot()
 				ui.Column().Key("cat-" + view).Style(revealIn).Children(func() {
 					card := func(st tools.Site, box ui.Element) {
-						m.siteCard(st, func() int { return derivedFn().slowest }, box)
+						m.siteCard(st, func() int { return derivedFn().slowest }, box, runningFn)
 					}
 					switch vk {
 					case "general#empty":
@@ -1549,11 +1650,16 @@ func (m *mainUI) unlockDetail(running any) {
 			s.unlockMgr = true
 			s.unlockMgrSig.Set(true)
 		})
-		m.spinButton("check", icRefreshCw, locales.UnlockCheckAll, func() bool {
-			_ = m.ctyUnlocksVer()
-			return len(s.checking) > 0
-		}).Disabled(func() bool { return !runningFn() }).OnClick(func() {
-			m.checkUnlock(nil)
+		ui.Show(func() bool { _ = m.ctyUnlocksVer(); return len(s.checking) > 0 }, func() {
+			m.button("stop-unlock", locales.SpeedStop, icSquare, "").OnClick(func() { s.stopCheck(ctyUnlock) })
+		}, func() {
+			m.button("check", func() string {
+				_ = m.ctyUnlocksVer()
+				return fmt.Sprintf("%s · %s (%d)", locales.RulesTestRun(), locales.ConnectivityUnlock(), len(s.unlocks))
+			}, icPlay, "primary").Disabled(func() bool {
+				_ = m.ctyUnlocksVer()
+				return !runningFn() || len(s.unlocks) == 0
+			}).OnClick(func() { m.checkUnlock(nil) })
 		})
 	})
 	unlockListKey := func() string {
@@ -1684,8 +1790,8 @@ func (m *mainUI) unlockDetail(running any) {
 						})
 						showOp := ui.AnimateTo(func() float32 { return b2f(hot.Get()) }, ui.Animation{Duration: 120 * time.Millisecond})
 						retest := m.iconButton("retest", icRefreshCw, locales.CommonRetest).Disabled(func() bool {
-							st, _, _ := infoFn()
-							return st == "checking" || !runningFn()
+							_ = m.ctyUnlocksVer()
+							return len(s.checking) > 0 || !runningFn()
 						}).Style(style.Opacity(showOp.Get))
 						retest.OnClick(func() {
 							m.checkUnlock([]string{it.ID})
@@ -1716,12 +1822,12 @@ func (m *mainUI) exitDetail(running any) {
 	runningFn := func() bool { return readBool(running) }
 	ui.Row().Style(style.Gap(8), style.Align(style.Center), style.MinHeight(30)).Children(func() {
 		ui.Spacer()
-		loadingFn := func() bool {
-			_ = m.ctyIpsVer()
-			return slices.ContainsFunc(exitViews, func(v string) bool { return s.ips[v] != nil && s.ips[v].loading })
-		}
-		m.spinButton("reload", icRefreshCw, locales.CommonRefresh, loadingFn).Disabled(func() bool { return !runningFn() }).OnClick(func() {
-			m.loadExitIPs()
+		ui.Show(m.exitLoading, func() {
+			m.button("stop-ip", locales.SpeedStop, icSquare, "").OnClick(func() { s.stopCheck(ctyExit) })
+		}, func() {
+			m.button("reload", func() string {
+				return locales.RulesTestRun() + " · " + locales.ConnectivityIp()
+			}, icPlay, "primary").Disabled(func() bool { return !runningFn() }).OnClick(m.loadExitIPs)
 		})
 	})
 	info := func(v string) *tools.IPInfo {
@@ -1807,7 +1913,9 @@ func (m *mainUI) exitDetail(running any) {
 					in := info(v)
 					abroad := info("global")
 					switch {
-					case e == nil || (e.loading && in == nil):
+					case e == nil:
+						return "err:"
+					case e.loading && in == nil:
 						return "loading"
 					case in == nil:
 						return "err:" + cmp.Or(e.err, "—")
@@ -1856,48 +1964,45 @@ func (m *mainUI) exitDetail(running any) {
 
 func (m *mainUI) startSpeed() {
 	s, a := m.cty.ensure(), m.a
-	p := a.probe()
-	if p == nil {
+	if s.speedBusy {
+		return
+	}
+	p, win := a.probe(), m.window()
+	if p == nil || win == nil {
 		m.notice(Notice{Level: "error", Message: locales.SpeedFailed(), Detail: tr(a, "noRuntime")})
 		return
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, 45*time.Second)
-	s.speedBusy, s.speedStop = true, cancel
-	s.bumpSpeed()
-	via, win := s.exit, m.window()
-	last := time.Time{}
+	run := s.beginSpeed(cancel)
+	via := s.exit
 	go func() {
 		defer cancel()
-		tools.SpeedTest(ctx, p.proxy, func(sm tools.SpeedSample) {
-			if p.ctx.Err() != nil {
-				return
-			}
-			// Every sample would be a lot of frames; a few a second do.
-			if sm.Phase != "done" && time.Since(last) < 100*time.Millisecond && sm.Progress < 1 {
+		var last time.Time
+		final := tools.SpeedTest(ctx, p.proxy, func(sm tools.SpeedSample) {
+			if ctx.Err() != nil || sm.Phase == "done" || (time.Since(last) < 100*time.Millisecond && sm.Progress < 1) {
 				return
 			}
 			last = time.Now()
-			r := &speedResult{sm, time.Now(), via}
-			if sm.Phase == "done" {
-				a.saveUICache(func(c *uiCache) { c.Speed = r })
-			}
 			win.Update(func() {
-				if p.ctx.Err() != nil {
-					return
+				if s.speedRun == run && p.ctx.Err() == nil {
+					s.speed = &speedResult{sm, time.Time{}, via}
+					s.bumpSpeed()
 				}
-				s.speed = r
-				s.bumpSpeed()
 			})
 		})
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			m.notice(Notice{Level: "error", Message: locales.SpeedFailed(), Detail: ctx.Err().Error()})
-		}
+		err := ctx.Err()
 		win.Update(func() {
-			if p.ctx.Err() != nil {
+			if p.ctx.Err() != nil || s.speedRun != run {
 				return
 			}
-			s.speedBusy, s.speedStop = false, nil
-			s.bumpSpeed()
+			r := s.finishSpeed(run, final, via, err)
+			if r != nil {
+				go a.saveUICache(func(c *uiCache) {
+					if c.Speed == nil || !c.Speed.At.After(r.At) {
+						c.Speed = r
+					}
+				})
+			}
 		})
 	}()
 }
@@ -1913,13 +2018,7 @@ func (m *mainUI) speedDetail(running any) {
 		return "done"
 	}
 	ui.Row().Style(style.Gap(8), style.Align(style.Center), style.MinHeight(30)).Children(func() {
-		errFn := func() string {
-			_ = m.ctySpeedVer()
-			if s.speed != nil {
-				return s.speed.Error
-			}
-			return ""
-		}
+		errFn := s.speedError
 		partsFn := func() string {
 			_ = m.ctySpeedVer()
 			r := s.speed
@@ -1927,8 +2026,11 @@ func (m *mainUI) speedDetail(running any) {
 			switch {
 			case r == nil:
 				parts = append(parts, locales.SpeedHint())
-			case r.Error != "":
 			default:
+				if s.speedBusy {
+					phase := map[string]string{"latency": locales.SpeedLatency(), "download": locales.CommonDownload(), "upload": locales.CommonUpload()}
+					parts = append(parts, fmt.Sprintf("%s %.0f%%", phase[r.Phase], 100*r.Progress))
+				}
 				if r.Via != "" {
 					parts = append(parts, locales.UnlockVia(r.Via))
 				}
@@ -1944,20 +2046,15 @@ func (m *mainUI) speedDetail(running any) {
 			}
 			return strings.Join(parts, " · ")
 		}
+		ui.Text(partsFn).Style(style.FontSize(12), style.TextColor(m.cFaint), style.SingleLine(true), style.Grow(1)).Tooltip(partsFn)
 		ui.Show(func() bool { return errFn() != "" }, func() {
-			ui.Text(errFn).Style(style.FontSize(12), style.TextColor(style.Palette.Danger), style.SingleLine(true), style.Grow(1)).Tooltip(errFn)
-		}, func() {
-			ui.Text(partsFn).Style(style.FontSize(12), style.TextColor(m.cFaint), style.SingleLine(true), style.Grow(1))
+			ui.Text(errFn).Style(style.FontSize(12), style.TextColor(style.Palette.Danger), style.SingleLine(true), style.Shrink(1)).Tooltip(errFn)
 		})
 		ui.Show(func() bool {
 			_ = m.ctySpeedVer()
 			return s.speedBusy
 		}, func() {
-			m.button("stop", locales.SpeedStop, icSquare, "").OnClick(func() {
-				if s.speedStop != nil {
-					s.speedStop()
-				}
-			})
+			m.button("stop", locales.SpeedStop, icSquare, "").OnClick(s.stopSpeed)
 		}, func() {
 			labelFn := func() string {
 				_ = m.ctySpeedVer()
@@ -1966,7 +2063,7 @@ func (m *mainUI) speedDetail(running any) {
 				}
 				return locales.SpeedStart()
 			}
-			m.button("start", labelFn, icGauge, "").Disabled(func() bool { return !runningFn() }).OnClick(func() {
+			m.button("start", labelFn, icGauge, "primary").Tooltip(locales.SpeedHint).Disabled(func() bool { return !runningFn() }).OnClick(func() {
 				m.startSpeed()
 			})
 		})
@@ -2008,8 +2105,7 @@ func (m *mainUI) speedDetail(running any) {
 	}
 	ui.Row().Style(style.Gap(12)).Children(func() {
 		metric("latency", locales.SpeedLatency, nil, "ms", func() (string, string, float64) {
-			phase := phaseFn()
-			_ = phase
+			_ = m.ctySpeedVer()
 			r := s.speed
 			lat, jitter, prog := "—", " ", 0.0
 			if r != nil {

@@ -343,6 +343,7 @@ func (m *mainUI) detach() {
 		m.stopStreams()
 		m.stopStreams = nil
 	}
+	m.cty.stopChecks()
 	m.logs.release()
 	m.connPage.release()
 	m.syncPg.release()
@@ -617,6 +618,16 @@ func (m *mainUI) goTo(page, tab string) {
 	pl, sub := placeOf(page)
 	if pl == "" {
 		return
+	}
+	if pl == "connectivity" {
+		switch tab {
+		case "ip":
+			m.ctySetView(ctyExit)
+		case "sites":
+			m.ctySetView(ctySites)
+		case "unlock":
+			m.ctySetView(ctyUnlock)
+		}
 	}
 	m.show(pl, sub, "", false)
 	if pl == "settings" && tab != "" {

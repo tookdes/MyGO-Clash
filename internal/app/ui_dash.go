@@ -19,20 +19,16 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/usage"
 )
 
-// The home page is a control surface: tiles filled a step above the
-// window, parted by the gaps between them and pressed like keys. The
-// app's compass is the switch that takes traffic over; beside it, the node
-// the traffic leaves through, the mode, and the speed now; below, the
-// other routes, who moves the most, and today's traffic. The cards the
-// user chooses wait under the board.
+// The dashboard keeps takeover and the selected proxy group in a single
+// compact row. Group count and long node names never stretch the controls.
 
 // dashState is what the home page keeps besides homePage.
 type dashState struct {
-	today     int64
-	month     int64
-	week      []int64 // the traffic of the last seven days, today last
-	totalsAt  time.Time
-	totalsVer *ui.Signal[uint64]
+	today       int64
+	month       int64
+	week        []int64 // the traffic of the last seven days, today last
+	totalsAt    time.Time
+	totalsVer   *ui.Signal[uint64]
 	autoBusy    bool
 	autoBusySig *ui.Signal[bool]
 	method      string // how the compass takes traffic over: "sys" or "tun"
@@ -46,9 +42,9 @@ type dashState struct {
 	sheet, sheetKey string
 	sheetSig        *ui.Signal[string]
 	sheetKeySig     *ui.Signal[string]
-	tiles           map[string]ui.Rect   // where each tile is, as last laid out
+	tiles           map[string]ui.Rect    // where each tile is, as last laid out
 	tileEls         map[string]ui.Element // elements whose LayoutBounds seed sheet growth
-	report          *usage.StatsReport   // today's traffic, for its sheet
+	report          *usage.StatsReport    // today's traffic, for its sheet
 	reportAt        time.Time
 	reportVer       *ui.Signal[uint64]
 
@@ -341,6 +337,12 @@ func (m *mainUI) tile(key string, place ui.Element, n int, fn func(t ui.Element)
 			)
 			fn(t)
 			t.OnClick(func() {
+				if key == "exit" {
+					g, _ := m.heroGroup()
+					if !m.state.Ready || m.state.modeForUI(m.st.Clash.Mode) == "direct" || g == nil {
+						return
+					}
+				}
 				m.noteTile(key, place)
 				m.openSheet(key)
 			})
@@ -400,17 +402,6 @@ func (m *mainUI) homeView() {
 			// all, to its new place.
 			board := ui.Box().Key("board")
 			boardSize := board.Size()
-			hasRoutesFn := func() bool {
-				_ = h.viewSig.Get()
-				hero, _ := m.heroGroup()
-				for i := range h.view.Groups {
-					g := &h.view.Groups[i]
-					if g != hero && !g.Hidden && (g.Type == "Selector" || g.Type == "URLTest" || g.Type == "Fallback") {
-						return true
-					}
-				}
-				return false
-			}
 			type boardBox struct {
 				places map[string]ui.Rect
 				height float32
@@ -427,11 +418,7 @@ func (m *mainUI) homeView() {
 						bw = 860
 					}
 				}
-				more := float32(0)
-				if hasRoutesFn() {
-					more = max(0, h.pillsHSig.Get()-pillH)
-				}
-				places, height, layout := boardLayout(bw, more)
+				places, height, layout := boardLayout(bw)
 				return boardBox{places: places, height: height, layout: layout}
 			}, nil)
 			boardAnim := ui.NewAnimated(1, ui.Animation{Duration: boardGlide, Ease: easeStd})
@@ -658,8 +645,8 @@ func (m *mainUI) watchDash(c *ui.Context) {
 	})
 }
 
-// loadDash loads what the board shows besides the app's state: the
-// proxies, where the traffic leaves, and the totals.
+// loadDash reads group selections and traffic totals from the local core.
+// Merely viewing the dashboard must never trigger an external IP check.
 func (m *mainUI) loadDash(c *ui.Context) {
 	h, a := &m.home, m.a
 	h.ensure()
@@ -673,30 +660,31 @@ func (m *mainUI) loadDash(c *ui.Context) {
 			go func() {
 				ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 				defer cancel()
-				v, err := (Proxies{a}).View(ctx)
+				v, err := (Proxies{a}).choiceView(ctx)
 				m.postUI(c, func() {
 					if p.ctx.Err() != nil {
 						return
 					}
 					h.viewLoading = false
 					h.viewLoadingSig.Set(false)
+					// A switch can land while the previous view is loading.
+					// Do not strand a stale group until the next page visit.
+					if key != (homeKey{m.runtime, m.selection, m.state.Ready, m.state.modeForUI(m.st.Clash.Mode)}) {
+						m.loadDash(c)
+						return
+					}
 					if err != nil {
 						h.loaded = homeKey{}
 						return
 					}
-					h.view, h.pending = v, ""
+					h.view = v
 					h.viewSig.Set(v)
-					h.pendingSig.Set("")
 				})
 			}()
 		} else {
 			h.view = ProxiesView{}
 			h.viewSig.Set(ProxiesView{})
 		}
-	}
-	if ready && h.ipFor == 0 {
-		h.ipFor = m.runtime + 1
-		m.loadIP()
 	}
 	m.loadTotals(c)
 }
@@ -727,45 +715,10 @@ func (m *mainUI) loadTotals(c *ui.Context) {
 	}()
 }
 
-// loadIP looks up where the traffic really leaves.
-func (m *mainUI) loadIP() {
-	c := ui.Current()
-	h, a := &m.home, m.a
-	h.ensure()
-	p := a.probe()
-	if p == nil {
-		return
-	}
-	h.ipLoading, h.ipErr = true, ""
-	h.ipLoadingSig.Set(true)
-	h.ipErrSig.Set("")
-	go func() {
-		ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
-		defer cancel()
-		info, err := (Tools{a}).IPInfo(ctx, false)
-		m.postUI(c, func() {
-			if p.ctx.Err() != nil {
-				return
-			}
-			h.ipLoading = false
-			h.ipLoadingSig.Set(false)
-			if err != nil {
-				h.ipErr = err.Error()
-				h.ipErrSig.Set(h.ipErr)
-				return
-			}
-			h.ip = &info
-			h.ipSig.Set(h.ip)
-		})
-	}()
-}
-
 // ---- The compass ----
 
-// compassTile is the switch that takes traffic over: the app's star on a
-// disc, grey and turned aside while traffic goes its own way, turning
-// upright in the band's blue as the app takes it over. Under it, what is
-// true now, and the two ways of taking over.
+// Both switches share the width of the card. The state and clickable
+// compass remain in one row, even on small windows.
 func (m *mainUI) compassTile(t ui.Element) {
 	h, d, a := &m.home, &m.dash, m.a
 	h.ensure()
@@ -794,12 +747,6 @@ func (m *mainUI) compassTile(t ui.Element) {
 		}
 		return false
 	}
-	// Side by side on a wide tile, the dial before what it says and does;
-	// on a narrow one the dial, small, beside what is true, and the two
-	// choices under them.
-	boxSize := t.Size()
-	sideFn := func() bool { w := boxSize.Get().Width; return w == 0 || w >= 330 }
-	drawDial := func(size any) { m.takeoverDial(size) }
 	stateText := func() {
 		// What is true now.
 		stateFn := func() string {
@@ -829,10 +776,10 @@ func (m *mainUI) compassTile(t ui.Element) {
 				return p.Text
 			}
 		}
-		ui.Box().Style(style.Height(30), style.NoShrink(true)).Children(func() {
+		ui.Box().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Justify(style.Center)).Children(func() {
 			ui.DynamicOn(stateFn, func(st string) {
-				ui.Text(st).Key("state-"+st).Style(
-					style.FontSize(22), style.FontWeight(650),
+				ui.Text(st).Key("state-"+st).Tooltip(st).Style(
+					style.FontSize(19), style.FontWeight(650),
 					style.TextColor(colFn), style.SingleLine(true),
 					ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: ui.Animation{Duration: 320 * time.Millisecond, Ease: easeOut}}),
 					style.Enter(style.Opacity(0), style.Y(10)),
@@ -861,7 +808,7 @@ func (m *mainUI) compassTile(t ui.Element) {
 		}
 		dim := ui.AnimateTo(func() float32 { return map[bool]float32{true: 1, false: 0.55}[onFn()] }, ui.Animation{Duration: 200 * time.Millisecond, NonMotion: true})
 		ui.Box().Key("ways").Style(ui.LiveOpacity(dim)).Children(func() {
-			m.segmented("way", selFn, func(i int) {
+			m.segmentedFill("way", selFn, func(i int) {
 				if h.busy != "" || m.state.Core.Status != coremgr.StatusRunning {
 					return
 				}
@@ -879,40 +826,15 @@ func (m *mainUI) compassTile(t ui.Element) {
 			}, locales.SettingsSystemProxy, "TUN")
 		})
 	}
-	modes := func() {
-		// How the traffic is routed, which was a tile of its own.
-		m.modeSwitch()
-	}
+	t.Style(style.Padding(16, 18), style.Justify(style.SpaceBetween), style.Gap(8))
 	t.Children(func() {
-		ui.DynamicOn(sideFn, func(side bool) {
-			if side {
-				sizeFn := func() float32 {
-					sz := boxSize.Get()
-					if sz.Height > 0 {
-						// The dial takes what the controls beside it leave.
-						return max(96, min(176, sz.Height-40, (sz.Width-44-26)*0.42))
-					}
-					return 160
-				}
-				ui.Row().Key("lay").Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Gap(26), style.Align(style.Center)).Children(func() {
-					drawDial(sizeFn)
-					ui.Column().Key("controls").Style(style.Gap(12), style.Grow(1), style.Basis(0), style.MinWidth(0), style.Align(style.Start)).Children(func() {
-						stateText()
-						ways()
-						modes()
-					})
-				})
-			} else {
-				ui.Column().Key("lay").Style(style.Grow(1), style.Basis(0), style.MinHeight(0), style.Gap(12), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
-					ui.Row().Key("head").Style(style.Gap(14), style.Align(style.Center)).Children(func() {
-						drawDial(float32(64))
-						stateText()
-					})
-					ways()
-					modes()
-				})
-			}
+		ui.Row().Key("head").Style(style.Gap(12), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+			m.takeoverDial(float32(46))
+			stateText()
+			ui.Icon(icChevronRight).Style(style.FontSize(15), style.TextColor(m.cFaint))
 		})
+		ways()
+		m.modeSegments(true)
 		ui.Show(func() bool {
 			b := h.busySig.Get()
 			return b == "svc" || b == "takeover" || b == "core"
@@ -974,14 +896,12 @@ func (m *mainUI) bigChip(key any, label any, icon *ui.SVG, primary bool, busy an
 	return b
 }
 
-// exitTile is the node the traffic leaves through, as large as it
-// matters, how far it is, and what to do about it. A press opens the node
-// sheet out of it.
+// The drop-down changes which group is shown, never the actual route.
 func (m *mainUI) exitTile(t ui.Element) {
-	c := ui.Current()
-	h, d := &m.home, &m.dash
+	h := &m.home
 	h.ensure()
-	d.ensure()
+	m.proxies.ensure()
+	t.Style(style.Padding(16, 18))
 	modeKeyFn := func() string {
 		s := m.stateRead()
 		mode := m.modeRead()
@@ -992,16 +912,13 @@ func (m *mainUI) exitTile(t ui.Element) {
 			return "stopped"
 		case mode == "direct":
 			return "direct"
+		case g == nil && h.viewLoadingSig.Get():
+			return "loading"
 		case g == nil:
 			return "none"
 		}
 		return "exit"
 	}
-	ui.Watch(modeKeyFn, func(mk, _ string) {
-		if mk != "exit" {
-			m.notePills(c, 0)
-		}
-	})
 	t.Children(func() {
 		ui.DynamicOn(modeKeyFn, func(mk string) {
 			big := func(titleFn, subFn func() string, colFn func() style.Color) {
@@ -1020,42 +937,41 @@ func (m *mainUI) exitTile(t ui.Element) {
 			case "direct":
 				big(locales.ModeDirect, locales.ModeDirectDesc, func() style.Color { return m.palette().Text })
 				return
+			case "loading":
+				ui.Spinner()
+				return
 			case "none":
 				big(locales.HomeNoGroups, func() string { return "" }, m.cTextMuted)
 				return
 			}
 			type exitInfo struct {
-				g      *ProxyGroup
-				byName map[string]*ProxyGroup
-				exit   string
-				delay  int
-				cc     string
-				facts  string
+				group string
+				exit  string
+				delay int
+				cc    string
+				facts string
 			}
 			exitMemo := ui.NewMemoFunc(func() exitInfo {
 				_ = h.viewSig.Get()
 				_ = h.delaysVer.Get()
-				pending := h.pendingSig.Get()
-				ip := h.ipSig.Get()
+				_ = m.modeRead()
+				_ = m.proxies.dial.Get()
 				s := m.stateRead()
 				g, byName := m.heroGroup()
 				if g == nil {
 					return exitInfo{delay: -1}
 				}
-				now := g.Now
-				if pending != "" {
-					now = pending
+				path := proxyChain(g, byName, g.Now)
+				if len(path) == 1 {
+					return exitInfo{group: g.Name, exit: "—", delay: -1}
 				}
-				path := proxyChain(g, byName, now)
 				exit := path[len(path)-1]
 				var item *ProxyItem
-				for _, x := range []*ProxyGroup{g, byName[path[max(0, len(path)-2)]]} {
-					if x == nil {
-						continue
-					}
-					for i := range x.All {
-						if x.All[i].Name == exit {
-							item = &x.All[i]
+				if parent := byName[path[len(path)-2]]; parent != nil {
+					for i := range parent.All {
+						if parent.All[i].Name == exit {
+							item = &parent.All[i]
+							break
 						}
 					}
 				}
@@ -1066,14 +982,7 @@ func (m *mainUI) exitTile(t ui.Element) {
 				if v, ok := h.delays[exit]; ok {
 					delay = v
 				}
-				cc := flagOf(exit)
-				if cc == "" && ip != nil && exit != "DIRECT" {
-					cc = ip.CountryCode
-				}
 				var facts []string
-				if ip != nil && exit != "DIRECT" {
-					facts = append(facts, cmp.Or(ip.City, ip.Country))
-				}
 				if item != nil && item.Type != "" {
 					facts = append(facts, item.Type)
 				}
@@ -1083,12 +992,13 @@ func (m *mainUI) exitTile(t ui.Element) {
 				if s.ProfileName != "" {
 					facts = append(facts, s.ProfileName)
 				}
-				return exitInfo{g: g, byName: byName, exit: exit, delay: delay, cc: cc, facts: strings.Join(facts, " · ")}
+				return exitInfo{group: g.Name, exit: exit, delay: delay, cc: flagOf(exit), facts: strings.Join(facts, " · ")}
 			}, nil)
-			t.Style(style.Justify(style.Start), style.Gap(14))
-			ui.Column().Style(style.Grow(1), style.Gap(14)).Children(func() {
-				ui.Row().Style(style.Gap(16), style.Align(style.Center)).Children(func() {
-					ui.Row().Style(style.Width(58), style.Height(58), style.Radius(16), style.Background(m.cSurface2), style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+			groupName := func() string { return exitMemo.Get().group }
+			ui.Column().Style(style.Grow(1), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+				m.homeGroupPicker(groupName)
+				ui.Row().Style(style.Gap(12), style.Align(style.Center), style.Grow(1), style.Basis(0), style.MinHeight(0)).Children(func() {
+					ui.Row().Style(style.Width(36), style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 						ui.DynamicOn(func() string { return exitMemo.Get().cc }, func(cc string) {
 							if svg := svgImage("assets/flags/" + strings.ToLower(cc) + ".svg"); cc != "" && svg != nil {
 								ui.Box().Style(style.Width(36), style.Height(27), style.Radius(5), style.Overflow(style.Clip)).Children(func() {
@@ -1100,109 +1010,40 @@ func (m *mainUI) exitTile(t ui.Element) {
 						})
 					})
 					names := ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(4))
-					namesSize := names.Size()
 					names.Children(func() {
-						// The name is as large as its place lets it be: a long one
-						// steps down, to the least that still reads, before it is cut.
-						ui.DynamicOn(func() string { return exitMemo.Get().exit }, func(exitName string) {
-							name := stripFlag(exitName)
-							sizeFn := func() float32 {
-								size := float32(26)
-								if room := namesSize.Get().Width; room > 0 {
-									for size > 19 {
-										if l := ui.ShapeText(name, style.Of(style.FontSize(size), style.FontWeight(680)), 0); l.Width <= room {
-											break
-										}
-										size -= 0.5
-									}
-								}
-								return size
-							}
-							ui.Text(name).Key("name-"+exitName).Style(
-								style.FontSize(sizeFn), style.FontWeight(680),
-								style.LetterSpacing(-0.3), style.SingleLine(true),
-								ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: ui.Animation{Duration: 340 * time.Millisecond, Ease: easeOut}}),
-								style.Enter(style.Opacity(0), style.Y(10)),
-							)
-						})
+						ui.Text(func() string { return stripFlag(exitMemo.Get().exit) }).Style(style.FontSize(20), style.FontWeight(650), style.SingleLine(true)).Tooltip(func() string { return exitMemo.Get().exit })
 						ui.Show(func() bool { return exitMemo.Get().facts != "" }, func() {
-							ui.Text(func() string { return exitMemo.Get().facts }).Style(style.FontSize(13.5), style.TextColor(m.cTextMuted), style.SingleLine(true))
+							facts := func() string { return exitMemo.Get().facts }
+							ui.Text(facts).Style(style.FontSize(12), style.TextColor(m.cTextMuted), style.SingleLine(true)).Tooltip(facts)
 						})
 					})
-					ui.Column().Style(style.Align(style.End), style.Gap(6), style.NoShrink(true)).Children(func() {
-						bars := ui.Box().Style(style.Width(23), style.Height(16))
-						ui.Effect(func() {
-							_ = exitMemo.Get()
-							bars.Repaint()
-						})
-						bars.Draw(func(pt *ui.Painter, r ui.Rect) {
-							p := m.palette()
-							delay := exitMemo.Peek().delay
-							lit := 0
-							switch {
-							case delay <= 0:
-							case delay < 120:
-								lit = 4
-							case delay < 250:
-								lit = 3
-							case delay < 500:
-								lit = 2
-							default:
-								lit = 1
+					ui.Show(func() bool { return h.pendingSig.Get() == groupName() }, func() { ui.Spinner() })
+					ui.Show(func() bool { return exitMemo.Get().delay >= 0 }, func() {
+						ui.Text(func() string {
+							d := exitMemo.Get().delay
+							if d == 0 {
+								return locales.CommonTimeout()
 							}
-							for i := 0; i < 4; i++ {
-								bh := float32(5 + i*11/3)
-								col := p.Surface3
-								if i < lit {
-									col = p.Text2
-								}
-								pt.Fill(ui.Rect{X: r.X + float32(i)*6, Y: r.Y + r.H - bh, W: 4, H: bh}, col, 2)
-							}
-						})
-						ui.Row().Style(style.Gap(3), style.Align(style.Baseline)).Children(func() {
-							delayKindFn := func() string {
-								if h.testingSig.Get() {
-									return "testing"
-								}
-								dl := exitMemo.Get().delay
-								switch {
-								case dl > 0:
-									return "ms"
-								case dl == 0:
-									return "timeout"
-								default:
-									return "none"
-								}
-							}
-							ui.DynamicOn(delayKindFn, func(kind string) {
-								switch kind {
-								case "testing":
-									ui.Text("…").Style(style.FontSize(40), style.FontWeight(680), style.TextColor(m.cTextMuted))
-								case "ms":
-									ui.Text(func() string { return fmt.Sprint(exitMemo.Get().delay) }).Style(style.FontSize(44), style.FontWeight(680), style.LetterSpacing(-0.8), style.FontFeatures("tnum")).ContentTransition(numRoll)
-									ui.Text("ms").Style(style.FontSize(15), style.TextColor(m.cTextMuted))
-								case "timeout":
-									ui.Text(locales.CommonTimeout).Style(style.FontSize(24), style.FontWeight(650), style.TextColor(m.cDanger))
-								default:
-									ui.Text("—").Style(style.FontSize(30), style.FontWeight(500), style.TextColor(m.cFaint))
-								}
-							})
-						})
+							return fmt.Sprintf("%d ms", d)
+						}).Style(style.FontFeatures("tnum"), style.FontSize(14), style.FontWeight(600), style.NoShrink(true), style.TextColor(func() style.Color { return m.delayColor(exitMemo.Get().delay) }))
 					})
+					ui.Icon(icChevronRight).Style(style.FontSize(14), style.TextColor(m.cFaint), style.NoShrink(true))
 				})
-				ui.Spacer()
-				m.routePills()
-				ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
-					m.bigChip("change", locales.HomeChangeNode, icLayoutGrid, true, false).OnClick(func() {
-						m.noteTile("exit", t)
-						m.openSheet("exit")
-					})
-					m.bigChip("auto", locales.HomeAutoFastest, icZap, false, d.autoBusySig).OnClick(func() {
-						g, _ := m.heroGroup()
-						if !d.autoBusy && g != nil && g.Type == "Selector" {
-							m.autoFastest(g)
-						}
-					})
+				jump := ui.ButtonBase().Key("change").Label(locales.HomeChangeNode).Style(
+					style.Direction(style.Horizontal), style.Height(30), style.NoShrink(true),
+					style.Align(style.Center), style.Justify(style.Center), style.Gap(6), style.Radius(8),
+					style.Background(m.cAccentSoft), style.Hover(style.Background(style.Palette.SurfaceHover)),
+					style.Pressed(style.Scale(0.98)),
+				)
+				jump.Children(func() {
+					ui.Text(locales.HomeChangeNode).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(m.cAccentFg), style.SingleLine(true))
+					ui.Icon(icArrowUpRight).Style(style.FontSize(14), style.TextColor(m.cAccentFg))
+				})
+				jump.OnClick(func() {
+					if name := exitMemo.Peek().group; name != "" {
+						m.proxies.focusGroup(name)
+						m.goTo("groups", "")
+					}
 				})
 			})
 		})
@@ -1441,17 +1282,6 @@ func (m *mainUI) routesTile(t ui.Element) {
 				})
 			})
 		})
-	})
-}
-
-// selectIn chooses a node of a group other than the one the page leads
-// with.
-func (m *mainUI) selectIn(group, name string) {
-	h, a := &m.home, m.a
-	h.ensure()
-	m.run(locales.ProxiesSelectFailed(), func() error { return Proxies{a}.Select(context.Background(), group, name) }, func(error) {
-		h.loaded = homeKey{}
-		m.loadDash(nil)
 	})
 }
 
@@ -1843,8 +1673,12 @@ func (m *mainUI) takeoverDial(size any) {
 	})
 }
 
-// heroGroup is the group whose exit leads the page: the global one in
-// global mode, else the first that chooses.
+func homeGroup(g ProxyGroup) bool {
+	return !g.Hidden && (g.Type == "Selector" || g.Type == "URLTest" || g.Type == "Fallback")
+}
+
+// Follow the last group viewed on the proxy page. If the profile no
+// longer contains it, prefer the first manually selectable group.
 func (m *mainUI) heroGroup() (*ProxyGroup, map[string]*ProxyGroup) {
 	v := &m.home.view
 	byName := map[string]*ProxyGroup{}
@@ -1852,14 +1686,19 @@ func (m *mainUI) heroGroup() (*ProxyGroup, map[string]*ProxyGroup) {
 	for i := range v.Groups {
 		g := &v.Groups[i]
 		byName[g.Name] = g
-		if first == nil && !g.Hidden && (g.Type == "Selector" || g.Type == "URLTest" || g.Type == "Fallback") {
+		if homeGroup(*g) && (first == nil || (first.Type != "Selector" && g.Type == "Selector")) {
 			first = g
 		}
 	}
 	if v.Global != nil {
 		byName[v.Global.Name] = v.Global
-		if m.state.modeForUI(m.st.Clash.Mode) == "global" {
-			return v.Global, byName
+	}
+	if m.state.modeForUI(m.st.Clash.Mode) == "global" {
+		return v.Global, byName
+	}
+	if m.proxies.dial != nil {
+		if g := byName[m.proxies.dial.Peek()]; g != nil && g != v.Global && homeGroup(*g) {
+			return g, byName
 		}
 	}
 	return first, byName
@@ -1868,16 +1707,49 @@ func (m *mainUI) heroGroup() (*ProxyGroup, map[string]*ProxyGroup) {
 func (m *mainUI) homeSelect(group, name string) {
 	h, a := &m.home, m.a
 	h.ensure()
-	h.pending = name
-	h.pendingSig.Set(name)
-	m.run(locales.ProxiesSelectFailed(), func() error { return Proxies{a}.Select(context.Background(), group, name) }, func(err error) {
-		if err != nil {
-			h.pending = ""
-			h.pendingSig.Set("")
+	h.selectionEpoch++
+	epoch := h.selectionEpoch
+	h.pending = group
+	h.pendingSig.Set(group)
+	m.run(locales.ProxiesSelectFailed(), func() error { return Proxies{a}.Select(context.Background(), group, name) }, func(error) {
+		if h.selectionEpoch != epoch {
+			return
 		}
+		h.pending = ""
+		h.pendingSig.Set("")
 		h.loaded = homeKey{}
 		m.loadDash(nil)
 	})
+}
+
+func (m *mainUI) homeTestOne(group, name, url string) {
+	h, a := &m.home, m.a
+	p, win := a.probe(), m.window()
+	if p == nil || win == nil || h.testing || h.testingNode.Peek() != "" {
+		return
+	}
+	h.testingNode.Set(name)
+	go func() {
+		delay, err := (Proxies{a}).Delay(p.ctx, name, url)
+		win.Update(func() {
+			if p.ctx.Err() != nil {
+				return
+			}
+			h.testingNode.Set("")
+			if err != nil {
+				m.notice(Notice{Level: "error", Message: locales.ProxiesTestFailed(), Detail: err.Error()})
+				return
+			}
+			if g := m.sheetGroup("group:" + group); g == nil || !slices.ContainsFunc(g.All, func(it ProxyItem) bool { return it.Name == name }) {
+				return
+			}
+			if h.delays == nil {
+				h.delays = map[string]int{}
+			}
+			h.delays[name] = delay
+			m.bumpMap(h.delaysVer)
+		})
+	}()
 }
 
 // homeTest tests a group's delays, then does what follows, if anything.
@@ -1933,19 +1805,31 @@ func (m *mainUI) homeTest(g *ProxyGroup, then func(res map[string]int)) {
 func (m *mainUI) autoFastest(g *ProxyGroup) {
 	d := &m.dash
 	d.ensure()
+	if g.Type != "Selector" || m.home.pending != "" || m.sequenceFor(m.state.ProfileUID, g.Name).Enabled {
+		return
+	}
+	epoch, selected, profile := m.home.selectionEpoch, m.selection, m.state.ProfileUID
 	d.autoBusy = true
 	d.autoBusySig.Set(true)
 	group := g.Name
 	m.homeTest(g, func(res map[string]int) {
 		d.autoBusy = false
 		d.autoBusySig.Set(false)
+		if epoch != m.home.selectionEpoch || selected != m.selection || profile != m.state.ProfileUID || m.sequenceFor(profile, group).Enabled {
+			return
+		}
+		// Only current members are eligible; ties follow the group's order.
+		current := m.sheetGroup("group:" + group)
+		if current == nil || current.Type != "Selector" || current.Now != g.Now {
+			return
+		}
 		best, bd := "", math.MaxInt
-		for name, v := range res {
-			if v > 0 && v < bd {
-				best, bd = name, v
+		for _, item := range current.All {
+			if v := res[item.Name]; v > 0 && v < bd {
+				best, bd = item.Name, v
 			}
 		}
-		if best != "" {
+		if best != "" && best != current.Now {
 			m.homeSelect(group, best)
 		}
 	})
@@ -1955,15 +1839,8 @@ func (m *mainUI) autoFastest(g *ProxyGroup) {
 // layout.
 const boardGlide = 420 * time.Millisecond
 
-// boardLayout places the board's tiles for a board w wide: the switch and
-// the exit side by side, then the traffic and today's total, in two rows of
-// two on a narrower board too, and one under another on a narrow one. Heights follow what a tile holds, not the window, so
-// that no tile stands large and empty.
-//
-// more is how much taller than one line the exit tile's route pills stand,
-// wrapped to its width: its row grows by that, so that no line of pills
-// is cut.
-func boardLayout(w, more float32) (places map[string]ui.Rect, height float32, layout string) {
+// boardLayout keeps the first row independent of the number of groups.
+func boardLayout(w float32) (places map[string]ui.Rect, height float32, layout string) {
 	const gap = 12
 	places = map[string]ui.Rect{}
 	y := float32(0)
@@ -1984,21 +1861,20 @@ func boardLayout(w, more float32) (places map[string]ui.Rect, height float32, la
 	switch {
 	case w >= 880:
 		layout = "wide"
-		row(232+more, []string{"compass", "exit"}, []float32{5.4, 6.6})
+		row(162, []string{"compass", "exit"}, []float32{5.4, 6.6})
 		row(184, []string{"speed", "today"}, []float32{8.6, 3.4})
 	case w >= 560:
 		layout = "mid"
-		row(252+more, []string{"compass", "exit"}, []float32{1, 1})
+		row(162, []string{"compass", "exit"}, []float32{1, 1})
 		row(184, []string{"speed", "today"}, []float32{1.8, 1})
 	default:
 		layout = "narrow"
-		row(262, []string{"compass"}, []float32{1})
-		row(252+more, []string{"exit"}, []float32{1})
+		row(162, []string{"compass"}, []float32{1})
+		row(162, []string{"exit"}, []float32{1})
 		row(188, []string{"speed"}, []float32{1})
 		row(176, []string{"today"}, []float32{1})
 	}
-	// A change of the pills' lines glides the tiles as a new layout does.
-	return places, y - gap, fmt.Sprint(layout, "/", more)
+	return places, y - gap, layout
 }
 
 // trafficTile is the traffic now: the speed, large, over its last half
@@ -2037,126 +1913,31 @@ func (m *mainUI) trafficTile(t ui.Element) {
 	})
 }
 
-// pillH is the height of a route pill.
-const pillH = 30
-
-// notePills keeps how tall the route pills were laid out, for the board
-// to size the exit tile by.
-func (m *mainUI) notePills(c *ui.Context, h float32) {
-	if h != m.home.pillsH {
-		m.home.pillsH = h
-		m.home.ensure()
-		m.home.pillsHSig.Set(h)
-	}
-}
-
-// routePills are the other groups and where each leaves, small, under the
-// exit they share its tile with: each opens its group's sheet out of it.
-// Out of the rule mode they recede, as the rules no longer pick them.
-func (m *mainUI) routePills() {
-	c := ui.Current()
-	h := &m.home
-	h.ensure()
-	groupsMemo := ui.NewMemoFunc(func() []*ProxyGroup {
-		_ = h.viewSig.Get()
-		hero, _ := m.heroGroup()
-		var gs []*ProxyGroup
-		for i := range h.view.Groups {
-			g := &h.view.Groups[i]
-			if g != hero && !g.Hidden && (g.Type == "Selector" || g.Type == "URLTest" || g.Type == "Fallback") && len(gs) < 6 {
-				gs = append(gs, g)
+// Browsing a group is local UI state, shared with the proxy page. The
+// picker is unnecessary in global mode or with just one visible group.
+func (m *mainUI) homeGroupPicker(groupName func() string) {
+	groups := func() []string {
+		if m.modeRead() == "global" {
+			return []string{groupName()}
+		}
+		var names []string
+		for _, g := range m.home.viewSig.Get().Groups {
+			if homeGroup(g) {
+				names = append(names, g.Name)
 			}
 		}
-		return gs
-	}, nil)
-	type pillInfoData struct {
-		exit, cc string
-		delay    int
+		return names
 	}
-	ui.Show(func() bool { return len(groupsMemo.Get()) > 0 }, func() {
-		quiet := ui.AnimateTo(func() float32 { return map[bool]float32{true: 0.45, false: 1}[m.modeRead() != "rule"] }, ui.Animation{Duration: 250 * time.Millisecond, NonMotion: true})
-		// The pills keep their lines whole: the board makes the tile as tall
-		// as they wrap to, three lines at most, and any further line is left out whole.
-		row := ui.Row().Key("routes").Style(
-			style.Gap(6), style.Wrap(true), style.Overflow(style.Clip),
-			style.NoShrink(true), style.MaxHeight(3*pillH+2*6), ui.LiveOpacity(quiet),
-		)
-		rowSize := row.Size()
-		ui.Watch(func() float32 { return rowSize.Get().Height }, func(hh, _ float32) {
-			m.notePills(c, hh)
-		})
-		row.Children(func() {
-			ui.For(groupsMemo.Get, func(g *ProxyGroup) string { return g.Name }, func(initG *ProxyGroup) {
-				gName := initG.Name
-				pillInfo := ui.NewMemoFunc(func() pillInfoData {
-					_ = h.viewSig.Get()
-					_ = h.delaysVer.Get()
-					_, byName := m.heroGroup()
-					g := byName[gName]
-					if g == nil {
-						return pillInfoData{delay: -1}
-					}
-					path := proxyChain(g, byName, g.Now)
-					exit := path[len(path)-1]
-					delay := -1
-					for _, it := range g.All {
-						if it.Name == g.Now {
-							delay = it.Delay
-						}
-					}
-					if v, ok := h.delays[exit]; ok {
-						delay = v
-					}
-					return pillInfoData{exit: exit, cc: flagOf(exit), delay: delay}
-				}, nil)
-				b := ui.ButtonBase().Key(gName).Style(
-					style.Direction(style.Horizontal), style.Height(pillH),
-					style.Padding(0, 10), style.Gap(6), style.Radius(10),
-					style.Align(style.Center), style.NoShrink(true),
-					style.Background(m.cSurface2),
-					style.Hover(style.Background(style.Palette.SurfaceHover)),
-					style.Pressed(style.Scale(0.96)),
-					ui.Animate(&ui.Transition{Animation: pressSpring, Colors: true, Pose: true}),
-				).Label(gName)
-				b.Children(func() {
-					ui.Text(gName).Style(style.FontSize(12.5), style.TextColor(m.cTextMuted), style.SingleLine(true))
-					ui.DynamicOn(func() string { return pillInfo.Get().cc }, func(cc string) {
-						if cc != "" {
-							m.flagSmall(cc)
-						}
-					})
-					ui.DynamicOn(func() string { return pillInfo.Get().exit }, func(ex string) {
-						ui.Text(stripFlag(ex)).Key("n-"+ex).Style(
-							style.FontSize(13), style.FontWeight(620), style.SingleLine(true),
-							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: ui.Animation{Duration: 280 * time.Millisecond, Ease: easeOut}}),
-							style.Enter(style.Opacity(0), style.Y(6)),
-						)
-					})
-					ui.DynamicOn(func() int {
-						d := pillInfo.Get().delay
-						if d > 0 {
-							return 1
-						}
-						if d == 0 {
-							return 0
-						}
-						return -1
-					}, func(kind int) {
-						switch kind {
-						case 1:
-							ui.Text(func() string { return fmt.Sprint(pillInfo.Get().delay) }).Style(style.FontSize(12), style.TextColor(m.cTextMuted), style.FontFeatures("tnum")).ContentTransition(numRoll)
-						case 0:
-							ui.Text(locales.CommonTimeout).Style(style.FontSize(12), style.TextColor(m.cDanger))
-						}
-					})
-				})
-				key := "group:" + gName
-				m.registerTileEl(key, b)
-				b.OnClick(func() {
-					m.noteTile(key, b)
-					m.openSheet(key)
-				})
+	shown := ui.NewSignal(ui.Untrack(groupName))
+	ui.Watch(groupName, setVal(shown))
+	ui.Row().Style(style.Align(style.Center), style.Gap(10), style.Height(30), style.NoShrink(true)).Children(func() {
+		ui.Text(locales.HomeGroups).Style(style.FontSize(12.5), style.TextColor(m.cTextMuted), style.NoShrink(true))
+		ui.Show(func() bool { return len(groups()) > 1 }, func() {
+			dropdown(shown, groups).Key("group").Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Height(30), style.BorderWidth(0), style.Background(m.cSurface2)).Tooltip(groupName).OnChange(func() {
+				if m.state.modeForUI(m.st.Clash.Mode) == "rule" && slices.Contains(ui.Untrack(groups), shown.Peek()) {
+					m.proxies.dial.Set(shown.Peek())
+				}
 			})
-		})
+		}, func() { ui.Text(groupName).Style(style.FontSize(13), style.FontWeight(600), style.SingleLine(true)) })
 	})
 }

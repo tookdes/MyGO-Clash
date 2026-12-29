@@ -17,7 +17,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
-	"github.com/mygo-clash/mygo-clash/internal/coremgr"
+	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/tools"
 )
 
@@ -48,15 +48,15 @@ type speedResult struct {
 	Via string    `json:"via,omitempty"`
 }
 
-// connPage is what the connectivity page keeps between frames.
+// connectivityPage keeps the results and the independently cancellable jobs.
 type connectivityPage struct {
-	started bool
-	ips     map[string]*exitIP
+	ips    map[string]*exitIP
+	cancel [ctySpeed]context.CancelFunc // speed owns a separate run with rollback
 
 	sites      []tools.Site
 	rounds     map[string][]int
 	sitesBusy  bool
-	sitesRun   uint64      // site tests started, which replay the bars growing
+	sitesRun   uint64      // number of manually requested runs
 	roundsVer  uint64      // how many times the rounds changed
 	derived    *ctyDerived // what the page worked out of them (derived)
 	derivedKey derivedKey
@@ -70,12 +70,11 @@ type connectivityPage struct {
 
 	speed     *speedResult
 	speedBusy bool
-	speedStop context.CancelFunc
+	speedRun  *speedRun
 
 	exit   string
 	exitAt homeKey
 
-	ipsAsked      bool    // the home page asked for the addresses
 	view          int     // the tile whose details show
 	viewDir       float32 // 1: the details came from a tile further along
 	cat           string  // the category of sites shown
@@ -89,7 +88,7 @@ type connectivityPage struct {
 	regionDragY   float32   // how far the pointer moved it
 	favoriteOrder []string
 	hidden        []string // the presets taken off the page
-	queue         *siteQueue
+	siteTargets   map[string]bool
 	favPress      string    // the favorite card pressed
 	favPressAt    time.Time // when
 	favLift       bool      // it is dragged
@@ -185,14 +184,46 @@ func (s *connectivityPage) ensure() *connectivityPage {
 	return s
 }
 
-func (s *connectivityPage) bumpIps()     { if s.ipsVer != nil { s.ipsVer.Update(incU64) } }
-func (s *connectivityPage) bumpQuality() { if s.qualityVer != nil { s.qualityVer.Update(incU64) } }
-func (s *connectivityPage) bumpSites()   { if s.sitesVer != nil { s.sitesVer.Update(incU64) } }
-func (s *connectivityPage) bumpRounds()  { if s.roundsVerSig != nil { s.roundsVerSig.Set(s.roundsVer) } }
-func (s *connectivityPage) bumpUnlocks() { if s.unlocksVer != nil { s.unlocksVer.Update(incU64) } }
-func (s *connectivityPage) bumpSpeed()   { if s.speedVer != nil { s.speedVer.Update(incU64) } }
-func (s *connectivityPage) bumpExit()    { if s.exitVer != nil { s.exitVer.Update(incU64) } }
-func (s *connectivityPage) bumpRegion()  { if s.regionVer != nil { s.regionVer.Update(incU64) } }
+func (s *connectivityPage) bumpIps() {
+	if s.ipsVer != nil {
+		s.ipsVer.Update(incU64)
+	}
+}
+func (s *connectivityPage) bumpQuality() {
+	if s.qualityVer != nil {
+		s.qualityVer.Update(incU64)
+	}
+}
+func (s *connectivityPage) bumpSites() {
+	if s.sitesVer != nil {
+		s.sitesVer.Update(incU64)
+	}
+}
+func (s *connectivityPage) bumpRounds() {
+	if s.roundsVerSig != nil {
+		s.roundsVerSig.Set(s.roundsVer)
+	}
+}
+func (s *connectivityPage) bumpUnlocks() {
+	if s.unlocksVer != nil {
+		s.unlocksVer.Update(incU64)
+	}
+}
+func (s *connectivityPage) bumpSpeed() {
+	if s.speedVer != nil {
+		s.speedVer.Update(incU64)
+	}
+}
+func (s *connectivityPage) bumpExit() {
+	if s.exitVer != nil {
+		s.exitVer.Update(incU64)
+	}
+}
+func (s *connectivityPage) bumpRegion() {
+	if s.regionVer != nil {
+		s.regionVer.Update(incU64)
+	}
+}
 
 func (m *mainUI) ctyIpsVer() uint64     { return m.cty.ensure().ipsVer.Get() }
 func (m *mainUI) ctyQualityVer() uint64 { return m.cty.ensure().qualityVer.Get() }
@@ -255,6 +286,10 @@ func (a *App) uiCachePath() string { return filepath.Join(a.dirs.Data, "ui-cache
 func (a *App) loadUICache() uiCache {
 	uiCacheMu.Lock()
 	defer uiCacheMu.Unlock()
+	return a.readUICacheLocked()
+}
+
+func (a *App) readUICacheLocked() uiCache {
 	var c uiCache
 	if data, err := os.ReadFile(a.uiCachePath()); err == nil {
 		_ = json.Unmarshal(data, &c)
@@ -263,12 +298,13 @@ func (a *App) loadUICache() uiCache {
 }
 
 func (a *App) saveUICache(fn func(*uiCache)) {
-	c := a.loadUICache()
-	fn(&c)
+	// Concurrent unlock callbacks and history writes must not undo a speed result.
 	uiCacheMu.Lock()
 	defer uiCacheMu.Unlock()
+	c := a.readUICacheLocked()
+	fn(&c)
 	if data, err := json.Marshal(c); err == nil {
-		_ = os.WriteFile(a.uiCachePath(), data, 0o600)
+		_ = secure.WriteFileAtomic(a.uiCachePath(), data, 0o600)
 	}
 }
 
@@ -282,9 +318,8 @@ var ipQualities = struct {
 }{m: map[string]*ipQualityEntry{}}
 
 type ipQualityEntry struct {
-	at   time.Time
-	done bool
-	q    *tools.IPQuality
+	at time.Time
+	q  *tools.IPQuality
 }
 
 // ipQualityRows are the lines of a kv that say what kind of line an
@@ -301,44 +336,61 @@ func (m *mainUI) ipQualityRows(ip string, masked any) {
 	})
 }
 
-// ipQualityOf is the quality of an address, looked up once in a while;
-// nil until the lookup is back, or when it failed.
+// Rendering an address must never initiate a lookup, even after the cache expires.
 func (m *mainUI) ipQualityOf(ip string) *tools.IPQuality {
-	if ip == "" {
-		return nil
-	}
 	ipQualities.Lock()
 	defer ipQualities.Unlock()
-	e := ipQualities.m[ip]
-	if e == nil || time.Since(e.at) > 10*time.Minute {
-		win, a := m.window(), m.a
-		p := a.probe()
-		if p == nil {
-			return nil
+	if e := ipQualities.m[ip]; e != nil {
+		return e.q
+	}
+	return nil
+}
+
+// Count quality checks as part of the IP action. Keep the stop button
+// available until the last request, not merely the last address, returns.
+func (m *mainUI) requestIPQuality(p *probeSession, ip string, done func()) {
+	if ip == "" || p.ctx.Err() != nil {
+		done()
+		return
+	}
+	ipQualities.Lock()
+	for key, cached := range ipQualities.m {
+		if time.Since(cached.at) > 10*time.Minute {
+			delete(ipQualities.m, key)
 		}
-		e = &ipQualityEntry{at: time.Now()}
-		ipQualities.m[ip] = e
-		go func() {
-			q, err := (Tools{a}).IPQuality(p.ctx, ip)
-			ipQualities.Lock()
-			if p.ctx.Err() != nil {
-				if ipQualities.m[ip] == e {
-					delete(ipQualities.m, ip)
-				}
-				ipQualities.Unlock()
-				return
-			}
-			e.done = true
-			if err == nil {
-				e.q = &q
+	}
+	if ipQualities.m[ip] != nil {
+		ipQualities.Unlock()
+		done()
+		return
+	}
+	e := &ipQualityEntry{at: time.Now()}
+	ipQualities.m[ip] = e
+	ipQualities.Unlock()
+	win, a := m.window(), m.a
+	go func() {
+		q, err := (Tools{a}).IPQuality(p.ctx, ip)
+		ipQualities.Lock()
+		if p.ctx.Err() != nil {
+			if ipQualities.m[ip] == e {
+				delete(ipQualities.m, ip)
 			}
 			ipQualities.Unlock()
-			if win != nil {
-				win.Update(func() { m.cty.ensure().bumpQuality() })
-			}
-		}()
-	}
-	return e.q
+			return
+		}
+		if err == nil {
+			e.q = &q
+		}
+		ipQualities.Unlock()
+		if win != nil {
+			win.Update(func() {
+				if p.ctx.Err() == nil {
+					m.cty.bumpQuality()
+					done()
+				}
+			})
+		}
+	}()
 }
 
 // exitNode follows the selections from the main group down to a node:
@@ -405,6 +457,15 @@ func (m *mainUI) ctyInit() {
 	}
 	if len(s.regionOrder) > 0 && s.region == "" {
 		s.region = s.regionOrder[0]
+	}
+	if s.cat == "" {
+		s.cat = tools.CategoryGeneral
+		if cats := tools.SiteCategories(s.sites); len(s.favoriteOrder) == 0 && len(cats) > 0 {
+			s.cat = cats[0]
+		}
+		if s.catSig != nil {
+			s.catSig.Set(s.cat)
+		}
 	}
 	if s.view == 0 {
 		s.view = ctySites
@@ -542,9 +603,8 @@ func (m *mainUI) moveFavorite(from, to int) {
 // siteOp changes the page's sites through op, a Tools method, and takes
 // the list it answers with; the favorites and hidden presets follow the
 // settings it left.
-func (m *mainUI) siteOp(op func(Tools) ([]tools.Site, error), retest bool) {
+func (m *mainUI) siteOp(op func(Tools) ([]tools.Site, error)) {
 	s, a, win := m.cty.ensure(), m.a, m.window()
-	running := m.state.Core.Status == coremgr.StatusRunning
 	go func() {
 		sites, err := op(Tools{a})
 		cfg := a.settings.Get()
@@ -559,14 +619,11 @@ func (m *mainUI) siteOp(op func(Tools) ([]tools.Site, error), retest bool) {
 			s.regionOrder = regionOrder(cfg.UI.ConnectivityRegionOrder, tools.SiteRegions(sites))
 			s.bumpSites()
 			s.bumpRegion()
-			if retest && running {
-				m.testCtySites()
-			}
 		})
 	}()
 }
 
-// setUnlockChecks turns a check on or off, and runs it as it comes on.
+// Editing the list never starts a check.
 func (m *mainUI) setUnlockChecks(id string, on bool) {
 	s, cfg := m.cty.ensure(), m.a.settings.Get()
 	hidden, enabled := slices.Clone(cfg.UnlockHidden), slices.Clone(cfg.UnlockEnabled)
@@ -585,9 +642,6 @@ func (m *mainUI) setUnlockChecks(id string, on bool) {
 	m.patch(map[string]any{"unlockHidden": hidden, "unlockEnabled": enabled})
 	s.unlocks = tools.UnlockList(hidden, enabled)
 	s.bumpUnlocks()
-	if on && m.state.Core.Status == coremgr.StatusRunning {
-		m.checkUnlock([]string{id})
-	}
 }
 
 func (m *mainUI) reorderRegion(from, to int) bool {
@@ -614,15 +668,19 @@ func (m *mainUI) moveRegion(from, to int) {
 // Release those indicators on the UI thread as the old session goes away.
 func (m *mainUI) resetChecks() {
 	h := &m.home
-	h.ipFor, h.sitesTested, h.sitesBusy = 0, false, 0
-	h.ip, h.ipErr, h.ipLoading = nil, "", false
+	h.sitesBusy = 0
+	h.selectionEpoch++
+	h.pending = ""
+	if h.pendingSig != nil {
+		h.pendingSig.Set("")
+	}
+	if h.testingNode != nil {
+		h.testingNode.Set("")
+	}
 	h.viewLoading, h.testing, h.loaded = false, false, homeKey{}
 	clear(h.results)
 	clear(h.delays)
-	if h.ipSig != nil {
-		h.ipSig.Set(nil)
-		h.ipErrSig.Set("")
-		h.ipLoadingSig.Set(false)
+	if h.sitesBusySig != nil {
 		h.sitesBusySig.Set(0)
 		h.viewLoadingSig.Set(false)
 		h.testingSig.Set(false)
@@ -643,11 +701,8 @@ func (m *mainUI) resetChecks() {
 	m.bumpMap(p.testingVer)
 	m.bumpMap(p.delaysVer)
 	s := &m.cty
-	if s.speedStop != nil {
-		s.speedStop()
-	}
-	s.speedBusy, s.speedStop = false, nil
-	s.started, s.ipsAsked, s.sitesBusy, s.queue = false, false, false, nil
+	s.stopChecks()
+	s.sitesBusy, s.siteTargets = false, nil
 	s.exit, s.exitAt = "", homeKey{}
 	clear(s.checking)
 	clear(s.ips)
@@ -661,32 +716,73 @@ func (m *mainUI) resetChecks() {
 	s.bumpExit()
 }
 
-// Full site rounds are opt-in by opening the page or its detail sheet.
-// The home IP card must never schedule these as a side effect of waiting.
-func (m *mainUI) ctyStart(running bool) {
-	if s := &m.cty; running && !s.started && m.a.probe() != nil {
-		s.started = true
-		m.loadExitIPs()
-		m.testCtySites()
+// Each probe() call returns a private session. Scope its work and queued
+// callbacks to one click, without canceling the core or another card.
+func (s *connectivityPage) startCheck(p *probeSession, view int) {
+	if stop := s.cancel[view]; stop != nil {
+		stop()
 	}
+	p.ctx, s.cancel[view] = context.WithCancel(p.ctx)
+}
+
+func (s *connectivityPage) stopCheck(view int) {
+	if view == ctySpeed {
+		s.stopSpeed()
+		return
+	}
+	if stop := s.cancel[view]; stop != nil {
+		stop()
+		s.cancel[view] = nil
+	}
+	switch view {
+	case ctyExit:
+		for key, ip := range s.ips {
+			if ip.loading && ip.info == nil {
+				delete(s.ips, key)
+			} else {
+				ip.loading = false
+			}
+		}
+		s.bumpIps()
+	case ctySites:
+		s.sitesBusy, s.siteTargets = false, nil
+		s.roundsVer++
+		s.bumpRounds()
+	case ctyUnlock:
+		clear(s.checking)
+		s.bumpUnlocks()
+	}
+}
+
+func (s *connectivityPage) stopChecks() {
+	for i, cancel := range s.cancel {
+		if cancel != nil {
+			s.stopCheck(i)
+		}
+	}
+	s.stopSpeed()
 }
 
 func (m *mainUI) loadExitIPs() {
 	s, a := m.cty.ensure(), m.a
 	win := m.window()
 	p := a.probe()
-	if p == nil || win == nil {
+	if p == nil || win == nil || ui.Untrack(m.exitLoading) {
 		return
 	}
-	s.ipsAsked = true
+	s.startCheck(p, ctyExit)
+	remaining := len(exitViews)
+	done := func() { // UI thread only
+		remaining--
+		if remaining == 0 && p.ctx.Err() == nil {
+			s.stopCheck(ctyExit)
+		}
+	}
 	for _, v := range exitViews {
 		e := s.ips[v]
 		if e == nil {
 			e = &exitIP{}
 			s.ips[v] = e
-		}
-		if e.loading {
-			continue
 		}
 		e.loading = true
 		go func() {
@@ -700,8 +796,10 @@ func (m *mainUI) loadExitIPs() {
 				e.loading = false
 				if err != nil {
 					e.err, e.info = err.Error(), nil
+					done()
 				} else {
 					e.info, e.err = &info, ""
+					m.requestIPQuality(p, info.IP, done)
 				}
 				s.bumpIps()
 			})
@@ -710,27 +808,76 @@ func (m *mainUI) loadExitIPs() {
 	s.bumpIps()
 }
 
-func (m *mainUI) testCtySites() {
-	s, a := m.cty.ensure(), m.a
-	p := a.probe()
-	if s.sitesBusy || p == nil || m.window() == nil {
-		return
+// The grid and its action share the same immutable snapshot, including favorite order.
+func (s *connectivityPage) categorySites(cat, region string, byRegion bool) []tools.Site {
+	var of []tools.Site
+	if cat == tools.CategoryGeneral {
+		byID := map[string]tools.Site{}
+		for _, st := range s.sites {
+			byID[st.ID] = st
+		}
+		for _, id := range s.favoriteOrder {
+			if st, ok := byID[id]; ok {
+				of = append(of, st)
+			}
+		}
+		return of
 	}
+	for _, st := range s.sites {
+		if tools.SiteCategory(st) == cat && (!byRegion || tools.SiteRegion(st) == region) {
+			of = append(of, st)
+		}
+	}
+	return of
+}
+
+// Never turn a collapsed country list into a request for every region.
+func (s *connectivityPage) selectedSites() []tools.Site {
+	_ = s.sitesVer.Get()
+	cat := s.catSig.Get()
+	if cat == tools.CategoryRegion && !s.regionOpenSig.Get() {
+		return nil
+	}
+	return s.categorySites(cat, s.regionSig.Get(), cat == tools.CategoryRegion)
+}
+
+func (s *connectivityPage) beginSites(sites []tools.Site) bool {
+	if s.sitesBusy || len(sites) == 0 {
+		return false
+	}
+	s.siteTargets = make(map[string]bool, len(sites))
+	if s.landed == nil {
+		s.landed = map[string]*[siteRounds]time.Time{}
+	}
+	for _, st := range sites {
+		s.siteTargets[st.ID] = true
+		delete(s.rounds, st.ID)
+		delete(s.landed, st.ID)
+	}
+	s.sitesBusy = true
 	s.roundsVer++
-	s.sitesBusy, s.rounds, s.landed = true, map[string][]int{}, map[string]*[siteRounds]time.Time{}
 	s.sitesRun++
 	s.bumpRounds()
-	// A few dozen sites at a time, each through its rounds, the sites of
-	// the category in view first: with hundreds of sites, those looked at
-	// answer in seconds and the rest follow.
-	q := &siteQueue{sites: slices.Clone(s.sites), cat: s.cat, region: s.region, favorite: favoriteSet(s.favoriteOrder)}
-	s.queue = q
-	proxy, win := p.proxy, m.window()
+	return true
+}
+
+func (m *mainUI) testCtySites(sites []tools.Site) {
+	s, a := m.cty.ensure(), m.a
+	p, win := a.probe(), m.window()
+	if p == nil || win == nil || !s.beginSites(sites) {
+		return
+	}
+	s.startCheck(p, ctySites)
+	// Freeze the clicked selection. Changing category never expands this run.
+	sites = slices.Clone(sites)
 	// A round lands in the page a few times a second, in batches, rather
 	// than a frame each: with a few dozen sites in flight a round lands every
 	// ten milliseconds or so, and each frame builds every card in view.
 	batch := &roundBatch{}
+	var flushMu sync.Mutex
 	flush := func() {
+		flushMu.Lock()
+		defer flushMu.Unlock()
 		if done := batch.take(); len(done) > 0 {
 			at := time.Now()
 			win.Update(func() {
@@ -755,41 +902,43 @@ func (m *mainUI) testCtySites() {
 		}
 	}
 	go func() {
-		var wg sync.WaitGroup
-		for range siteTestSlots {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					st, ok := q.next()
-					if !ok {
-						return
-					}
-					for range siteRounds {
-						if p.ctx.Err() != nil {
-							return
-						}
-						r := tools.TestSite(p.ctx, proxy, st)
-						d := r.DelayMs
-						if r.Error != "" {
-							d = 0
-						}
-						batch.add(siteRound{st.ID, d}, flush)
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		runSiteRounds(p, sites, func(r siteRound) { batch.add(r, flush) })
 		flush()
 		win.Update(func() {
-			if p.ctx.Err() != nil {
-				return
+			if p.ctx.Err() == nil {
+				s.stopCheck(ctySites)
 			}
-			s.sitesBusy, s.queue = false, nil
-			s.roundsVer++
-			s.bumpRounds()
 		})
 	}()
+}
+
+// Unlike the home-page default list, an empty selection means no work.
+func runSiteRounds(p *probeSession, sites []tools.Site, emit func(siteRound)) {
+	if p == nil || p.proxy == "" || len(sites) == 0 {
+		return
+	}
+	jobs := make(chan tools.Site, len(sites))
+	for _, st := range sites {
+		jobs <- st
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(siteTestSlots, len(sites)) {
+		wg.Go(func() {
+			for st := range jobs {
+				for range siteRounds {
+					if p.ctx.Err() != nil {
+						return
+					}
+					r := tools.TestSite(p.ctx, p.proxy, st)
+					if p.ctx.Err() == nil {
+						emit(siteRound{st.ID, r.DelayMs})
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // siteFlush is how often the rounds that landed are handed to the page.
@@ -829,39 +978,6 @@ func (b *roundBatch) take() []siteRound {
 	return out
 }
 
-// siteQueue is the sites still to test, handed out the category in view
-// first; the view may change on the way.
-type siteQueue struct {
-	mu          sync.Mutex
-	sites       []tools.Site
-	cat, region string
-	favorite    map[string]bool
-}
-
-func (q *siteQueue) prefer(cat, region string) {
-	q.mu.Lock()
-	q.cat, q.region = cat, region
-	q.mu.Unlock()
-}
-
-func (q *siteQueue) next() (tools.Site, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.sites) == 0 {
-		return tools.Site{}, false
-	}
-	i := slices.IndexFunc(q.sites, func(s tools.Site) bool {
-		if q.cat == tools.CategoryGeneral {
-			return q.favorite[s.ID]
-		}
-		return tools.SiteCategory(s) == q.cat && (q.cat != tools.CategoryRegion || tools.SiteRegion(s) == q.region)
-	})
-	i = max(i, 0)
-	s := q.sites[i]
-	q.sites = slices.Delete(q.sites, i, i+1)
-	return s, true
-}
-
 func bestRound(r []int) int {
 	b := 0
 	for _, d := range r {
@@ -878,18 +994,23 @@ func bestRound(r []int) int {
 func (m *mainUI) checkUnlock(ids []string) {
 	s, a := m.cty.ensure(), m.a
 	p := a.probe()
-	if p == nil {
+	if p == nil || m.window() == nil || len(s.checking) > 0 {
 		return
 	}
-	if len(ids) == 0 {
+	if ids == nil {
 		for _, u := range s.unlocks {
 			ids = append(ids, u.ID)
 		}
+	}
+	// tools.CheckUnlock treats an empty slice as all default checks.
+	if len(ids) == 0 {
+		return
 	}
 	for _, id := range ids {
 		s.checking[id] = true
 	}
 	s.bumpUnlocks()
+	s.startCheck(p, ctyUnlock)
 	exit, win := s.exit, m.window()
 	go func() {
 		tools.CheckUnlock(p.ctx, p.proxy, ids, p.routeOf, func(u tools.Unlock) {
@@ -916,11 +1037,9 @@ func (m *mainUI) checkUnlock(ids []string) {
 			})
 		})
 		win.Update(func() {
-			if p.ctx.Err() != nil {
-				return
+			if p.ctx.Err() == nil {
+				s.stopCheck(ctyUnlock)
 			}
-			clear(s.checking)
-			s.bumpUnlocks()
 		})
 	}()
 }
@@ -940,7 +1059,7 @@ func mbps(bps float64) string {
 // the whole list, each site once under its category, with its star (常用)
 // and its ✕, which hides a preset (to be restored below) and deletes one of
 // the user's own.
-func (m *mainUI) sitesDialog(running any) {
+func (m *mainUI) sitesDialog() {
 	s := m.cty.ensure()
 	hostOf := func(u string) string {
 		if v, err := url.Parse(u); err == nil && v.Host != "" {
@@ -948,7 +1067,6 @@ func (m *mainUI) sitesDialog(running any) {
 		}
 		return u
 	}
-	_ = running
 	m.modal("sites", s.manageSig, func() {
 		ui.Watch(s.manageSig.Get, func(open, _ bool) { s.manage = open })
 		ui.Column().Style(style.Width(620), style.MaxHeight(600), style.Gap(12)).Children(func() {
@@ -1001,7 +1119,7 @@ func (m *mainUI) sitesDialog(running any) {
 							host := strings.ToLower(u.Host)
 							grp := s.custGrpSig.Peek()
 							site := tools.Site{ID: host, Name: cmp.Or(rawName, host), URL: rawURL, Group: []string{"global", "domestic"}[grp]}
-							m.siteOp(func(t Tools) ([]tools.Site, error) { return t.AddSite(context.Background(), site) }, true)
+							m.siteOp(func(t Tools) ([]tools.Site, error) { return t.AddSite(context.Background(), site) })
 							s.custName, s.custURL, s.custErr = "", "", ""
 							s.custNameSig.Set("")
 							s.custURLSig.Set("")
@@ -1032,7 +1150,7 @@ func (m *mainUI) sitesDialog(running any) {
 											tip = locales.ConnectivityHide()
 										}
 										m.iconButton("del", icX, tip).OnClick(func() {
-											m.siteOp(func(t Tools) ([]tools.Site, error) { return t.RemoveSite(context.Background(), id) }, false)
+											m.siteOp(func(t Tools) ([]tools.Site, error) { return t.RemoveSite(context.Background(), id) })
 										})
 									})
 								}
@@ -1076,7 +1194,7 @@ func (m *mainUI) sitesDialog(running any) {
 												ui.Text(st.Name).Style(style.TextColor(style.Palette.TextMuted), style.SingleLine(true), style.Grow(1), style.Basis(0))
 												ui.Text(m.catLabel(tools.SiteCategory(st))).Style(style.FontSize(12), style.TextColor(m.cFaint), style.SingleLine(true))
 												m.button("restore", locales.ConnectivityRestore, icRotateCcw, "ghost").OnClick(func() {
-													m.siteOp(func(t Tools) ([]tools.Site, error) { return t.RestoreSites(context.Background(), []string{id}) }, true)
+													m.siteOp(func(t Tools) ([]tools.Site, error) { return t.RestoreSites(context.Background(), []string{id}) })
 												})
 											})
 										}
@@ -1088,7 +1206,7 @@ func (m *mainUI) sitesDialog(running any) {
 					ui.Row().Style(style.Justify(style.End)).Children(func() {
 						m.button("reset", locales.ConnectivityListReset, nil, "ghost").OnClick(func() {
 							m.confirm(locales.ConnectivityListReset(), locales.ConnectivityListResetMsg(), locales.ConnectivityListReset(), func() {
-								m.siteOp(func(t Tools) ([]tools.Site, error) { return t.ResetSites(context.Background()) }, true)
+								m.siteOp(func(t Tools) ([]tools.Site, error) { return t.ResetSites(context.Background()) })
 							})
 						})
 					})

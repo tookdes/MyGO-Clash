@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/tools"
 )
 
@@ -20,7 +21,7 @@ const siteCardH = 82
 // siteCard fills box with a site: its logo and name, the dot of its
 // service check where it has one, its star while the pointer is over it,
 // its delay, and a bar each round.
-func (m *mainUI) siteCard(st tools.Site, slowest any, box ui.Element) {
+func (m *mainUI) siteCard(st tools.Site, slowest any, box ui.Element, running func() bool) {
 	s := m.cty.ensure()
 	hot := ui.NewSignal(false)
 	box.Style(style.Padding(12), style.Gap(10), style.Radius(tileRadius), style.Background(m.cCard))
@@ -39,9 +40,15 @@ func (m *mainUI) siteCard(st tools.Site, slowest any, box ui.Element) {
 			ui.Box().Key("star-slot").Style(style.NoShrink(true), style.Opacity(starShow.Get)).Children(func() {
 				m.starButton(st.ID, 22)
 			})
-			m.siteDelay(roundsFn)
+			m.siteDelay(st.ID, roundsFn)
 		})
-		m.siteBars(roundsFn, slowest, 26)
+		ui.Row().Style(style.Gap(6), style.Align(style.End)).Children(func() {
+			ui.Box().Style(style.Grow(1), style.Basis(0)).Children(func() { m.siteBars(st.ID, roundsFn, slowest, 26) })
+			m.iconButton("test", icPlay, func() string { return locales.RulesTestRun() + " · " + st.Name }).Style(style.Width(22), style.Height(22)).Disabled(func() bool {
+				_ = m.ctyRoundsVer()
+				return !running() || s.sitesBusy
+			}).OnClick(func() { m.testCtySites([]tools.Site{st}) })
+		})
 	})
 }
 
@@ -98,7 +105,7 @@ func (m *mainUI) siteUnlockDot(site string) {
 			}
 			return tip
 		}
-		ui.Box().Key("unlock-" + u.ID).Style(style.Width(7), style.Height(7), style.Radius(4), style.Background(colFn), style.NoShrink(true), checkIn).Tooltip(tipFn)
+		ui.Box().Key("unlock-"+u.ID).Style(style.Width(7), style.Height(7), style.Radius(4), style.Background(colFn), style.NoShrink(true), checkIn).Tooltip(tipFn)
 	})
 }
 

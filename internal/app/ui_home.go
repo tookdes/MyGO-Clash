@@ -35,8 +35,6 @@ type homePage struct {
 	boardFrom   map[string]ui.Rect
 	boardStart  time.Time
 	boardFromH  float32
-	pillsH      float32 // the exit tile's route pills, as last laid out
-	pillsHSig   *ui.Signal[float32]
 
 	// The proxies of a group.
 	view           ProxiesView
@@ -44,23 +42,14 @@ type homePage struct {
 	viewLoading    bool
 	viewLoadingSig *ui.Signal[bool]
 	loaded         homeKey
-	group          string
+	selectionEpoch uint64 // manual choices supersede an outstanding auto-fastest test
 	testing        bool
 	testingSig     *ui.Signal[bool]
+	testingNode    *ui.Signal[string]
 	delays         map[string]int
 	delaysVer      *ui.Signal[uint64]
-	pending        string // the selection asked for, until the core confirms
+	pending        string // group awaiting confirmation, never its presumed exit
 	pendingSig     *ui.Signal[string]
-	nodeScroll     *ui.ScrollState
-
-	// Where the traffic leaves.
-	ip           *tools.IPInfo
-	ipSig        *ui.Signal[*tools.IPInfo]
-	ipErr        string
-	ipErrSig     *ui.Signal[string]
-	ipLoading    bool
-	ipLoadingSig *ui.Signal[bool]
-	ipFor        int // first runtime checked for this core/profile, +1
 
 	// Sites.
 	sites        []tools.Site
@@ -69,7 +58,6 @@ type homePage struct {
 	resultsVer   *ui.Signal[uint64]
 	sitesBusy    int
 	sitesBusySig *ui.Signal[int]
-	sitesTested  bool
 
 	autostart, autostartKnown bool
 	autostartSig              *ui.Signal[bool]
@@ -89,9 +77,6 @@ func (h *homePage) ensure() {
 	if h.busySig == nil {
 		h.busySig = ui.NewSignalFunc(h.busy, nil)
 	}
-	if h.pillsHSig == nil {
-		h.pillsHSig = ui.NewSignalFunc(h.pillsH, nil)
-	}
 	if h.viewSig == nil {
 		h.viewSig = ui.NewSignalFunc(h.view, nil)
 	}
@@ -101,23 +86,14 @@ func (h *homePage) ensure() {
 	if h.testingSig == nil {
 		h.testingSig = ui.NewSignalFunc(h.testing, nil)
 	}
+	if h.testingNode == nil {
+		h.testingNode = ui.NewSignal("")
+	}
 	if h.delaysVer == nil {
 		h.delaysVer = ui.NewSignal[uint64](0)
 	}
 	if h.pendingSig == nil {
 		h.pendingSig = ui.NewSignalFunc(h.pending, nil)
-	}
-	if h.nodeScroll == nil {
-		h.nodeScroll = ui.NewScrollState()
-	}
-	if h.ipSig == nil {
-		h.ipSig = ui.NewSignalFunc(h.ip, nil)
-	}
-	if h.ipErrSig == nil {
-		h.ipErrSig = ui.NewSignalFunc(h.ipErr, nil)
-	}
-	if h.ipLoadingSig == nil {
-		h.ipLoadingSig = ui.NewSignalFunc(h.ipLoading, nil)
 	}
 	if h.resultsVer == nil {
 		h.resultsVer = ui.NewSignal[uint64](0)
@@ -603,11 +579,11 @@ func (m *mainUI) tailscaleCard() {
 		}
 		return s
 	}
-	m.card("tailscale", "Tailscale", icWaypoints, func() { m.linkTo("tailscale", "", locales.CommonOpen) }, func() {
+	m.card("tailscale", "Tailscale", icWaypoints, func() { m.linkTo("tailnet", "", locales.CommonOpen) }, func() {
 		ui.Show(func() bool { return modeFn() == "off" }, func() {
 			m.lead(locales.TsStateNoState, locales.TsOffHint, func() {
 				m.button("setup", locales.TsSetUp, nil, "primary").OnClick(func() {
-					m.goTo("tailscale", "")
+					m.goTo("tailnet", "")
 				})
 			})
 			ui.Spacer()
@@ -643,7 +619,7 @@ func (m *mainUI) tailscaleCard() {
 					return s == "NeedsLogin" || s == "NeedsMachineAuth"
 				}, func() {
 					m.button("signin", locales.HomeSignIn, nil, "primary").OnClick(func() {
-						m.goTo("tailscale", "")
+						m.goTo("tailnet", "")
 					})
 				})
 			})
@@ -655,7 +631,7 @@ func (m *mainUI) tailscaleCard() {
 						online++
 					}
 					if peer.ID == ts.ExitNodeID && ts.ExitNodeID != "" {
-						exit = peer.HostName
+						exit = peer.DisplayName()
 					}
 				}
 				if ts.Self != nil && len(ts.Self.TailscaleIPs) > 0 {
@@ -688,7 +664,6 @@ func (m *mainUI) testCard() {
 		if p == nil || h.sitesBusy != 0 {
 			return
 		}
-		h.sitesTested = true
 		h.results = map[string]tools.SiteResult{}
 		h.resultsVer.Update(func(v uint64) uint64 { return v + 1 })
 		h.sitesBusy = len(h.sites)
@@ -714,20 +689,9 @@ func (m *mainUI) testCard() {
 			}
 		})
 	}
-	ui.Effect(func() {
-		if m.stateRead().Ready && !h.sitesTested {
-			c.Post(func() {
-				if !h.sitesTested {
-					test()
-				}
-			})
-		}
-	})
 	m.card("test", locales.HomeSites, icTimer, func() {
-		m.spinButton("retest", icRefreshCw, locales.CommonRetest, func() bool { return h.sitesBusySig.Get() > 0 }).OnClick(func() {
-			test()
-		})
-		m.linkTo("connectivity", "", locales.NavConnectivity)
+		m.spinButton("retest", icPlay, locales.ProxiesTestGroup, func() bool { return h.sitesBusySig.Get() > 0 }).Disabled(func() bool { return !m.stateRead().Ready || h.sitesBusySig.Get() > 0 }).OnClick(test)
+		m.linkTo("connectivity", "sites", locales.NavConnectivity)
 	}, func() {
 		// Six sites: one row of six, rows of three or two, or a list.
 		cols := func(width float32) int {
@@ -908,26 +872,18 @@ func (m *mainUI) systemCard() {
 // sites abroad see, who runs it and how it rates, and whether sites at
 // home see another, that is whether the rules split them.
 func (m *mainUI) ipCard() {
-	c := ui.Current()
 	s := &m.cty
 	m.ctyInit()
-	ui.Effect(func() {
-		if m.stateRead().Ready && !s.ipsAsked {
-			c.Post(func() {
-				if !s.ipsAsked && m.stateRead().Ready {
-					m.loadExitIPs()
-				}
-			})
-		}
-	})
 	m.card("ip", locales.HomeCardIp, icMapPin, func() {
-		m.linkTo("connectivity", "", locales.NavConnectivity)
+		m.linkTo("connectivity", "ip", locales.NavConnectivity)
 	}, func() {
 		stateFn := func() string {
 			_ = m.ctyIpsVer()
 			abroad := s.ips["global"]
 			switch {
-			case abroad == nil || (abroad.loading && abroad.info == nil):
+			case abroad == nil:
+				return "idle"
+			case abroad.loading && abroad.info == nil:
 				return "loading"
 			case abroad.info == nil:
 				return "err"
@@ -937,6 +893,10 @@ func (m *mainUI) ipCard() {
 		ui.DynamicOn(stateFn, func(state string) {
 			ui.Column().Key(state).Style(style.Gap(12), revealIn).Children(func() {
 				switch state {
+				case "idle":
+					ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+						m.button("check", locales.RulesTestRun, icPlay, "").Disabled(func() bool { return !m.stateRead().Ready }).OnClick(m.loadExitIPs)
+					})
 				case "loading":
 					m.skeleton(22).Style(style.Width(140))
 					m.skeleton(64)

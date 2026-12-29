@@ -241,8 +241,7 @@ func (m *mainUI) growIntoPage(key string) {
 		m.ctySetView(ctySites)
 	}
 	if g := m.sheetGroup(key); g != nil {
-		m.proxies.ensure()
-		m.proxies.dial.Set(g.Name)
+		m.proxies.focusGroup(g.Name)
 	}
 	_, fd := sheetDurations()
 	d.toPlace, d.toTab = place, tab
@@ -307,7 +306,7 @@ func (m *mainUI) homeSheet(stageEl ui.Element, sb ui.Reader[ui.Size], key string
 		}
 	})
 	// Grown into its page, the sheet becomes the window's ground, square.
-	sheet := ui.Column().Key("sheet-" + key).Style(
+	sheet := ui.Column().Key("sheet-"+key).Style(
 		style.Position(style.Absolute),
 		style.Left(func() float32 { return rFn().X }),
 		style.Top(func() float32 { return rFn().Y }),
@@ -454,7 +453,19 @@ func (m *mainUI) sheetActions(key string) {
 		_ = h.viewSig.Get()
 		return m.sheetGroup(key) != nil
 	}, func() {
-		m.bigChip("test", locales.ProxiesTestGroup, icZap, false, h.testingSig).OnClick(func() {
+		busy := func() bool { return h.testingSig.Get() || h.testingNode.Get() != "" }
+		ui.Show(func() bool {
+			_ = h.viewSig.Get()
+			g := m.sheetGroup(key)
+			return key == "exit" && g != nil && g.Type == "Selector" && !m.sequenceFor(m.stateRead().ProfileUID, g.Name).Enabled
+		}, func() {
+			m.bigChip("auto", locales.HomeAutoFastest, icZap, false, m.dash.autoBusySig).Disabled(busy).OnClick(func() {
+				if g := m.sheetGroup(key); g != nil && !h.testing {
+					m.autoFastest(g)
+				}
+			})
+		})
+		m.bigChip("test", locales.ProxiesTestGroup, icZap, false, h.testingSig).Disabled(busy).OnClick(func() {
 			if g := m.sheetGroup(key); g != nil && !h.testing {
 				m.homeTest(g, nil)
 			}
@@ -464,7 +475,7 @@ func (m *mainUI) sheetActions(key string) {
 
 // sheetBody fills the sheet of a tile, w wide.
 func (m *mainUI) sheetBody(key string, w func() float32) {
-	runningFn := func() bool { return m.stateRead().Core.Status == coremgr.StatusRunning }
+	runningFn := func() bool { return m.stateRead().Ready }
 	scroll := func(fn func()) {
 		gutter(ui.ScrollView().Key("scroll").Style(style.Grow(1), style.Gap(14)), 16).Children(fn)
 	}
@@ -487,12 +498,6 @@ func (m *mainUI) sheetBody(key string, w func() float32) {
 		scroll(func() { m.ipSheet(runningFn) })
 	case "card:test":
 		m.ctyInit()
-		c := ui.Current()
-		ui.Effect(func() {
-			if m.stateRead().Ready {
-				c.Post(func() { m.ctyStart(m.stateRead().Ready) })
-			}
-		})
 		scroll(func() { m.sitesDetail(runningFn) })
 	case "card:core":
 		scroll(func() { m.machineSheet(w, false) })
@@ -501,12 +506,11 @@ func (m *mainUI) sheetBody(key string, w func() float32) {
 	default:
 		if strings.HasPrefix(key, "group:") || key == "exit" || key == "routes" {
 			scroll(func() {
-				hero := key == "exit" || key == "routes"
 				ui.Show(func() bool {
 					_ = m.home.viewSig.Get()
 					return m.sheetGroup(key) != nil
 				}, func() {
-					m.groupSheet(key, hero, w)
+					m.groupSheet(key, w)
 				}, func() {
 					m.empty(locales.HomeNoGroups, nil)
 				})
@@ -522,11 +526,10 @@ func (m *mainUI) sheetBody(key string, w func() float32) {
 func (m *mainUI) sheetDialogs() {
 	d := &m.dash
 	d.ensure()
-	runningFn := func() bool { return m.stateRead().Core.Status == coremgr.StatusRunning }
 	ui.DynamicOn(d.sheetKeySig.Get, func(sk string) {
 		switch sk {
 		case "card:test":
-			m.sitesDialog(runningFn)
+			m.sitesDialog()
 		case "apps":
 			m.connDetail()
 		}
@@ -1059,36 +1062,31 @@ func (m *mainUI) routeRates() {
 // chain that leads there, how fast and how steady it has been, and where
 // it comes out; the other routes, each to open in its place; and its
 // nodes as keys, as listed, by delay or by region.
-func (m *mainUI) groupSheet(sheetKey string, hero bool, w any) {
+func (m *mainUI) groupSheet(sheetKey string, w any) {
 	h, d := &m.home, &m.dash
 	h.ensure()
 	d.ensure()
-	groupFn := func() (*ProxyGroup, map[string]*ProxyGroup) {
+	group := ui.NewMemo(func() *ProxyGroup {
 		_ = h.viewSig.Get()
-		g := m.sheetGroup(sheetKey)
-		_, byName := m.heroGroup()
-		return g, byName
-	}
+		return m.sheetGroup(sheetKey)
+	})
 	nowFn := func() string {
-		g, _ := groupFn()
-		if g == nil {
-			return ""
+		if g := group.Get(); g != nil {
+			return g.Now
 		}
-		if hero {
-			if p := h.pendingSig.Get(); p != "" {
-				return p
-			}
-		}
-		return g.Now
+		return ""
 	}
-	m.sheetSplit(w, func() {
-		m.sheetSection("exit", 0, func() { m.exitPanel(sheetKey, hero) })
+	// On smaller windows an arbitrarily long list of other groups must
+	// never push this group's nodes out of reach.
+	info := func() {
+		m.sheetSection("exit", 0, func() { m.exitPanel(sheetKey) })
 		m.sheetSection("routes", 1, func() { m.otherRoutes(sheetKey) })
-	}, func() {
-		m.sheetSection("nodes", 2, func() {
+	}
+	nodes := func() {
+		m.sheetSection("nodes", 0, func() {
 			ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
 				m.panelLabel(func() string {
-					g, _ := groupFn()
+					g := group.Get()
 					if g == nil {
 						return locales.ProfilesNodes("0")
 					}
@@ -1100,15 +1098,21 @@ func (m *mainUI) groupSheet(sheetKey string, hero bool, w any) {
 					d.nodeOrderSig.Set(i)
 				}, locales.HomeOrderListed, locales.HomeOrderDelay, locales.HomeOrderRegion)
 			})
-			m.nodeKeys(sheetKey, hero, nowFn, w)
+			m.nodeKeys(sheetKey, nowFn, w)
 		})
+	}
+	ui.DynamicOn(func() bool { return readFloat(w) >= 760 }, func(wide bool) {
+		if wide {
+			m.sheetSplit(w, info, nodes)
+		} else {
+			ui.Column().Style(style.Gap(14), style.NoShrink(true)).Children(func() { nodes(); info() })
+		}
 	})
 }
 
-// exitPanel is where a group's traffic leaves: the node, large, its flag
-// and the chain that leads to it; its delay and its last tests; and, for
-// the group the page leads with, where it comes out.
-func (m *mainUI) exitPanel(sheetKey string, hero bool) {
+// exitPanel shows the selected route, its chain and recent delays. An
+// IP service need not use this route, so keep that check separate.
+func (m *mainUI) exitPanel(sheetKey string) {
 	h := &m.home
 	h.ensure()
 	type exitData struct {
@@ -1120,17 +1124,12 @@ func (m *mainUI) exitPanel(sheetKey string, hero bool) {
 	dataMemo := ui.NewMemoFunc(func() exitData {
 		_ = h.viewSig.Get()
 		_ = h.delaysVer.Get()
-		pending := h.pendingSig.Get()
 		g := m.sheetGroup(sheetKey)
 		if g == nil {
 			return exitData{delay: -1}
 		}
 		_, byName := m.heroGroup()
-		now := g.Now
-		if hero && pending != "" {
-			now = pending
-		}
-		path := proxyChain(g, byName, now)
+		path := proxyChain(g, byName, g.Now)
 		exit := path[len(path)-1]
 		var item *ProxyItem
 		if last := byName[path[max(0, len(path)-2)]]; last != nil {
@@ -1232,42 +1231,6 @@ func (m *mainUI) exitPanel(sheetKey string, hero bool) {
 				}
 			})
 		})
-		ui.Show(func() bool {
-			d := dataMemo.Get()
-			return hero && h.ipSig.Get() != nil && d.exit != "DIRECT"
-		}, func() {
-			ipFn := h.ipSig.Get
-			ui.Box().Style(style.Height(1), style.Background(m.cBorder), style.Margin(4, 0, 0))
-			ui.Row().Key("ip").Style(style.Gap(12), style.Align(style.Center)).Children(func() {
-				ui.Show(func() bool { ip := ipFn(); return ip != nil && ip.CountryCode != "" }, func() {
-					m.flagMasked(func() string {
-						if ip := ipFn(); ip != nil {
-							return ip.CountryCode
-						}
-						return ""
-					}, func() bool { return !m.reveal() })
-				})
-				ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
-					ui.Text(func() string {
-						ip := ipFn()
-						if ip == nil {
-							return ""
-						}
-						return m.ctyMask(strings.TrimSpace(ip.City + " " + ip.Country))
-					}).Style(style.FontSize(14), style.FontWeight(620), style.SingleLine(true)).ContentTransition(maskRoll(false))
-					ui.Text(func() string {
-						ip := ipFn()
-						if ip == nil {
-							return ""
-						}
-						return m.ctyMask(strings.TrimSpace(ip.IP + "  " + cmp.Or(ip.ASN, ip.ISP)))
-					}).Style(style.FontSize(12), style.Font("ui-monospace"), style.TextColor(m.cTextMuted), style.SingleLine(true)).ContentTransition(maskRoll(false))
-				})
-				m.spinButton("reload", icRefreshCw, locales.CommonRefresh, h.ipLoadingSig).OnClick(func() {
-					m.loadIP()
-				})
-			})
-		})
 	})
 }
 
@@ -1342,7 +1305,7 @@ func (m *mainUI) otherRoutes(sheetKey string) {
 
 // nodeKeys are a group's nodes as keys, in the order chosen: by region,
 // under each country's flag, name and count.
-func (m *mainUI) nodeKeys(sheetKey string, hero bool, nowFn func() string, w any) {
+func (m *mainUI) nodeKeys(sheetKey string, nowFn func() string, w any) {
 	h, d := &m.home, &m.dash
 	h.ensure()
 	d.ensure()
@@ -1363,15 +1326,25 @@ func (m *mainUI) nodeKeys(sheetKey string, hero bool, nowFn func() string, w any
 		}
 		return it.Delay
 	}
+	query := ui.NewSignal("")
+	ui.Show(func() bool {
+		_ = h.viewSig.Get()
+		g := m.sheetGroup(sheetKey)
+		return query.Get() != "" || (g != nil && len(g.All) > 8)
+	}, func() { ui.SearchField(query).Placeholder(locales.ProxiesSearch).Key("find-node") })
 	sortedMemo := ui.NewMemoFunc(func() []*ProxyItem {
 		_ = h.viewSig.Get()
 		g := m.sheetGroup(sheetKey)
 		if g == nil {
 			return nil
 		}
-		items := make([]*ProxyItem, len(g.All))
+		q := strings.ToLower(strings.TrimSpace(query.Get()))
+		items := make([]*ProxyItem, 0, len(g.All))
 		for i := range g.All {
-			items[i] = &g.All[i]
+			it := &g.All[i]
+			if q == "" || strings.Contains(strings.ToLower(it.Name), q) || strings.Contains(strings.ToLower(it.Type), q) {
+				items = append(items, it)
+			}
 		}
 		if d.nodeOrderSig.Get() == 1 {
 			rank := func(it *ProxyItem) int {
@@ -1384,6 +1357,7 @@ func (m *mainUI) nodeKeys(sheetKey string, hero bool, nowFn func() string, w any
 		}
 		return items
 	}, nil)
+	ui.Show(func() bool { return len(sortedMemo.Get()) == 0 }, func() { m.empty(locales.ProxiesNoMatch, nil) })
 	grid := func(key string, itemsFn func() []*ProxyItem) {
 		flipGrid(m, key, 10, colsFor, gridNodeMotion, itemsFn, func(it *ProxyItem) string { return it.Name }, func(initIt *ProxyItem, box ui.Element) {
 			name := initIt.Name
@@ -1396,15 +1370,18 @@ func (m *mainUI) nodeKeys(sheetKey string, hero bool, nowFn func() string, w any
 				return delayOf(initIt)
 			}
 			box.Children(func() {
-				tile, _ := m.nodeTile(name, initIt, itemDelayFn, func() bool { return name == nowFn() }, h.testingSig)
+				tile, test := m.nodeTile(name, initIt, itemDelayFn, func() bool { return name == nowFn() }, func() bool {
+					return h.testingSig.Get() || h.testingNode.Get() == name
+				})
+				test.Label(func() string { return locales.ProxiesTestGroup() + " · " + name }).OnClick(func() {
+					if g := m.sheetGroup(sheetKey); g != nil {
+						m.homeTestOne(g.Name, name, g.TestURL)
+					}
+				})
 				tile.OnClick(func() {
 					g := m.sheetGroup(sheetKey)
-					if g != nil && name != nowFn() && g.Type == "Selector" {
-						if hero {
-							m.homeSelect(g.Name, name)
-						} else {
-							m.selectIn(g.Name, name)
-						}
+					if g != nil && name != nowFn() && (g.Type == "Selector" || homeGroup(*g)) {
+						m.homeSelect(g.Name, name)
 						m.setSheet("")
 					}
 				})
@@ -2830,7 +2807,6 @@ func (m *mainUI) otherProfiles(currentFn func() string) {
 // direct and dashed through a relay; this device, the exit node, and the
 // peers.
 func (m *mainUI) tailnetSheet(w any) {
-	c := ui.Current()
 	m.tsInit()
 	stateFn := func() string {
 		switch m.tsRead().BackendState {
@@ -2842,11 +2818,6 @@ func (m *mainUI) tailnetSheet(w any) {
 			return "card"
 		}
 	}
-	ui.Effect(func() {
-		if m.tsRead().BackendState == "Running" {
-			c.Post(func() { m.pingPeers(c) })
-		}
-	})
 	ui.DynamicOn(stateFn, func(kind string) {
 		switch kind {
 		case "login":
@@ -2865,42 +2836,93 @@ func (m *mainUI) tailnetSheet(w any) {
 	})
 }
 
-// pingPeers pings the online peers, a few at a time, as the sheet opens
-// and every minute while it shows: how far each is places it.
-func (m *mainUI) pingPeers(c *ui.Context) {
-	s, a := &m.tsPage, m.a
-	st := ui.Untrack(m.tsRead)
-	mode := ui.Untrack(m.settingsRead).Tailscale.Mode
-	if time.Since(s.pingedAt) < time.Minute || mode == "off" {
-		return
-	}
-	s.pingedAt = time.Now()
+// Opening the network map is passive. Snapshot only eligible online peers
+// on a click, and release queued work when the user leaves the map.
+func (m *mainUI) peerPingAction() {
+	s := m.tsPage.ensure()
 	type job struct{ id, ip string }
-	var jobs []job
-	for _, pe := range st.Peers {
-		if pe.Online && len(pe.TailscaleIPs) > 0 && !s.pinging[pe.ID] {
-			jobs = append(jobs, job{pe.ID, pe.TailscaleIPs[0]})
-			s.pinging[pe.ID] = true
+	eligible := func() []job {
+		_ = m.tsPingsVer()
+		if m.settingsRead().Tailscale.Mode == "off" {
+			return nil
 		}
-	}
-	slots := make(chan struct{}, 4)
-	for _, j := range jobs {
-		go func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
-			defer cancel()
-			r, err := (Tailscale{a}).Ping(ctx, j.ip)
-			if err != nil {
-				r = coreapi.TailscalePingResult{Err: err.Error()}
+		var jobs []job
+		for _, pe := range m.tsRead().Peers {
+			if pe.Online && len(pe.TailscaleIPs) > 0 && pe.TailscaleIPs[0] != "" && !s.pinging[pe.ID] {
+				jobs = append(jobs, job{pe.ID, pe.TailscaleIPs[0]})
 			}
-			m.postUI(c, func() {
-				delete(s.pinging, j.id)
-				s.pings[j.id] = &r
-				m.tsBumpPings()
-			})
-		}()
+		}
+		return jobs
 	}
+	busy := ui.NewSignal(false)
+	var cancel context.CancelFunc
+	var pending map[string]bool
+	stop := func() {
+		if cancel == nil {
+			return
+		}
+		cancel()
+		cancel = nil
+		for id := range pending {
+			delete(s.pinging, id)
+		}
+		pending = nil
+		busy.Set(false)
+		m.tsBumpPings()
+	}
+	ui.OnCleanup(stop)
+	ui.Watch(func() string { return m.settingsRead().Tailscale.Active }, func(_, _ string) { stop() })
+	ui.Show(busy, func() {
+		m.button("stop-pings", locales.SpeedStop, icSquare, "").OnClick(stop)
+	}, func() {
+		m.button("ping-online", func() string {
+			return fmt.Sprintf("%s · %s (%d)", locales.TsPing(), locales.TsOnline(), len(eligible()))
+		}, icRadar, "").Disabled(func() bool { return len(eligible()) == 0 }).OnClick(func() {
+			jobs, win, a := ui.Untrack(eligible), m.window(), m.a
+			if len(jobs) == 0 || win == nil || a == nil || cancel != nil {
+				return
+			}
+			ctx, end := context.WithCancel(a.ctx)
+			cancel = end
+			pending = make(map[string]bool, len(jobs))
+			queue := make(chan job, len(jobs))
+			for _, j := range jobs {
+				queue <- j
+				pending[j.id], s.pinging[j.id] = true, true
+			}
+			close(queue)
+			busy.Set(true)
+			m.tsBumpPings()
+			for range min(4, len(jobs)) {
+				go func() {
+					for j := range queue {
+						if ctx.Err() != nil {
+							return
+						}
+						req, done := context.WithTimeout(ctx, 8*time.Second)
+						r, err := (Tailscale{a}).Ping(req, j.ip)
+						done()
+						if err != nil {
+							r = coreapi.TailscalePingResult{Err: err.Error()}
+						}
+						win.Update(func() {
+							if ctx.Err() != nil {
+								return
+							}
+							delete(pending, j.id)
+							delete(s.pinging, j.id)
+							s.pings[j.id] = &r
+							if len(pending) == 0 {
+								stop()
+							} else {
+								m.tsBumpPings()
+							}
+						})
+					}
+				}()
+			}
+		})
+	})
 }
 
 // tailnetRipple draws the tailnet round this device: three rings, at 20, 60
@@ -2927,7 +2949,7 @@ func (m *mainUI) tailnetRipple() {
 			}
 			h := fnv.New32a()
 			h.Write([]byte(pe.ID))
-			d := dot{name: cmp.Or(pe.HostName, strings.Split(pe.DNSName, ".")[0]), angle: float64(h.Sum32()%3600) / 3600 * 2 * math.Pi, r: 0.97, direct: pe.CurAddr != "", exit: pe.ExitNode}
+			d := dot{name: pe.DisplayName(), angle: float64(h.Sum32()%3600) / 3600 * 2 * math.Pi, r: 0.97, direct: pe.CurAddr != "", exit: pe.ExitNode}
 			if r := s.pings[pe.ID]; r != nil {
 				d.answered = true
 				if r.Err != "" {
@@ -3017,6 +3039,7 @@ func (m *mainUI) tailnetRipple() {
 				ui.Text(ms+" ms").Style(style.FontSize(11), style.TextColor(m.cFaint))
 			}
 		})
+		m.peerPingAction()
 	})
 }
 
@@ -3025,17 +3048,7 @@ func (m *mainUI) tailnetRipple() {
 // other than abroad marked in the accent's soft fill, so that a split
 // shows itself; how the address abroad rates; and which services take it.
 func (m *mainUI) ipSheet(runningFn func() bool) {
-	c := ui.Current()
 	s := &m.cty
-	ui.Effect(func() {
-		if runningFn() && !s.ipsAsked {
-			c.Post(func() {
-				if runningFn() && !s.ipsAsked {
-					m.loadExitIPs()
-				}
-			})
-		}
-	})
 	abroadFn := func() *tools.IPInfo {
 		_ = m.ctyIpsVer()
 		if e := s.ips["global"]; e != nil {
@@ -3047,10 +3060,7 @@ func (m *mainUI) ipSheet(runningFn func() bool) {
 		ui.Row().Style(style.Align(style.Center)).Children(func() {
 			m.splitBadge()
 			ui.Spacer()
-			loadingFn := func() bool {
-				_ = m.ctyIpsVer()
-				return slices.ContainsFunc(exitViews, func(v string) bool { return s.ips[v] != nil && s.ips[v].loading })
-			}
+			loadingFn := m.exitLoading
 			m.spinButton("reload", icRefreshCw, locales.CommonRefresh, loadingFn).Disabled(func() bool {
 				return loadingFn() || !runningFn()
 			}).OnClick(func() {
@@ -3063,16 +3073,14 @@ func (m *mainUI) ipSheet(runningFn func() bool) {
 			}
 		})
 	})
-	ui.DynamicOn(func() string {
+	ui.DynamicOn(func() *tools.IPQuality {
+		_ = m.ctyQualityVer()
 		if a := abroadFn(); a != nil {
-			return a.IP
+			return m.ipQualityOf(a.IP)
 		}
-		return ""
-	}, func(ip string) {
-		if ip == "" {
-			return
-		}
-		if q := m.ipQualityOf(ip); q != nil {
+		return nil
+	}, func(q *tools.IPQuality) {
+		if q != nil {
 			m.sheetSection("quality", 1, func() { m.riskPanel(q) })
 		}
 	})
@@ -3099,7 +3107,9 @@ func (m *mainUI) identityCard(v string, abroadFn func() *tools.IPInfo) {
 	stateFn := func() string {
 		e, in := entryFn()
 		switch {
-		case e == nil || (e.loading && in == nil):
+		case e == nil:
+			return "idle"
+		case e.loading && in == nil:
 			return "loading"
 		case in == nil:
 			return "err"
@@ -3111,6 +3121,8 @@ func (m *mainUI) identityCard(v string, abroadFn func() *tools.IPInfo) {
 		m.panelLabel(func() string { return m.T("connectivity.view." + v) })
 		ui.DynamicOn(stateFn, func(st string) {
 			switch st {
+			case "idle":
+				ui.Text("—").Style(style.FontSize(18), style.TextColor(m.cTextMuted))
 			case "loading":
 				m.skeleton(22).Style(style.Width(120))
 				m.skeleton(14).Style(style.Width(150))
@@ -3245,7 +3257,7 @@ func (m *mainUI) unlockStrip() {
 		ui.Row().Style(style.Align(style.Center)).Children(func() {
 			m.panelLabel(locales.ConnectivityUnlock)
 			ui.Spacer()
-			m.linkTo("connectivity", "", locales.NavConnectivity)
+			m.linkTo("connectivity", "unlock", locales.NavConnectivity)
 		})
 		cardGridItems(m, "unlock-grid", 190, func() []tools.Unlock {
 			_ = m.ctyUnlocksVer()

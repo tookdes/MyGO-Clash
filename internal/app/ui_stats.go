@@ -118,12 +118,19 @@ func (m *mainUI) countryName(cc string) string {
 	case "—", "":
 		return locales.StatsUnknownCountry()
 	}
+	return localizedRegionName(cc, i18n.Locale())
+}
+
+// The desktop locale may be unset at startup or unsupported by x/text.
+func localizedRegionName(cc, locale string) string {
 	r, err := language.ParseRegion(cc)
 	if err != nil {
 		return cc
 	}
-	if name := display.Regions(language.Make(i18n.Locale())).Name(r); name != "" {
-		return name
+	if names := display.Regions(language.Make(locale)); names != nil {
+		if name := names.Name(r); name != "" {
+			return name
+		}
 	}
 	return cc
 }
@@ -167,11 +174,11 @@ func (m *mainUI) statsView() {
 			sortBy = "conns"
 		}
 		q := usage.StatsQuery{
-			Range:  statsRanges[rng],
-			Top:    top,
-			Filter: s.applied.Get(),
-			Where:  s.where,
-			SortBy: sortBy,
+			Range:   statsRanges[rng],
+			Top:     top,
+			Filter:  s.applied.Get(),
+			Where:   s.where,
+			SortBy:  sortBy,
 			Devices: s.picked.Get(),
 		}
 		if rng == 4 {

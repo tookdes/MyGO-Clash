@@ -18,7 +18,6 @@ func ctyBench(tb testing.TB, cat, region string, busy bool) (*mainUI, *ui.Tester
 	m := &mainUI{}
 	m.state.Core.Status = coremgr.StatusRunning
 	s := &m.cty
-	s.started = true
 	s.exitAt = homeKey{ready: true}
 	s.ips = map[string]*exitIP{}
 	s.rounds, s.checking, s.results = map[string][]int{}, map[string]bool{}, map[string]unlockResult{}
@@ -44,6 +43,7 @@ func ctyBench(tb testing.TB, cat, region string, busy bool) (*mainUI, *ui.Tester
 		m.palSig.Set(m.pal)
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(m.cBg)).Children(func() { m.connectivityView() })
 	}, 1400, 900)
+	tb.Cleanup(tt.Close)
 	return m, tt
 }
 

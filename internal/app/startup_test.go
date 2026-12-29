@@ -42,23 +42,20 @@ func TestHomeDoesNotProbeBeforeReady(t *testing.T) {
 	}, 1080, 720)
 	tt.Frame()
 	tt.Frame()
-	if m.home.sitesTested || m.home.sitesBusy != 0 || m.cty.ipsAsked || m.cty.started || m.cty.sitesRun != 0 {
+	if m.home.sitesBusy != 0 || len(m.cty.ips) != 0 || m.cty.sitesRun != 0 || m.cty.speedBusy {
 		t.Fatal("startup checks ran without readiness")
-	}
-	m.ctyStart(true)
-	if m.cty.started {
-		t.Fatal("a running flag alone launched full checks")
 	}
 	if _, _, _, err := a.probeContext(t.Context()); !errors.Is(err, coremgr.ErrNotRunning) {
 		t.Fatalf("no direct fallback: %v", err)
 	}
 	testSites(t.Context(), "", nil, func(tools.SiteResult) { t.Error("unproxied site check") })
-	m.home.sitesBusy, m.home.sitesTested = 1, true
-	m.cty.sitesBusy, m.cty.started, m.cty.ipsAsked = true, true, true
+	m.home.sitesBusy = 1
+	m.home.testingNode.Set("node")
+	m.cty.sitesBusy = true
 	m.cty.checking["x"] = true
 	m.cty.ips["global"] = &exitIP{loading: true}
 	m.resetChecks()
-	if m.cty.started || m.cty.ipsAsked || m.cty.sitesBusy || len(m.cty.ips)+len(m.cty.checking) != 0 || m.home.sitesTested || m.home.sitesBusy != 0 {
+	if m.cty.sitesBusy || len(m.cty.ips)+len(m.cty.checking) != 0 || m.home.testingNode.Peek() != "" || m.home.sitesBusy != 0 {
 		t.Fatal("old checks left the new session busy")
 	}
 }

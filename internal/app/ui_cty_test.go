@@ -143,6 +143,7 @@ func TestSiteBarsGrowAndPulse(t *testing.T) {
 	s := m.cty.ensure()
 	s.sitesBusy = true
 	s.sitesRun = 1
+	s.siteTargets = map[string]bool{"google": true}
 	s.rounds = map[string][]int{}
 	s.roundsVer = 1
 	s.bumpRounds()
@@ -154,7 +155,7 @@ func TestSiteBarsGrowAndPulse(t *testing.T) {
 		m.ensure()
 		ui.Current().SetTheme(m.pal.Theme)
 		ui.Column().Style(style.Width(160), style.Padding(8)).Children(func() {
-			bars = m.siteBars(func() []int {
+			bars = m.siteBars("google", func() []int {
 				_ = m.ctyRoundsVer()
 				return s.rounds["google"]
 			}, 200, 26)
@@ -181,6 +182,7 @@ func TestSiteBarsGrowAndPulse(t *testing.T) {
 
 	// Complete the run: pulse loop must stop cleanly when sitesBusy becomes false.
 	s.sitesBusy = false
+	s.siteTargets = nil
 	s.roundsVer++
 	s.bumpRounds()
 	tt.Frame()

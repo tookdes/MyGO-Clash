@@ -56,7 +56,6 @@ type tailscalePage struct {
 	qrWait     time.Time // since when the login card waits for its link
 	qrBusy     bool      // a new link is being asked for
 	qrAsked    bool      // one was asked for as the card first showed
-	pingedAt   time.Time // when the home page's sheet last pinged the peers
 
 	pingsVer      *ui.Signal[uint64]
 	sysSig        *ui.Signal[*coreapi.TailscaleStatus]
@@ -826,11 +825,26 @@ func (m *mainUI) tsExitNode() {
 		if st == nil {
 			return exitOptsData{labels: labels, ids: ids, curLabel: labels[0]}
 		}
+		// The menu selects by label. Disambiguate identical short names
+		// (including the localized "None") without changing peer IDs.
+		counts := map[string]int{labels[0]: 1}
+		for _, pe := range st.Peers {
+			if pe.ExitNodeOption {
+				counts[pe.DisplayName()]++
+			}
+		}
 		count := 0
 		for _, pe := range st.Peers {
 			if pe.ExitNodeOption {
 				count++
-				l := pe.HostName
+				l := pe.DisplayName()
+				if counts[l] > 1 {
+					detail := pe.ID
+					if len(pe.TailscaleIPs) > 0 {
+						detail = pe.TailscaleIPs[0]
+					}
+					l += " · " + detail
+				}
 				if !pe.Online {
 					l += " (" + locales.TsOffline() + ")"
 				}
@@ -1057,12 +1071,12 @@ func (m *mainUI) tsPeers() {
 							ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(2)).Children(func() {
 								tagKeyFn := func() string {
 									pe, _ := peFn()
-									return fmt.Sprintf("%s|%v|%v|%d|%v|%s", pe.HostName, pe.ExitNode, pe.ExitNodeOption, len(pe.PrimaryRoutes), pe.Expired, strings.Join(pe.Tags, ","))
+									return fmt.Sprintf("%s|%s|%s|%v|%v|%d|%v|%s", pe.DisplayName(), pe.HostName, pe.DNSName, pe.ExitNode, pe.ExitNodeOption, len(pe.PrimaryRoutes), pe.Expired, strings.Join(pe.Tags, ","))
 								}
 								ui.DynamicOn(tagKeyFn, func(_ string) {
-									pe, _ := peFn()
+									pe := ui.Untrack(func() coreapi.TailscalePeer { p, _ := peFn(); return p })
 									ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Wrap(true)).Children(func() {
-										ui.Text(pe.HostName).Style(style.FontWeight(600), style.SingleLine(true))
+										ui.Text(pe.DisplayName()).Style(style.FontWeight(600), style.SingleLine(true)).Tooltip(strings.TrimSpace(pe.HostName + "\n" + pe.DNSName))
 										if pe.ExitNode {
 											m.badge(locales.TsUsingExit, "info")
 										} else if pe.ExitNodeOption {
@@ -1132,14 +1146,15 @@ func (m *mainUI) tsPeers() {
 							canFn := func() bool {
 								pe, _ := peFn()
 								_, mode := m.tsStatus()
-								return pe.Online && len(pe.TailscaleIPs) > 0 && mode != "off"
+								_ = m.tsPingsVer()
+								return !s.pinging[id] && pe.Online && len(pe.TailscaleIPs) > 0 && mode != "off"
 							}
 							m.spinButton("ping", icRadar, locales.TsPing, func() bool {
 								_ = m.tsPingsVer()
 								return s.pinging[id]
 							}).Disabled(func() bool { return !canFn() }).OnClick(func() {
 								pe, _ := peFn()
-								if len(pe.TailscaleIPs) == 0 {
+								if len(pe.TailscaleIPs) == 0 || s.pinging[id] || m.window() == nil {
 									return
 								}
 								s.pinging[id] = true
