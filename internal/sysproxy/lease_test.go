@@ -48,7 +48,7 @@ func fakeLease(t *testing.T) (*Lease, *fakeOS) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &fakeOS{keys: []target{{"Wi-Fi", web}, {"Ethernet", web}}, current: map[target]value{}}
+	b := &fakeOS{keys: []target{{Service: "Wi-Fi", Field: web}, {Service: "Ethernet", Field: web}}, current: map[target]value{}}
 	return &Lease{path: filepath.Join(t.TempDir(), "owned.bin"), sealer: s, os: b}, b
 }
 
@@ -234,7 +234,7 @@ func TestLeasePreservesNewBypassAcrossGuardRepair(t *testing.T) {
 	}
 }
 
-func TestLeaseRemovedServiceIsNotTransientFailure(t *testing.T) {
+func TestLeaseMissingLegacyServiceStaysPending(t *testing.T) {
 	l, _ := fakeLease(t)
 	l.os = &networkBackend{run: func(args ...string) (string, error) {
 		if args[1] == "removed" {
@@ -242,11 +242,11 @@ func TestLeaseRemovedServiceIsNotTransientFailure(t *testing.T) {
 		}
 		return "", errors.New("timeout")
 	}}
-	if err := l.restore([]change{{Target: target{"removed", web}}, {Target: target{"busy", web}}}); err == nil {
-		t.Fatal("timeout ignored")
+	if err := l.restore([]change{{Target: target{Service: "removed", Field: web}}, {Target: target{Service: "busy", Field: web}}}); !errors.Is(err, errRemovedService) {
+		t.Fatal("missing service ignored", err)
 	}
 	got, err := l.load()
-	if err != nil || len(got) != 1 || got[0].Target.Service != "busy" {
+	if err != nil || len(got) != 2 || got[0].Target.Service != "removed" || got[1].Target.Service != "busy" {
 		t.Fatal(got, err)
 	}
 }

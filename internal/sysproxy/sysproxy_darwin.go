@@ -28,6 +28,20 @@ func nativeBackend() backend {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		b.run = func(args ...string) (string, error) { return networkCommand(ctx, args...) }
 		b.services = func() ([]string, error) { return services(ctx) }
+		var query setupQuery = func(input string) (string, error) {
+			lookup, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			cmd := exec.CommandContext(lookup, "/usr/sbin/scutil")
+			cmd.Stdin = strings.NewReader(input)
+			cmd.WaitDelay = 300 * time.Millisecond
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				return "", fmt.Errorf("scutil service lookup: %w", err)
+			}
+			return string(out), nil
+		}
+		b.identities = sync.OnceValues(func() (serviceNames, error) { return setupServices(query) })
+		b.confirm = query.confirm
 		return cancel
 	}
 	return b

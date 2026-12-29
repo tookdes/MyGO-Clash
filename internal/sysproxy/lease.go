@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
@@ -16,7 +17,19 @@ import (
 // A native value is deliberately not Proxy: the latter loses the WinINet
 // bitmask, protocol-specific servers and inactive fields. On macOS each
 // network service and protocol is a separate unit of ownership.
-type target struct{ Service, Field string }
+type target struct {
+	Service, Field string
+	ServiceID      string `json:",omitempty"` // macOS Setup UUID; absent in legacy leases
+}
+
+// A name is only a lookup key for records made without a stable binding.
+func (k target) identity() target {
+	if k.ServiceID != "" {
+		k.Service = ""
+	}
+	return k
+}
+
 type value struct {
 	Flags               uint32 // raw WinINet flags, including auto-detect
 	Port                int    // per-protocol port on macOS
@@ -165,8 +178,22 @@ func (l *Lease) Set(p Proxy) error {
 		return errors.New("no proxy target available")
 	}
 	index := make(map[target]int, len(old))
+	var bound []string
 	for i, c := range old {
-		index[c.Target] = i
+		index[c.Target.identity()] = i
+		if c.Target.ServiceID != "" {
+			bound = append(bound, c.Target.Service)
+		}
+	}
+	// Never downgrade an existing binding on a mode switch. A missing
+	// service stays in next without blocking independent targets.
+	keys = slices.DeleteFunc(keys, func(k target) bool {
+		return k.ServiceID == "" && slices.ContainsFunc(bound, func(name string) bool {
+			return strings.EqualFold(name, k.Service)
+		})
+	})
+	if len(keys) == 0 {
+		return errServiceIdentity
 	}
 	next := append([]change(nil), old...)
 	type step struct {
@@ -174,6 +201,7 @@ func (l *Lease) Set(p Proxy) error {
 		from, to value
 	}
 	var steps []step
+	bindingsChanged := false
 	for _, k := range keys {
 		cur, err := l.os.read(k)
 		if err != nil {
@@ -184,7 +212,15 @@ func (l *Lease) Set(p Proxy) error {
 			return err
 		}
 		c := change{Target: k, Original: cur, Written: want}
-		if i, ok := index[k]; ok {
+		i, ok := index[k.identity()]
+		if !ok && k.ServiceID != "" {
+			// Upgrade an exact-name legacy entry, never a different UUID.
+			i, ok = index[target{Service: k.Service, Field: k.Field}]
+		}
+		if ok {
+			if old[i].Target != k {
+				bindingsChanged = true
+			}
 			if original, owned := old[i].restoreValue(cur); owned {
 				c.Original = original
 				if cur != want {
@@ -199,7 +235,7 @@ func (l *Lease) Set(p Proxy) error {
 			steps = append(steps, step{k, cur, want})
 		}
 	}
-	if len(steps) == 0 {
+	if len(steps) == 0 && !bindingsChanged {
 		return nil
 	}
 	if err = l.save(next); err != nil {
@@ -272,6 +308,13 @@ func (l *Lease) writeVerified(k target, to value) error {
 }
 
 func (l *Lease) undo(k target, from, to value) error {
+	if b, ok := l.os.(*networkBackend); ok && k.ServiceID != "" {
+		var err error
+		k, err = b.resolve(k)
+		if err != nil {
+			return err
+		}
+	}
 	cur, err := l.os.read(k)
 	if err != nil {
 		return err
@@ -290,15 +333,25 @@ func (l *Lease) restore(changes []change) error {
 	var pending []change
 	var failures error
 	for _, c := range changes {
-		cur, err := l.os.read(c.Target)
-		// Only an explicit missing-service response retires that entry.
-		// A timeout or an unavailable interface must remain retryable.
-		if errors.Is(err, errRemovedService) {
-			continue
+		key := c.Target
+		var err error
+		if b, ok := l.os.(*networkBackend); ok && key.ServiceID != "" {
+			key, err = b.resolve(key)
 		}
-		if err == nil && cur != c.Original {
-			if original, owned := c.restoreValue(cur); owned {
-				err = l.writeVerified(c.Target, original)
+		// A missing name can mean a rename. Keep the original entry for
+		// retry on any resolution or networksetup error.
+		var cur value
+		if err == nil {
+			cur, err = l.os.read(key)
+		}
+		if err == nil {
+			original, owned := c.restoreValue(cur)
+			if cur != c.Original && owned {
+				err = l.writeVerified(key, original)
+			} else if b, ok := l.os.(*networkBackend); ok && key.ServiceID != "" && b.confirm != nil {
+				// Even a no-write retirement needs a current binding: the name
+				// may have changed hands while restoring earlier services.
+				err = b.confirm(key)
 			}
 		}
 		if err != nil {

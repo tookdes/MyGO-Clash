@@ -10,9 +10,11 @@ import (
 // Keep the command boundary injectable: parser, failure and multi-service
 // rollback tests must not touch any real interface (including on macOS).
 type networkBackend struct {
-	begin    func() func()
-	services func() ([]string, error)
-	run      func(...string) (string, error)
+	begin      func() func()
+	services   func() ([]string, error)
+	identities func() (serviceNames, error)
+	confirm    func(target) error
+	run        func(...string) (string, error)
 }
 
 var errRemovedService = errors.New("macOS network service no longer exists")
@@ -31,13 +33,31 @@ func (b networkBackend) targets(p Proxy) ([]target, error) {
 		return nil, err
 	}
 	var keys []target
-	for _, svc := range svcs {
+	for i, svc := range svcs {
+		unique := true
+		for j, other := range svcs {
+			if i != j && strings.EqualFold(svc, other) {
+				unique = false
+				break
+			}
+		}
+		if !unique || svc == "" {
+			continue
+		}
+		key, err := b.resolve(target{Service: svc})
+		if err != nil {
+			continue // conflicting Setup names are not safe even by name
+		}
 		for _, field := range []string{web, secureWeb, socks, auto, domains} {
 			if field == domains && p.PAC != "" {
 				continue
 			}
-			keys = append(keys, target{svc, field})
+			key.Field = field
+			keys = append(keys, key)
 		}
+	}
+	if len(keys) == 0 {
+		return nil, errServiceIdentity
 	}
 	return keys, nil
 }
@@ -114,6 +134,15 @@ func (networkBackend) plan(k target, _ value, p Proxy) (value, error) {
 }
 
 func (b networkBackend) write(k target, v value) error {
+	set := func(args ...string) error {
+		if k.ServiceID != "" && b.confirm != nil {
+			if err := b.confirm(k); err != nil {
+				return err
+			}
+		}
+		_, err := b.run(args...)
+		return err
+	}
 	var args []string
 	switch k.Field {
 	case domains:
@@ -126,7 +155,7 @@ func (b networkBackend) write(k target, v value) error {
 		if v.PAC == "" {
 			args = []string{"-setautoproxystate", k.Service, "off"}
 		} else {
-			if _, err := b.run("-setautoproxyurl", k.Service, v.PAC); err != nil {
+			if err := set("-setautoproxyurl", k.Service, v.PAC); err != nil {
 				return err
 			}
 			args = []string{"-setautoproxystate", k.Service, "on"}
@@ -140,6 +169,5 @@ func (b networkBackend) write(k target, v value) error {
 	default:
 		return errors.New("invalid macOS proxy field")
 	}
-	_, err := b.run(args...)
-	return err
+	return set(args...)
 }
