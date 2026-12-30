@@ -8,12 +8,29 @@
 ; Keep the ids of installer.nsi in step: ReinstTitle, ReinstSubtitle,
 ; ReinstSame, ReinstOlder, ReinstUnknown, ReinstNewer, OptRepair,
 ; OptUninstall, OptUpgrade, OptDowngrade, OptClean, RunningMsg, CloseFailed,
-; UninstallFailed, DesktopShortcut, DeleteData, ServiceAsk, ServiceLeft.
+; UninstallFailed, DesktopShortcut, DeleteData, ServiceAsk, ServiceLeft, RestoreFailed.
 
 !macro LS lang id text
   LangString ${id} ${LANG_${lang}} "${text}"
   LangString un.${id} ${LANG_${lang}} "${text}"
 !macroend
+
+LangString un.RestoreFailed ${LANG_ENGLISH} "Network settings could not be restored. The app and data were kept. Open the app, turn off the system proxy and WebRTC protection, quit and retry."
+LangString un.RestoreFailed ${LANG_SIMPCHINESE} "无法恢复网络设置，已保留程序和数据。请打开应用，关闭系统代理和 WebRTC 防护，退出后重试。"
+LangString un.RestoreFailed ${LANG_TRADCHINESE} "無法還原網路設定，已保留程式與資料。請開啟應用程式，關閉系統代理和 WebRTC 防護，結束後重試。"
+LangString un.RestoreFailed ${LANG_JAPANESE} "ネットワーク設定を復元できません。アプリとデータは保持されました。システムプロキシと WebRTC 保護をオフにして、アプリを終了後に再試行してください。"
+LangString un.RestoreFailed ${LANG_KOREAN} "네트워크 설정을 복원하지 못했습니다. 앱과 데이터를 유지했습니다. 시스템 프록시와 WebRTC 보호를 끄고 앱을 종료한 뒤 다시 시도하세요."
+LangString un.RestoreFailed ${LANG_RUSSIAN} "Не удалось восстановить настройки сети. Приложение и данные сохранены. Отключите системный прокси и защиту WebRTC, закройте приложение и повторите попытку."
+LangString un.RestoreFailed ${LANG_GERMAN} "Netzwerkeinstellungen konnten nicht wiederhergestellt werden. App und Daten bleiben erhalten. Systemproxy und WebRTC-Schutz deaktivieren, App beenden und erneut versuchen."
+LangString un.RestoreFailed ${LANG_FRENCH} "Impossible de rétablir les paramètres réseau. L’application et les données sont conservées. Désactivez le proxy système et la protection WebRTC, quittez l’application et réessayez."
+LangString un.RestoreFailed ${LANG_SPANISH} "No se pudo restaurar la red. Se conservaron la aplicación y sus datos. Desactive el proxy del sistema y la protección WebRTC, cierre la aplicación e inténtelo de nuevo."
+LangString un.RestoreFailed ${LANG_PORTUGUESEBR} "Não foi possível restaurar a rede. O aplicativo e os dados foram mantidos. Desative o proxy do sistema e a proteção WebRTC, feche o aplicativo e tente novamente."
+LangString un.RestoreFailed ${LANG_ITALIAN} "Impossibile ripristinare la rete. App e dati conservati. Disattiva il proxy di sistema e la protezione WebRTC, chiudi l’app e riprova."
+LangString un.RestoreFailed ${LANG_TURKISH} "Ağ ayarları geri yüklenemedi. Uygulama ve veriler korundu. Sistem ara sunucusunu ve WebRTC korumasını kapatın, uygulamadan çıkıp tekrar deneyin."
+LangString un.RestoreFailed ${LANG_VIETNAMESE} "Không thể khôi phục cài đặt mạng. Đã giữ lại ứng dụng và dữ liệu. Tắt proxy hệ thống và bảo vệ WebRTC, thoát ứng dụng rồi thử lại."
+LangString un.RestoreFailed ${LANG_INDONESIAN} "Pengaturan jaringan gagal dipulihkan. Aplikasi dan data dipertahankan. Matikan proksi sistem dan perlindungan WebRTC, keluar dari aplikasi, lalu coba lagi."
+LangString un.RestoreFailed ${LANG_FARSI} "تنظیمات شبکه بازیابی نشد. برنامه و داده‌ها حفظ شدند. پراکسی سیستم و محافظت WebRTC را خاموش کنید، از برنامه خارج شوید و دوباره تلاش کنید."
+LangString un.RestoreFailed ${LANG_ARABIC} "تعذرت استعادة إعدادات الشبكة. تم الاحتفاظ بالتطبيق والبيانات. عطّل وكيل النظام وحماية WebRTC، ثم أغلق التطبيق وأعد المحاولة."
 
 ; ---- English ----
 !insertmacro LS ENGLISH ReinstTitle "Already installed"

@@ -52,6 +52,9 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 	_ = SettingsEvent.Broadcast(cur)
 	a.main.refresh()
 	logSwitches(ctx, old, cur)
+	if !reflect.DeepEqual(old.WiFiRules, cur.WiFiRules) {
+		wifiRulesChanged()
+	}
 	changed := func(f func(config.Settings) any) bool { return !reflect.DeepEqual(f(old), f(cur)) }
 	var errs []error
 
@@ -803,6 +806,16 @@ func (a *App) applyWebRTC(st config.Settings) {
 	if a.setSysProxy != nil {
 		// A simulated system proxy must never write real browser policies.
 		return
+	}
+	// Serialize with releaseSystem: a late startup callback or settings
+	// change must not reinstate browser policy after quit.
+	a.sysproxyMu.Lock()
+	defer a.sysproxyMu.Unlock()
+	if a.isReleased() || a.dirs.Data == "" {
+		return
+	}
+	if a.settings != nil {
+		st = a.settings.Get()
 	}
 	h := webrtcHandling(st, a.snapshot().TunAvailable)
 	if err := webrtc.Apply(h, filepath.Join(a.dirs.Data, "webrtc-policy.json")); err != nil {

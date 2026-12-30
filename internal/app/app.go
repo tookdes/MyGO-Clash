@@ -108,6 +108,7 @@ type App struct {
 	tunApplying atomic.Int32  // in-flight TUN applies/restarts; tray keeps expected state until 0
 
 	lastSysApplied bool
+	policyPending  bool        // retry a failed browser restore during cleanup
 	proxyPending   bool        // a failed restore must be retried even after saving "off"
 	proxyRetry     *time.Timer // pending restoration, under sysproxyMu
 	proxyRetryWait time.Duration
@@ -141,6 +142,9 @@ func Main() {
 		return // asked to quit an app that is not running
 	}
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
+		if slices.Contains(args, "restore-network") {
+			return // recovery refuses to run alongside a live app
+		}
 		for _, arg := range args {
 			if arg == quitArg {
 				// The Windows installer and uninstaller ask the running app
@@ -210,10 +214,18 @@ func (a *App) start() {
 				err = errors.Join(err, restoreErr)
 			}
 		}
+		if a.dirs.Data != "" {
+			err = errors.Join(err, webrtc.Apply(webrtc.Unset, filepath.Join(a.dirs.Data, "webrtc-policy.json")))
+		}
 		log.Printf("start: %v", err)
 		mygo.Dialog.Error("MyGO-Clash cannot start", err.Error())
 		mygo.App.Exit(1)
 		return
+	}
+	// A previous unclean exit may have left browser policies in place.
+	// Recover before even starting the core: its configuration may fail.
+	if st := a.settings.Get(); webrtcHandling(st, true) == webrtc.Unset {
+		a.applyWebRTC(st)
 	}
 	close(a.ready)
 	// The proxy serves the whole system from the tray: macOS's App Nap
@@ -238,11 +250,15 @@ func (a *App) start() {
 	}
 	a.registerHotkeys(st)
 	a.watchWake()
-	a.watchWiFi()
 	if a.proxyLease != nil || !st.SystemProxy.Enabled {
 		go a.clearStaleProxy(st)
 	}
-	go a.startCore(context.Background())
+	go func() {
+		a.startCore(context.Background())
+		// A native WLAN snapshot can arrive immediately. Don't let a
+		// matching TUN rule run before the first service check completes.
+		a.watchWiFi()
+	}()
 	go a.profiles.RunScheduler(a.ctx, a.onProfileUpdated)
 	go a.background()
 	a.syncer.start()
@@ -656,7 +672,7 @@ func (a *App) releaseSystem() {
 	a.mu.Unlock()
 	a.sysproxyMu.Lock()
 	defer a.sysproxyMu.Unlock()
-	if done && !a.proxyPending {
+	if done && !a.proxyPending && !a.policyPending {
 		return
 	}
 	a.stopProxyRetry()
@@ -672,11 +688,13 @@ func (a *App) releaseSystem() {
 	if !a.proxyPending {
 		a.pac.Close()
 	}
-	// Only the first call owns browser cleanup. Simulations never touch it.
-	if done || a.setSysProxy != nil {
+	// Retry a failed policy cleanup on quit. Simulations never touch it.
+	if (done && !a.policyPending) || a.setSysProxy != nil || a.dirs.Data == "" {
 		return
 	}
-	if err := webrtc.Apply(webrtc.Unset, filepath.Join(a.dirs.Data, "webrtc-policy.json")); err != nil {
+	err := webrtc.Apply(webrtc.Unset, filepath.Join(a.dirs.Data, "webrtc-policy.json"))
+	a.policyPending = err != nil
+	if err != nil {
 		log.Printf("webrtc policy: %v", err)
 	}
 }

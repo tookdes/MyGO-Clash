@@ -545,6 +545,19 @@ FunctionEnd
 
 Section "Uninstall"
   Call un.EnsureAppClosed
+  ; Restore only values still owned by this user, even when the GUI had
+  ; crashed. Never erase an unresolved recovery record or its DPAPI key.
+  ${If} ${FileExists} "$APPDATA\${PRODUCT_NAME}\system-proxy.bin"
+  ${OrIf} ${FileExists} "$APPDATA\${PRODUCT_NAME}\webrtc-policy.json"
+    ClearErrors
+    ExecWait '"$INSTDIR\${MAIN_EXE}" restore-network' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "$(un.RestoreFailed)" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  ${EndIf}
   Call un.RemoveService
 
   Push "$SMPROGRAMS\${PRODUCT_NAME}.lnk"

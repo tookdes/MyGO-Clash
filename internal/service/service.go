@@ -60,7 +60,9 @@ const (
 // recovery actions. An older service cannot acquire them from a GUI update.
 // Revision 8 reports a core as running until Wait confirms exit and refuses
 // replacement or self-update while the previous process is still alive.
-const Revision = 8
+// Revision 9 binds updates to the fork's own key, reports the key to the
+// app, and accepts rule edits only against the displayed configuration.
+const Revision = 9
 
 // Status describes the service.
 type Status struct {
@@ -68,6 +70,7 @@ type Status struct {
 	Revision int    `json:"revision"`
 	// Updates reports that the service updates itself (see Client.Update).
 	Updates     bool      `json:"updates"`
+	UpdateKey   string    `json:"updateKey,omitempty"` // public key only
 	Name        string    `json:"name"`
 	PID         int       `json:"pid"`
 	StartedAt   time.Time `json:"startedAt"`
@@ -168,22 +171,26 @@ func (c *Client) StopCore(ctx context.Context, pid int) error {
 	return c.do(ctx, http.MethodPost, fmt.Sprintf("%s?pid=%d", PathCoreStop, pid), nil, nil)
 }
 
-// ErrNotInstalled is returned by Installed when the service is not.
+// ErrNotInstalled means no service was found. A Windows pipe failure
+// alone is not sufficient evidence: the service may still be starting.
 var ErrNotInstalled = errors.New("the service is not installed")
 
 // Check reports the service's status, or why it cannot be used.
 func Check(ctx context.Context, slug string) (Status, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	client := NewClient(slug)
 	defer client.hc.CloseIdleConnections()
-	s, err := client.Status(ctx)
-	if err != nil {
-		var ae *coreapi.APIError
-		if errors.As(err, &ae) && ae.Status == http.StatusForbidden {
-			return s, fmt.Errorf("the service belongs to another user: %s", ae.Message)
-		}
-		return s, ErrNotInstalled
+	s, err := checkStatus(ctx, slug, client.Status)
+	var ae *coreapi.APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusForbidden {
+		return s, fmt.Errorf("the service belongs to another user: %s", ae.Message)
 	}
-	return s, nil
+	return s, err
+}
+
+type statusProbe func(context.Context) (Status, error)
+
+func (probe statusProbe) attempt(ctx context.Context) (Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return probe(ctx)
 }

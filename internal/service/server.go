@@ -102,20 +102,30 @@ func Run(ctx context.Context, cfg Config) error {
 	mux.HandleFunc("POST "+PathUpdateStage, s.handleUpdateStage)
 	mux.HandleFunc("POST "+PathUpdateApply, s.handleUpdateApply)
 	mux.Handle("/", s.proxy)
+	log.Printf("service %s %s listening on %s for %s", cfg.Slug, Version, p.Socket, cfg.Owner)
+	return s.serve(ctx, ln, s.authorize(mux))
+}
+
+func (s *server) serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
+	ctx, cancelRequests := context.WithCancel(ctx)
 	srv := &http.Server{
-		Handler:           s.authorize(mux),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		ConnContext:       connContext,
 	}
-	go func() {
-		<-ctx.Done()
+	// Shutdown closes the listener before waiting for handlers, so Serve
+	// returns and starts core cleanup concurrently with HTTP draining.
+	context.AfterFunc(ctx, func() {
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(sctx)
-	}()
-	log.Printf("service %s %s listening on %s for %s", cfg.Slug, Version, p.Socket, cfg.Owner)
-	err = srv.Serve(ln)
+		if err := srv.Shutdown(sctx); err != nil {
+			_ = srv.Close()
+		}
+	})
+	err := srv.Serve(ln)
+	cancelRequests() // also unblock in-flight starts on listener failure
 	stopErr := s.stopCore()
 	if errors.Is(err, http.ErrServerClosed) {
 		return stopErr
@@ -137,7 +147,7 @@ func (s *server) authorize(next http.Handler) http.Handler {
 func (s *server) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Status{Version: Version, Revision: Revision, Updates: UpdateKey != "", Name: s.cfg.Slug, PID: os.Getpid(), StartedAt: s.started, CoreError: s.coreErr, Home: s.paths.Home}
+	st := Status{Version: Version, Revision: Revision, Updates: UpdateKey != "", UpdateKey: UpdateKey, Name: s.cfg.Slug, PID: os.Getpid(), StartedAt: s.started, CoreError: s.coreErr, Home: s.paths.Home}
 	if s.core != nil {
 		select {
 		case <-s.coreDone:

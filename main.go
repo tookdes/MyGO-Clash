@@ -8,7 +8,6 @@ package main
 
 import (
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -39,13 +38,9 @@ func main() {
 		version = v // linked by mygo build from mygo.json
 	}
 	app.Version, corehost.AppVersion, service.Version = version, version, version
-	var cfg struct {
-		Updates struct {
-			PublicKey string `json:"publicKey"`
-		} `json:"updates"`
-	}
-	if json.Unmarshal(config, &cfg) == nil && !mygo.IsDev() {
-		service.UpdateKey = cfg.Updates.PublicKey
+	if err := app.ConfigureUpdates(config, mygo.IsDev()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 	if len(os.Args) > 1 {
 		var err error
@@ -56,6 +51,8 @@ func main() {
 			err = corehost.Run(os.Stdin)
 		case "version": // asked by the service of the update it takes
 			fmt.Println(version)
+		case "restore-network":
+			err = app.RestoreNetwork()
 		case "service":
 			if len(os.Args) < 3 {
 				err = errors.New("usage: service run|install|uninstall --name NAME --owner USER")

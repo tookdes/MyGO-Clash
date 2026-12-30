@@ -8,6 +8,8 @@ package app
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,13 +31,37 @@ import (
 	"golang.org/x/mod/semver"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
+	"github.com/mygo-clash/mygo-clash/internal/service"
 )
 
-// ReleasesURL is where every version can be downloaded, for installs that
-// cannot update themselves.
-const ReleasesURL = "https://github.com/Souitou-iop/MyGO-Clash/releases"
+var (
+	ReleasesURL, releasesAPI string
+	repoName                 = regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$`)
+)
 
-const releasesAPI = "https://api.github.com/repos/Souitou-iop/MyGO-Clash/releases"
+// ConfigureUpdates runs once, before any app, service or updater starts.
+// MyGo links its own feed from the very same embedded mygo.json. Never
+// fall back to another repository or trust a key from the network.
+func ConfigureUpdates(data []byte, dev bool) error {
+	var cfg struct {
+		Updates struct{ GitHub, PublicKey, TagPrefix, URL string }
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("embedded update configuration: %w", err)
+	}
+	u := cfg.Updates
+	key, err := base64.StdEncoding.DecodeString(u.PublicKey)
+	if err != nil || len(key) != ed25519.PublicKeySize || !repoName.MatchString(u.GitHub) || u.URL != "" || (u.TagPrefix != "" && u.TagPrefix != "v") {
+		return errors.New("invalid embedded update channel or signing key")
+	}
+	ReleasesURL = "https://github.com/" + u.GitHub + "/releases"
+	releasesAPI = "https://api.github.com/repos/" + u.GitHub + "/releases"
+	service.UpdateKey = ""
+	if !dev {
+		service.UpdateKey = u.PublicKey
+	}
+	return nil
+}
 
 const firstNativeRelease = "v1.0.0"
 

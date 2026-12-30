@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/config"
@@ -38,23 +39,6 @@ func parseAirportNetwork(out string) string {
 	return ""
 }
 
-// parseNetshInterfaces reads the SSID out of netsh's answer. The labels are
-// localized, but the field keeps the literal SSID on every locale met so
-// far; only a field NAMED SSID counts, so BSSID and networks whose name
-// mentions it stay out of the way.
-func parseNetshInterfaces(out string) string {
-	for _, line := range strings.Split(out, "\n") {
-		label, value, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(label) != "SSID" {
-			continue
-		}
-		if v := strings.TrimSpace(value); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 // parseNmcliWiFi reads the ssid of the active network: the line that starts
 // with "yes:", unescaping the colons nmcli escapes.
 func parseNmcliWiFi(out string) string {
@@ -70,50 +54,99 @@ func parseNmcliWiFi(out string) string {
 	return ""
 }
 
-func wifiSSID() (string, error) {
-	return readWiFi(context.Background())
-}
+// The desktop process has one settings store. Coalesce edits; the watcher
+// always reads the latest rules and never runs actions on the setter's stack.
+var wifiRuleChanges = make(chan struct{}, 1)
 
-func readWiFi(parent context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
-	defer cancel()
-	ssid, err := wifiSSIDContext(ctx)
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+func wifiRulesChanged() {
+	select {
+	case wifiRuleChanges <- struct{}{}:
+	default:
 	}
-	return ssid, err
 }
 
-// watchWiFi acts on the Wi-Fi networks the rules name: when the computer
-// joins one of them, the rule's actions run once. The watcher sleeps while
-// there are no rules, and the network is asked every few seconds while
-// there are. The first read of a session counts as a join, so the state
-// fits the network the computer woke up on.
+type wifiFeed struct {
+	changed chan struct{}
+	left    atomic.Bool // keep a disconnect even when a quick rejoin coalesces
+	read    func(context.Context) (string, error)
+	close   func()
+	poll    time.Duration // only platforms without native events
+}
+
 func (a *App) watchWiFi() {
-	go func() {
-		last := ""
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-a.ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			rules := a.settings.Get().WiFiRules
-			if len(rules) == 0 {
-				continue
-			}
-			ssid, err := readWiFi(a.ctx)
-			if err != nil || ssid == "" || ssid == last {
-				continue
-			}
-			if r := matchWiFiRule(rules, ssid); r != nil {
-				a.applyWiFiRule(ssid, r)
-			}
-			last = ssid
+	go runWiFi(a.ctx, wifiRuleChanges, func() []config.WiFiRule {
+		return a.settings.Get().WiFiRules
+	}, openWiFi, a.applyWiFiRule)
+}
+
+func runWiFi(ctx context.Context, edits <-chan struct{}, rules func() []config.WiFiRule, open func() (*wifiFeed, error), apply func(string, *config.WiFiRule)) {
+	var feed *wifiFeed
+	var events <-chan struct{}
+	var timer <-chan time.Time
+	last := ""
+	retry := time.Second
+	stop := func() {
+		if feed != nil {
+			feed.close()
+			feed, events = nil, nil
 		}
-	}()
+	}
+	defer stop()
+	for ctx.Err() == nil {
+		timer = nil
+		if !hasWiFiRules(rules()) {
+			stop()
+			last, retry = "", time.Second
+		} else {
+			var err error
+			if feed == nil {
+				feed, err = open()
+			}
+			if err == nil {
+				events = feed.changed
+				if feed.left.Swap(false) {
+					last = ""
+				}
+				var ssid string
+				ssid, err = feed.read(ctx)
+				if err == nil && ctx.Err() == nil {
+					retry = time.Second
+					if ssid != last {
+						last = ssid // a confirmed disconnect re-arms the rule
+						if rule := matchWiFiRule(rules(), ssid); rule != nil {
+							apply(ssid, rule)
+						}
+					}
+					if feed.poll > 0 {
+						timer = time.After(feed.poll)
+					}
+				}
+			}
+			if err != nil {
+				// A failed read is not a disconnect. Reopen stale service
+				// handles with backoff, without replaying the previous rule.
+				stop()
+				timer = time.After(retry)
+				retry = min(retry*2, time.Minute)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-edits:
+		case <-events:
+		case <-timer:
+		}
+	}
+}
+
+func hasWiFiRules(rules []config.WiFiRule) bool {
+	for _, r := range rules {
+		if r.SSID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // matchWiFiRule finds the rule of a network, the first that names it.
@@ -145,7 +178,7 @@ func (a *App) applyWiFiRule(ssid string, r *config.WiFiRule) {
 		}
 	}
 	if r.SysProxy != nil || r.Tun != nil {
-		_, _ = a.updateSettings(ctx, func(s *config.Settings) {
+		_, err := a.updateSettings(ctx, func(s *config.Settings) {
 			if r.SysProxy != nil {
 				s.SystemProxy.Enabled = *r.SysProxy
 			}
@@ -153,11 +186,15 @@ func (a *App) applyWiFiRule(ssid string, r *config.WiFiRule) {
 				s.Tun.Enabled = *r.Tun
 			}
 		})
-		if r.SysProxy != nil {
-			parts = append(parts, tr(a, "systemProxy"))
-		}
-		if r.Tun != nil {
-			parts = append(parts, tr(a, "tun"))
+		if err != nil {
+			a.notifyErr("settings/network", tr(a, "applyFailed"), err)
+		} else {
+			if r.SysProxy != nil {
+				parts = append(parts, tr(a, "systemProxy"))
+			}
+			if r.Tun != nil {
+				parts = append(parts, tr(a, "tun"))
+			}
 		}
 	}
 	if r.Mode != "" {

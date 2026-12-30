@@ -51,6 +51,12 @@ func (a *App) bootstrap(mode string) coreapi.Bootstrap {
 	return b
 }
 
+// Matching the service protocol alone is insufficient: an upstream or
+// pre-rotation SYSTEM service must be replaced with administrator consent.
+func compatibleService(st service.Status, key string) bool {
+	return st.Revision == service.Revision && st.UpdateKey == key && st.Updates == (key != "")
+}
+
 // checkService asks the service how it is and records it.
 func (a *App) checkService(ctx context.Context) ServiceState {
 	s := ServiceState{Supported: serviceSupported(), Updating: a.svcUpdating.Load()}
@@ -59,7 +65,7 @@ func (a *App) checkService(ctx context.Context) ServiceState {
 		switch {
 		case err == nil:
 			s.Installed, s.Version = true, st.Version
-			s.Outdated = st.Revision != service.Revision
+			s.Outdated = !compatibleService(st, service.UpdateKey)
 			s.Behind = !s.Outdated && st.Version != Version
 		case !errors.Is(err, service.ErrNotInstalled):
 			s.Installed, s.Error = true, err.Error()
@@ -80,6 +86,9 @@ func (a *App) launcher(ctx context.Context) coremgr.Launcher {
 	a.updateServiceQuietly(svc)
 	if st.CoreMode != "sidecar" && svc.Usable() {
 		return coremgr.ServiceLauncher{Client: service.NewClient(a.slug)}
+	}
+	if runtime.GOOS == "windows" && st.CoreMode != "sidecar" && svc.Error != "" && ctx.Err() == nil {
+		a.notify(Notice{Level: "warning", Message: tr(a, "serviceFallback"), Detail: svc.Error, Action: "repair-service", Page: "settings/network"})
 	}
 	if st.CoreMode != "sidecar" && svc.Installed && svc.Outdated && !a.inFront() && a.outdatedTold.CompareAndSwap(false, true) {
 		// The window offers to update it when it opens; away, a

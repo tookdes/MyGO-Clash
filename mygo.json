@@ -2,7 +2,7 @@
   "name": "MyGO-Clash",
   "slug": "mygo-clash",
   "identifier": "io.mygo.clash",
-  "version": "1.2.5-test.5",
+  "version": "1.2.5-test.6",
   "copyright": "© 2026 MyGO-Clash contributors. GPL-3.0.",
   "i18n": {
     "dir": "internal/app/locales",
@@ -14,8 +14,8 @@
     "mygo-clash"
   ],
   "updates": {
-    "publicKey": "B4Cn0yDCrLOQ4HQq2O9u7hXbWT2jZ9D0sg4eNxzoJ1c=",
-    "github": "Souitou-iop/MyGO-Clash"
+    "publicKey": "YoSB66dWIxN+8+WqhH4qxzeYOWSTpRQ1NaW39aJDC/g=",
+    "github": "tookdes/MyGO-Clash"
   },
   "linux": {
     "comment": "A Clash Meta (mihomo) client with Tailscale and encrypted sync",

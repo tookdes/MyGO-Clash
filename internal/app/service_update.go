@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"time"
@@ -46,14 +47,26 @@ func (a *App) updateServiceQuietly(svc ServiceState) {
 	}()
 }
 
+// GitHub release assets are single path components. A manifest may come
+// through a mirror, but it cannot redirect the initial request to another
+// repository or a local URL. The service still verifies the archive.
+func releaseAsset(base, raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.HasPrefix(raw, base) || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	name, err := url.PathUnescape(strings.TrimPrefix(raw, base))
+	return err == nil && name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
+}
+
 func (a *App) updateService(ctx context.Context) error {
 	client := service.NewClient(a.slug)
 	st, err := client.Status(ctx)
 	if err != nil {
 		return err
 	}
-	if !st.Updates {
-		return fmt.Errorf("the service of version %s cannot update itself", st.Version)
+	if !st.Updates || service.UpdateKey == "" || st.UpdateKey != service.UpdateKey {
+		return fmt.Errorf("the service of version %s requires an administrator to change update channel", st.Version)
 	}
 
 	// The manifest of this version's release, which the app's updates
@@ -68,7 +81,7 @@ func (a *App) updateService(ctx context.Context) error {
 	if err := getJSON(ctx, base+"update-"+runtime.GOOS+"-"+runtime.GOARCH+".json", &m); err != nil {
 		return err
 	}
-	if m.Version != Version || m.URL == "" || m.Signature == "" || m.Size <= 0 {
+	if m.Version != Version || !releaseAsset(base, m.URL) || m.Signature == "" || m.Size <= 0 || m.Size > 1<<30 {
 		return errors.New("the release has no update of this version")
 	}
 	body, err := get(ctx, m.URL)
@@ -98,18 +111,23 @@ func (a *App) updateService(ctx context.Context) error {
 		return err
 	}
 	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
+	updated := false
+	for time.Now().Before(deadline) && ctx.Err() == nil {
 		time.Sleep(500 * time.Millisecond)
-		if s := a.checkService(ctx); s.Usable() && !s.Behind {
+		if s := a.checkService(ctx); s.Usable() && s.Version == Version {
+			updated = true
 			break
 		}
 	}
-	log.Printf("service: updated to %s", a.checkService(ctx).Version)
 	// The core moves back to the service, or to it from the app, where an
 	// outdated service had left it.
 	if a.settings.Get().CoreMode != "sidecar" {
 		a.startCoreLocked(a.ctx)
 	}
+	if !updated {
+		return errors.New("could not confirm updated service version and channel")
+	}
+	log.Printf("service: updated to %s", Version)
 	return nil
 }
 

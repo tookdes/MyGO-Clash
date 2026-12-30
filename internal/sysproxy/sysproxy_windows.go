@@ -1,6 +1,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -122,12 +123,22 @@ type lanBackend struct{}
 func nativeBackend() backend                       { return lanBackend{} }
 func (lanBackend) targets(Proxy) ([]target, error) { return []target{{Field: "LAN"}}, nil }
 func (lanBackend) read(target) (value, error) {
-	v, err := queryLAN(perConnFlagsUI)
-	if err != nil {
-		return queryLAN(perConnFlags)
-	}
-	return v, nil
+	return readLAN(queryLAN)
 }
+
+// WinINet specifies FLAGS_UI for reading the user's configured WPAD bit
+// and FLAGS for writing. FLAGS can report effective detection instead. Do
+// not switch views mid-lease on an unrelated query failure.
+func readLAN(query func(uint32) (value, error)) (value, error) {
+	v, err := query(perConnFlagsUI)
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
+		return query(perConnFlags)
+	}
+	return v, err
+}
+
+// WPAD can select a different PAC ahead of the explicit proxy. Suspend it
+// while we own the route; Lease restores the original UI bit on release.
 func (lanBackend) plan(_ target, _ value, p Proxy) (value, error) {
 	if p.PAC != "" {
 		return value{Flags: proxyTypeDirect | proxyTypeAutoProxyURL, PAC: p.PAC}, nil

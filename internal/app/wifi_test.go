@@ -1,7 +1,11 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/mygo-clash/mygo-clash/internal/config"
 )
@@ -28,20 +32,70 @@ func TestWifiDeviceDarwin(t *testing.T) {
 	}
 }
 
-func TestParseNetshInterfaces(t *testing.T) {
-	out := " There is no wireless interface on the system.\n\n"
-	if got := parseNetshInterfaces(out); got != "" {
-		t.Fatalf("got %q", got)
-	}
-	out = "    Name                   : Wi-Fi\n    SSID                   : Office Net\n    BSSID                  : aa:bb:cc:dd:ee:ff\n    State                  : connected\n"
-	if got := parseNetshInterfaces(out); got != "Office Net" {
-		t.Fatalf("got %q", got)
-	}
-	// A network whose name names another field stays whole.
-	out = "    SSID                   : My BSSID Network\n    BSSID                  : aa:bb:cc:dd:ee:ff\n"
-	if got := parseNetshInterfaces(out); got != "My BSSID Network" {
-		t.Fatalf("got %q", got)
-	}
+func TestWiFiWatchLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var enabled atomic.Bool
+		rules := func() []config.WiFiRule {
+			if enabled.Load() {
+				return []config.WiFiRule{{SSID: "Home"}}
+			}
+			return []config.WiFiRule{{}}
+		}
+		edits := make(chan struct{}, 1)
+		feed := &wifiFeed{changed: make(chan struct{}, 1)}
+		var opens, closes, calls, reads int
+		var ssid = "Home"
+		var err error
+		feed.read = func(context.Context) (string, error) { reads++; return ssid, err }
+		feed.close = func() { closes++ }
+		go runWiFi(ctx, edits, rules, func() (*wifiFeed, error) { opens++; return feed, nil }, func(string, *config.WiFiRule) { calls++ })
+		synctest.Wait()
+		if opens != 0 {
+			t.Fatal("opened with blank rules")
+		}
+		enabled.Store(true)
+		edits <- struct{}{}
+		synctest.Wait()
+		if calls != 1 || reads != 1 {
+			t.Fatal(calls, reads)
+		}
+		for _, step := range []struct {
+			ssid       string
+			fail, left bool
+			want       int
+		}{
+			{"Home", false, false, 1}, {"", true, false, 1}, {"Home", false, false, 1},
+			{"", false, false, 1}, {"Home", false, false, 2}, {"Home", false, true, 3},
+			{"Other", false, false, 3}, {"Home", false, false, 4},
+		} {
+			ssid, err = step.ssid, nil
+			if step.fail {
+				err = errors.New("unavailable")
+			}
+			feed.left.Store(step.left)
+			edits <- struct{}{}
+			synctest.Wait()
+			if calls != step.want {
+				t.Fatalf("%+v: calls %d", step, calls)
+			}
+		}
+		enabled.Store(false)
+		edits <- struct{}{}
+		synctest.Wait()
+		if closes != opens {
+			t.Fatal("rules removed", opens, closes)
+		}
+		enabled.Store(true)
+		edits <- struct{}{}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if closes != opens || calls != 5 {
+			t.Fatal("cancel", opens, closes, calls)
+		}
+	})
 }
 
 func TestParseNmcliWiFi(t *testing.T) {
