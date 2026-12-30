@@ -253,9 +253,9 @@ func (c *Client) UpdateGeo(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, PathGeoUpdate, nil, nil, nil)
 }
 
-// DisableRules disables or enables rules by index.
-func (c *Client) DisableRules(ctx context.Context, rules map[int]bool) error {
-	return c.do(ctx, http.MethodPost, PathRulesDisable, nil, rules, nil)
+// DisableRules only changes indices belonging to the displayed rule set.
+func (c *Client) DisableRules(ctx context.Context, revision RuleRevision, rules map[int]bool) error {
+	return c.do(ctx, http.MethodPost, PathRulesDisable, nil, RuleChange{Revision: revision, Disabled: rules}, nil)
 }
 
 // MatchRule finds the rule a connection to a target would hit, and the

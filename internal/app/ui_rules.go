@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -32,19 +33,20 @@ type rulesPage struct {
 	loadingSig *ui.Signal[bool]
 	loaded     homeKey
 
-	tab         *ui.Signal[int] // rules, providers
-	search      *ui.Signal[string]
-	typ         *ui.Signal[string]
-	status      *ui.Signal[int] // all, hit, unhit, off
-	byHits      *ui.Signal[bool]
-	desc        *ui.Signal[bool]
-	busy        map[string]bool
-	busyVer     *ui.Signal[uint64]
-	restore     *ui.Signal[bool]
-	listEl      *ui.ListElement[*coreapi.Rule, int]
-	flash       *ui.Signal[int]
-	scrollTo    *ui.Signal[int]
-	disabledVer *ui.Signal[uint64]
+	tab           *ui.Signal[int] // rules, providers
+	search        *ui.Signal[string]
+	typ           *ui.Signal[string]
+	status        *ui.Signal[int] // all, hit, unhit, off
+	byHits        *ui.Signal[bool]
+	desc          *ui.Signal[bool]
+	busy          map[string]bool
+	busyVer       *ui.Signal[uint64]
+	restore       *ui.Signal[bool]
+	listEl        *ui.ListElement[*coreapi.Rule, int]
+	flash         *ui.Signal[int]
+	scrollTo      *ui.Signal[int]
+	refreshQueued bool
+	switching     *ui.Signal[bool]
 
 	testing  *ui.Signal[bool]
 	target   *ui.Signal[string]
@@ -108,8 +110,8 @@ func (s *rulesPage) ensure() {
 	if s.scrollTo == nil {
 		s.scrollTo = ui.NewSignal(-1)
 	}
-	if s.disabledVer == nil {
-		s.disabledVer = ui.NewSignal[uint64](0)
+	if s.switching == nil {
+		s.switching = ui.NewSignal(false)
 	}
 	if s.testing == nil {
 		s.testing = ui.NewSignal(false)
@@ -213,11 +215,7 @@ func ruleLine(r *coreapi.Rule) string {
 	return t + "," + r.Payload + "," + r.Proxy
 }
 
-var (
-	ipv4Re = regexp.MustCompile(`^(\d{1,3}\.){3}\d{1,3}$`)
-	ipv6Re = regexp.MustCompile(`(?i)^[0-9a-f]*:[0-9a-f:]+$`)
-	urlRe  = regexp.MustCompile(`(?i)^[a-z]+://`)
-)
+var urlRe = regexp.MustCompile(`(?i)^[a-z]+://`)
 
 // draftOf turns a tested target into a rule to start from: a host becomes
 // a domain suffix, an address a CIDR of one.
@@ -227,14 +225,19 @@ func draftOf(target string) [2]string {
 	if i := strings.IndexAny(v, "/?#"); i >= 0 {
 		v = v[:i]
 	}
-	if ipv6Re.MatchString(v) {
-		return [2]string{"IP-CIDR6", v + "/128"}
+	if ap, err := netip.ParseAddrPort(v); err == nil {
+		v = ap.Addr().String()
+	} else if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
+		v = v[1 : len(v)-1]
+	} else if host, _, ok := strings.Cut(v, ":"); ok && strings.Count(v, ":") == 1 {
+		v = host
 	}
-	if i := strings.LastIndex(v, ":"); i >= 0 {
-		v = v[:i]
-	}
-	if ipv4Re.MatchString(v) {
-		return [2]string{"IP-CIDR", v + "/32"}
+	if addr, err := netip.ParseAddr(v); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if addr.Is4() {
+			return [2]string{"IP-CIDR", addr.String() + "/32"}
+		}
+		return [2]string{"IP-CIDR6", addr.String() + "/128"}
 	}
 	return [2]string{"DOMAIN-SUFFIX", cmp.Or(v, strings.TrimSpace(target))}
 }
@@ -269,6 +272,26 @@ func (m *mainUI) ruleTarget(name string, attrs ...style.Attr) {
 	})
 }
 
+// rulesRestored counts temporary switches cleared by a successful reload,
+// not by an ordinary refresh or by the user's "enable all" action.
+func rulesRestored(old, next RulesView) int {
+	if old.revision == next.revision || old.revision.ConfigHash == "" || next.revision.ConfigHash == "" {
+		return 0
+	}
+	n := 0
+	for _, r := range old.Rules {
+		if r.Extra == nil || !r.Extra.Disabled || r.Index < 0 || r.Index >= len(next.Rules) {
+			continue
+		}
+		// Don't report a removed or replaced rule as re-enabled.
+		current := next.Rules[r.Index]
+		if current.Index == r.Index && current.Type == r.Type && current.Payload == r.Payload && current.Proxy == r.Proxy && current.Extra != nil && !current.Extra.Disabled {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *mainUI) rulesView() {
 	m.rulesViewWithEditor(m.openExt)
 }
@@ -278,26 +301,42 @@ func (m *mainUI) rulesViewWithEditor(openExt func(owner, prof, title, kind strin
 	s.ensure()
 
 	runningFn := func() bool { return m.stateRead().Core.Status == coremgr.StatusRunning }
-	fetch := func() {
-		if !ui.Untrack(runningFn) || s.loadingSig.Peek() {
+	var fetch func()
+	fetch = func() {
+		if !ui.Untrack(runningFn) {
 			return
 		}
-		s.loadingSig.Set(true)
+		if s.loadingSig.Peek() {
+			s.refreshQueued = true
+			return
+		}
 		win := m.window()
+		if win == nil {
+			s.loaded = homeKey{}
+			return
+		}
+		s.refreshQueued = false
+		s.loadingSig.Set(true)
 		go func() {
 			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 			defer cancel()
 			v, err := (Rules{a}).List(ctx)
 			pv, _ := (Proxies{a}).View(ctx)
-			if win == nil {
-				return
-			}
 			win.Update(func() {
 				s.loadingSig.Set(false)
+				if s.refreshQueued {
+					fetch()
+					return
+				}
 				if err != nil {
+					s.loaded = homeKey{}
 					m.notices = append(m.notices, Notice{Level: "error", Message: locales.CommonFailed(), Detail: err.Error()})
 					m.noticeVer.Update(func(n uint64) uint64 { return n + 1 })
 					return
+				}
+				if n := rulesRestored(s.view, v); n > 0 {
+					m.notices = append(m.notices, Notice{Level: "info", Message: locales.RulesEnabledAll(fmt.Sprint(n))})
+					m.noticeVer.Update(func(v uint64) uint64 { return v + 1 })
 				}
 				s.groups = map[string]bool{}
 				for _, g := range pv.Groups {
@@ -407,7 +446,9 @@ func (m *mainUI) rulesViewWithEditor(openExt func(owner, prof, title, kind strin
 						style.Background(m.cCard), style.Radius(tileRadius), style.Overflow(style.Clip),
 						style.Margin(0, 22, 22),
 					).Children(func() {
-						m.ruleList(canEdit, edit, reload)
+						ui.DynamicOn(func() coreapi.RuleRevision { return s.viewSig.Get().revision }, func(revision coreapi.RuleRevision) {
+							m.ruleList(canEdit, edit, reload, revision)
+						})
 					})
 				})
 			})
@@ -420,7 +461,7 @@ func (m *mainUI) rulesViewWithEditor(openExt func(owner, prof, title, kind strin
 	m.seqDialog()
 }
 
-func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload func()) {
+func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload func(), revision coreapi.RuleRevision) {
 	c := ui.Current()
 	s, a := &m.rules, m.a
 
@@ -437,7 +478,6 @@ func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload fun
 	}
 	metaMemo := ui.NewMemoFunc(func() metaData {
 		all := s.viewSig.Get().Rules
-		_ = s.disabledVer.Get()
 		off := 0
 		types := map[string]bool{}
 		for i := range all {
@@ -457,7 +497,6 @@ func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload fun
 
 	rulesMemo := ui.NewMemoFunc(func() []*coreapi.Rule {
 		all := s.viewSig.Get().Rules
-		_ = s.disabledVer.Get()
 		typ := s.typ.Get()
 		status := s.status.Get()
 		q := strings.ToLower(strings.TrimSpace(s.search.Get()))
@@ -520,11 +559,17 @@ func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload fun
 				ui.Show(s.restore, func() {
 					ui.Spinner()
 				}, func() {
-					m.button("enable-all", locales.RulesEnableAll, nil, "").OnClick(func() {
+					m.button("enable-all", locales.RulesEnableAll, nil, "").Disabled(s.switching).OnClick(func() {
+						view := s.view
+						if view.revision != revision {
+							return
+						}
 						s.restore.Set(true)
 						win := m.window()
 						go func() {
-							n, err := (Rules{a}).EnableAll(context.Background())
+							ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
+							defer cancel()
+							n, err := (Rules{a}).EnableAll(ctx, view)
 							if win == nil {
 								return
 							}
@@ -770,13 +815,20 @@ func (m *mainUI) ruleList(canEdit func() bool, edit func(*[2]string), reload fun
 					}
 					onSig := ui.NewSignal(!initR.Extra.Disabled)
 					ui.Watch(disabledFn, func(dis, _ bool) { onSig.Set(!dis) })
-					ui.Switch(onSig, "").Key("on").Label(locales.RulesEnabled).Tooltip(locales.RulesOffTip).OnChange(func() {
+					ui.Switch(onSig, "").Key("on").Label(locales.RulesEnabled).Tooltip(locales.RulesOffTip).Disabled(func() bool {
+						return s.switching.Get() || s.restore.Get()
+					}).OnChange(func() {
 						on := onSig.Peek()
-						if r := ui.Untrack(ruleFn); r.Extra != nil {
-							r.Extra.Disabled = !on // at once; the core confirms
-						}
-						s.disabledVer.Update(func(v uint64) uint64 { return v + 1 })
-						m.run(locales.CommonFailed(), func() error { return Rules{a}.SetDisabled(context.Background(), idx, !on) }, nil)
+						onSig.Set(!ui.Untrack(disabledFn)) // show only the last confirmed state
+						s.switching.Set(true)
+						m.run(locales.CommonFailed(), func() error {
+							ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
+							defer cancel()
+							return Rules{a}.SetDisabled(ctx, revision, idx, !on)
+						}, func(error) {
+							s.switching.Set(false)
+							reload() // also reconcile an ambiguous response or rejected edit
+						})
 					})
 				})
 				cell(cols[6], func() {

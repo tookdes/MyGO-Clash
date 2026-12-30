@@ -397,6 +397,7 @@ type Rules struct{ a *App }
 
 // RulesView is the rules and their providers.
 type RulesView struct {
+	revision  coreapi.RuleRevision
 	Rules     []coreapi.Rule         `json:"rules"`
 	Providers []coreapi.RuleProvider `json:"providers"`
 }
@@ -407,11 +408,17 @@ func (s Rules) List(ctx context.Context) (RulesView, error) {
 	if err != nil {
 		return RulesView{}, err
 	}
+	// Read the revision *before* the list. A reload after this read can
+	// only invalidate our edit, never authorize it against a newer list.
+	h, err := c.Health(ctx)
+	if err != nil {
+		return RulesView{}, err
+	}
 	rules, err := c.Rules(ctx)
 	if err != nil {
 		return RulesView{}, err
 	}
-	v := RulesView{Rules: rules, Providers: []coreapi.RuleProvider{}}
+	v := RulesView{revision: coreapi.RuleRevision{ConfigHash: h.ConfigHash, AppliedAt: h.AppliedAt}, Rules: rules, Providers: []coreapi.RuleProvider{}}
 	if provs, err := c.RuleProviders(ctx); err == nil {
 		for _, p := range provs {
 			v.Providers = append(v.Providers, p)
@@ -444,27 +451,23 @@ func (s Rules) Test(ctx context.Context, req coreapi.MatchRequest) (coreapi.Matc
 }
 
 // SetDisabled disables or enables a rule until the next reload.
-func (s Rules) SetDisabled(ctx context.Context, index int, disabled bool) error {
+func (s Rules) SetDisabled(ctx context.Context, revision coreapi.RuleRevision, index int, disabled bool) error {
 	c, err := s.a.core.Must()
 	if err != nil {
 		return err
 	}
-	return c.DisableRules(ctx, map[int]bool{index: disabled})
+	return c.DisableRules(ctx, revision, map[int]bool{index: disabled})
 }
 
 // EnableAll enables the rules disabled since the last reload, and returns
 // how many there were.
-func (s Rules) EnableAll(ctx context.Context) (int, error) {
+func (s Rules) EnableAll(ctx context.Context, view RulesView) (int, error) {
 	c, err := s.a.core.Must()
 	if err != nil {
 		return 0, err
 	}
-	rules, err := c.Rules(ctx)
-	if err != nil {
-		return 0, err
-	}
 	off := map[int]bool{}
-	for _, r := range rules {
+	for _, r := range view.Rules {
 		if r.Extra != nil && r.Extra.Disabled {
 			off[r.Index] = false
 		}
@@ -472,7 +475,7 @@ func (s Rules) EnableAll(ctx context.Context) (int, error) {
 	if len(off) == 0 {
 		return 0, nil
 	}
-	return len(off), c.DisableRules(ctx, off)
+	return len(off), c.DisableRules(ctx, view.revision, off)
 }
 
 // Logs is the logs page.

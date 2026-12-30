@@ -88,6 +88,18 @@ type Health struct {
 	Home        string    `json:"home"`
 }
 
+// RuleRevision identifies one specific application, even if an identical
+// YAML document has just been reloaded and all temporary switches reset.
+type RuleRevision struct {
+	ConfigHash string    `json:"configHash"`
+	AppliedAt  time.Time `json:"appliedAt"`
+}
+
+type RuleChange struct {
+	Revision RuleRevision `json:"revision"`
+	Disabled map[int]bool `json:"disabled"`
+}
+
 // ApplyRequest replaces the running configuration.
 type ApplyRequest struct {
 	Config    string           `json:"config"` // YAML

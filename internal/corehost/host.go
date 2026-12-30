@@ -623,18 +623,36 @@ func (h *host) geoUpdate(w mhttp.ResponseWriter, r *mhttp.Request) {
 }
 
 func (h *host) rulesDisable(w mhttp.ResponseWriter, r *mhttp.Request) {
-	var req map[int]bool
+	var req coreapi.RuleChange
 	if !readJSON(w, r, &req) {
 		return
 	}
+	if !h.applyMu.TryLock() {
+		writeError(w, http.StatusConflict, errors.New("configuration is changing; refresh rules"))
+		return
+	}
+	defer h.applyMu.Unlock()
+	if h.hash == "" || h.hash != req.Revision.ConfigHash || !h.appliedAt.Equal(req.Revision.AppliedAt) {
+		writeError(w, http.StatusConflict, errors.New("rule list changed; refresh rules"))
+		return
+	}
 	rules := tunnel.Rules()
-	for i, off := range req {
+	// Validate the entire edit before mutating even one rule.
+	for i := range req.Disabled {
 		if i < 0 || i >= len(rules) {
-			continue
+			writeError(w, http.StatusBadRequest, errors.New("invalid rule index"))
+			return
 		}
-		if rw, ok := rules[i].(C.RuleWrapper); ok {
-			rw.SetDisabled(off)
+		if _, ok := rules[i].(C.RuleWrapper); !ok {
+			writeError(w, http.StatusBadRequest, errors.New("rule cannot be disabled"))
+			return
 		}
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	for i, off := range req.Disabled {
+		rules[i].(C.RuleWrapper).SetDisabled(off)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

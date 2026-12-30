@@ -60,7 +60,7 @@ type trayUI struct {
 	takeover      bool
 	takeoverAt    time.Time
 	offAt         time.Time
-	lastClick     time.Time
+	click         trayClick
 
 	nowFn        func() time.Time
 	countersFn   func() (map[string]ifBytes, error)
@@ -87,20 +87,25 @@ func newTrayUI(a *App) *trayUI {
 	t.tray = tray
 	t.setIcon = tray.SetIcon
 	tray.OnClick(func() {
-		// Windows: a double click opens the main window, whatever a
-		// single click does; the first click has already done that.
-		if t.doubleClick() {
-			a.showMain()
-			return
-		}
-		switch a.settings.Get().TrayClick {
-		case "window":
-			a.toggleMain()
-		case "panel":
-			a.panel.toggle()
-		}
+		at := time.Now()
+		mode := a.settings.Get().TrayClick
+		t.click.press(doubleClickTime(), func() {
+			a.mu.Lock()
+			quitting := a.quitting
+			a.mu.Unlock()
+			if quitting || mode != a.settings.Get().TrayClick {
+				return
+			}
+			switch mode {
+			case "window":
+				a.toggleMain()
+			case "panel":
+				a.panel.toggleAt(at)
+			}
+		}, a.showMain, mygo.RunOnMain)
 	})
 	tray.OnRightClick(func() {
+		t.click.cancel()
 		if a.settings.Get().TrayClick != "menu" {
 			t.popup()
 		}
@@ -110,22 +115,37 @@ func newTrayUI(a *App) *trayUI {
 	return t
 }
 
-// doubleClick reports whether this click is the second of a double click
-// (Windows only).
-func (t *trayUI) doubleClick() bool {
-	d := doubleClickTime()
+// All state lives on the UI thread. Even if the timer has fired, a second
+// click can invalidate its queued callback before any window is toggled.
+type trayClick struct{ timer *time.Timer }
+
+func (c *trayClick) cancel() {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+}
+
+func (c *trayClick) press(d time.Duration, single, double func(), post func(func())) {
 	if d == 0 {
-		return false
+		single()
+		return
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := time.Now()
-	if now.Sub(t.lastClick) <= d {
-		t.lastClick = time.Time{}
-		return true
+	if c.timer != nil {
+		c.cancel()
+		double()
+		return
 	}
-	t.lastClick = now
-	return false
+	var timer *time.Timer
+	timer = time.AfterFunc(d, func() {
+		post(func() {
+			if c.timer == timer {
+				c.timer = nil
+				single()
+			}
+		})
+	})
+	c.timer = timer
 }
 
 func trayPx() int {

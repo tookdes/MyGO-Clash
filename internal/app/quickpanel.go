@@ -56,7 +56,7 @@ type quickPanel struct {
 	historySig  *ui.Signal[[]int64]
 	query       string // filters the proxies of the group
 	querySig    *ui.Signal[string]
-	profile     string // the name of the current profile
+	profile     string // the confirmed, disambiguated dropdown label
 	profileSig  *ui.Signal[string]
 	profiles    ProfilesView
 	profilesSig *ui.Signal[ProfilesView]
@@ -191,7 +191,9 @@ func (p *quickPanel) window() *mygo.Window {
 }
 
 // toggle shows the panel, or hides it.
-func (p *quickPanel) toggle() {
+func (p *quickPanel) toggle() { p.toggleAt(time.Now()) }
+
+func (p *quickPanel) toggleAt(at time.Time) {
 	if w := p.window(); w != nil && w.IsVisible() {
 		p.hide()
 		return
@@ -199,7 +201,7 @@ func (p *quickPanel) toggle() {
 	// A click on the icon blurs the open panel, which hides it, before the
 	// click itself comes: that one must not open it again.
 	p.mu.Lock()
-	justHid := time.Since(p.hiddenAt) < 300*time.Millisecond
+	justHid := at.Sub(p.hiddenAt) < 300*time.Millisecond
 	p.mu.Unlock()
 	if justHid {
 		return
@@ -318,7 +320,8 @@ func (p *quickPanel) load(win *mygo.Window) {
 			p.tunOn = state.Tun
 			p.tunOnSig.Set(p.tunOn)
 		}
-		p.profiles, p.profile = pv, state.ProfileName
+		p.profiles = pv
+		_, _, p.profile = panelProfiles(pv, state.ProfileUID)
 		p.profilesSig.Set(pv)
 		p.profileSig.Set(p.profile)
 		p.fit(win)
@@ -572,6 +575,43 @@ func (p *quickPanel) fit(win *mygo.Window) {
 	if win.IsVisible() {
 		p.place(win)
 	}
+}
+
+// The shared dropdown uses its labels as keys. Reserve real names before
+// adding suffixes, and bind each popup to the UIDs it actually displayed.
+func panelProfiles(pv ProfilesView, current string) ([]string, map[string]string, string) {
+	labels := make([]string, len(pv.Items))
+	uids := make(map[string]string, len(labels))
+	counts := make(map[string]int, len(labels))
+	for _, it := range pv.Items {
+		counts[it.Name]++
+	}
+	var selected string
+	for i, it := range pv.Items {
+		label := it.Name
+		if counts[label] > 1 {
+			label = fmt.Sprintf("%s (%d)", it.Name, i+1)
+			for counts[label] != 0 {
+				label += "*"
+			}
+		}
+		labels[i], uids[label] = label, it.UID
+		if it.UID == current {
+			selected = label
+		}
+	}
+	return labels, uids, selected
+}
+
+func panelNodeName(name string) {
+	label := name
+	if cc := flagOf(name); cc != "" {
+		if flag := svgImage("assets/flags/" + strings.ToLower(cc) + ".svg"); flag != nil {
+			ui.Image(flag).Style(s.Width(20), s.Height(15), s.Radius(2), s.NoShrink(true))
+			label = stripFlag(name)
+		}
+	}
+	ui.Text(label).Style(s.SingleLine(true), s.FontSize(13), s.Grow(1), s.Basis(0))
 }
 
 // view builds the panel.
@@ -924,7 +964,7 @@ func (p *quickPanel) view() {
 									ui.Icon(iconCheck).Style(s.FontSize(14), s.TextColor(s.Palette.Accent), checkIn)
 								})
 							})
-							ui.Text(name).Style(s.SingleLine(true), s.FontSize(13), s.Grow(1))
+							panelNodeName(name)
 							delayFn := func() string {
 								_ = p.stSig.Get()
 								d := memberFn().Delay
@@ -982,26 +1022,19 @@ func (p *quickPanel) view() {
 				ui.Text(lineFn).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).ContentTransition(ui.ContentTransition{})
 			})
 
-			profileNames := ui.NewMemoFunc(func() []string {
-				pv := p.profilesSig.Get()
-				names := make([]string, len(pv.Items))
-				for i, it := range pv.Items {
-					names[i] = it.Name
-				}
-				return names
-			}, nil)
-
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-				ui.Show(func() bool { return len(profileNames.Get()) > 0 }, func() {
+				ui.Show(func() bool { return len(p.profilesSig.Get().Items) > 0 }, func() {
+					var uids map[string]string
+					profileNames := func() []string {
+						labels, ids, _ := panelProfiles(p.profiles, "")
+						uids = ids
+						return labels
+					}
 					dropdown(p.profileSig, profileNames).Style(s.Grow(1)).Label(trFn("profile")).OnChange(func() {
-						name := p.profileSig.Peek()
-						p.profile = name
-						var uid string
-						for _, it := range p.profiles.Items {
-							if it.Name == name {
-								uid = it.UID
-								break
-							}
+						uid := uids[p.profileSig.Peek()]
+						p.profileSig.Set(p.profile)
+						if uid == "" || uid == p.state.ProfileUID {
+							return
 						}
 						go func() {
 							if err := (Profiles{a}).Activate(context.Background(), uid); err != nil {

@@ -23,6 +23,7 @@ type proxiesPage struct {
 	viewSig    *ui.Signal[ProxiesView]
 	errSig     *ui.Signal[string]
 	loadingSig *ui.Signal[bool]
+	refetch    bool // a newer selection or runtime arrived during the read
 	loaded     homeKey
 	has        bool
 	hasSig     *ui.Signal[bool]
@@ -37,8 +38,6 @@ type proxiesPage struct {
 	delaysVer  *ui.Signal[uint64]
 	testing    map[string]bool // group/member, or the group
 	testingVer *ui.Signal[uint64]
-	pending    map[string]string // the selection asked for, by group
-	pendingVer *ui.Signal[uint64]
 	busy       map[string]string // what a provider does, by provider
 	busyVer    *ui.Signal[uint64]
 	focus      string // a group to bring into view, once
@@ -114,12 +113,6 @@ func (s *proxiesPage) ensure() {
 	}
 	if s.testingVer == nil {
 		s.testingVer = ui.NewSignal[uint64](0)
-	}
-	if s.pending == nil {
-		s.pending = map[string]string{}
-	}
-	if s.pendingVer == nil {
-		s.pendingVer = ui.NewSignal[uint64](0)
 	}
 	if s.busy == nil {
 		s.busy = map[string]string{}
@@ -502,6 +495,30 @@ func (s *proxiesPage) hideSignal(initial string) *ui.Signal[string] {
 	return s.hide
 }
 
+// finishFetch discards reads overtaken by a runtime/selection change, even
+// when the old request failed or its core session was canceled.
+func (s *proxiesPage) finishFetch(ctx context.Context, v ProxiesView, err error, fetch func()) {
+	s.loadingSig.Set(false)
+	if s.refetch {
+		s.refetch = false
+		fetch()
+		return
+	}
+	if ctx.Err() != nil || err != nil {
+		s.loaded = homeKey{}
+		if ctx.Err() == nil {
+			s.errSig.Set(err.Error())
+		}
+		return
+	}
+	s.view = v
+	s.pruneDelays()
+	s.viewSig.Set(v)
+	s.errSig.Set("")
+	s.has = true
+	s.hasSig.Set(true)
+}
+
 // loadProxies loads the proxies, the groups and the providers, as the
 // runtime or the selections change; it returns the way to load them again.
 func (m *mainUI) loadProxies() func() {
@@ -514,39 +531,25 @@ func (m *mainUI) loadProxies() func() {
 			hideSig.Set(v)
 		}
 	})
-	fetch := func() {
+	var fetch func()
+	fetch = func() {
+		if s.loadingSig.Peek() {
+			s.refetch = true
+			return
+		}
+		win := m.window()
 		running := m.stateRead().Core.Status == coremgr.StatusRunning
 		p := a.probe()
-		if !running || p == nil || s.loadingSig.Peek() {
+		if win == nil || !running || p == nil {
+			s.loaded = homeKey{}
 			return
 		}
 		s.loadingSig.Set(true)
-		win := m.window()
 		go func() {
 			ctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
 			defer cancel()
 			v, err := (Proxies{a}).View(ctx)
-			if win == nil {
-				return
-			}
-			win.Update(func() {
-				if p.ctx.Err() != nil {
-					return
-				}
-				s.loadingSig.Set(false)
-				if err != nil {
-					s.errSig.Set(err.Error())
-					return
-				}
-				s.view = v
-				s.pruneDelays()
-				s.viewSig.Set(v)
-				s.errSig.Set("")
-				s.has = true
-				s.hasSig.Set(true)
-				clear(s.pending)
-				m.bumpMap(s.pendingVer)
-			})
+			win.Update(func() { s.finishFetch(p.ctx, v, err, fetch) })
 		}()
 	}
 	reload := func() {
@@ -554,7 +557,8 @@ func (m *mainUI) loadProxies() func() {
 		fetch()
 	}
 	ui.Watch(func() homeKey {
-		running := m.stateRead().Core.Status == coremgr.StatusRunning
+		state := m.stateRead()
+		running := state.Ready && state.Core.Status == coremgr.StatusRunning
 		return homeKey{m.runtimeSig.Get() + 1, m.selectionSig.Get(), running, ""}
 	}, func(key, _ homeKey) {
 		if !key.ready || key == s.loaded {
@@ -680,14 +684,7 @@ func (m *mainUI) groupTile(gFn func() *ProxyGroup, onFn func() bool) ui.Element 
 		scrollFlash()
 	}
 
-	nowFn := func() string {
-		g := gFn()
-		_ = s.pendingVer.Get()
-		if v := s.pending[name]; v != "" {
-			return v
-		}
-		return g.Now
-	}
+	nowFn := func() string { return gFn().Now }
 	delayFn := func() int {
 		g := gFn()
 		now := nowFn()
@@ -786,10 +783,6 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		}
 		if ordered() {
 			return status().Current
-		}
-		_ = s.pendingVer.Get()
-		if v := s.pending[g.Name]; v != "" {
-			return v
 		}
 		return g.Now
 	}
@@ -934,14 +927,12 @@ func (m *mainUI) proxyGroup(gFn func() *ProxyGroup, hideMemo *ui.Memo[*regexp.Re
 		}()
 	}
 	choose := func(it *ProxyItem) {
-		s.pending[groupName] = it.Name // at once; the core confirms
-		m.bumpMap(s.pendingVer)
+		// Success already advances selectionSig in selectProxy. On error
+		// re-read once in case the core applied it but the reply was lost.
 		m.run(locales.ProxiesSelectFailed(), func() error { return Proxies{a}.Select(context.Background(), groupName, it.Name) }, func(err error) {
 			if err != nil {
-				delete(s.pending, groupName)
-				m.bumpMap(s.pendingVer)
+				reload()
 			}
-			reload()
 		})
 	}
 

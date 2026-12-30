@@ -51,20 +51,33 @@ func (s *logsPage) ensure() {
 	}
 }
 
+// Freeze only the displayed slice. Keep collecting into the same bounded
+// history so resume needs neither a replay nor a second subscription.
+func (s *logsPage) togglePause() {
+	if s.paused.Peek() {
+		s.paused.Set(false)
+		s.logsSig.Set(s.logs)
+	} else {
+		s.paused.Set(true)
+		s.logsSig.Set(slices.Clone(s.logs))
+	}
+}
+
 func (s *logsPage) appendEvents(evs ...coreapi.LogEvent) {
 	s.ensure()
 	if n := len(evs) - logsMax; n > 0 {
 		evs = evs[n:]
 	}
 	if n := len(s.logs) + len(evs) - logsMax; n > 0 {
-		clear(s.logs[:n])
-		s.logs = s.logs[n:]
+		s.logs = s.logs[:copy(s.logs, s.logs[n:])]
 	}
 	for _, ev := range evs {
 		s.nextSeq++
 		s.logs = append(s.logs, logEntry{seq: s.nextSeq, ev: ev})
 	}
-	s.logsSig.Set(s.logs)
+	if !s.paused.Peek() {
+		s.logsSig.Set(s.logs)
+	}
 }
 
 func (s *logsPage) prependEvents(evs []coreapi.LogEvent) {
@@ -76,7 +89,9 @@ func (s *logsPage) prependEvents(evs []coreapi.LogEvent) {
 		add[i] = logEntry{seq: s.nextSeq, ev: ev}
 	}
 	s.logs = append(add, s.logs...)
-	s.logsSig.Set(s.logs)
+	if !s.paused.Peek() {
+		s.logsSig.Set(s.logs)
+	}
 }
 
 func (s *logsPage) release() {
@@ -84,6 +99,9 @@ func (s *logsPage) release() {
 		s.stop()
 	}
 	s.stop, s.users, s.listEl, s.logs = nil, 0, nil, nil
+	if s.paused != nil {
+		s.paused.Set(false)
+	}
 	if s.logsSig != nil {
 		s.logsSig.Set(nil)
 	}
@@ -121,7 +139,7 @@ func (m *mainUI) followLogs() {
 			return
 		}
 		// Logs come in bursts: add them a few times a second.
-		var buf []coreapi.LogEvent
+		buf := newLogRing(logsMax)
 		ch, unsub := a.logs.hub.Subscribe()
 		defer unsub()
 		tick := time.NewTicker(250 * time.Millisecond)
@@ -134,18 +152,18 @@ func (m *mainUI) followLogs() {
 				if !ok {
 					return
 				}
-				if len(buf) == logsMax {
-					buf = buf[1:]
-				}
-				buf = append(buf, e)
+				buf.record(e)
 			case <-tick.C:
-				if len(buf) == 0 {
+				if len(buf.buf) == 0 {
 					continue
 				}
-				add := buf
-				buf = nil
+				add := buf.buf
+				if buf.head != 0 {
+					add = buf.recent()
+				}
+				buf.clear()
 				m.postUI(c, func() {
-					if ctx.Err() != nil || s.paused.Peek() {
+					if ctx.Err() != nil {
 						return
 					}
 					s.appendEvents(add...)
@@ -165,6 +183,9 @@ func (m *mainUI) logsView() {
 		all := s.logsSig.Get()
 		lvl := s.level.Get()
 		q := strings.ToLower(strings.TrimSpace(s.search.Get()))
+		if lvl == 0 && q == "" {
+			return all
+		}
 		var out []logEntry
 		for _, it := range all {
 			l := it.ev
@@ -200,9 +221,7 @@ func (m *mainUI) logsView() {
 			if paused {
 				icon, txt = icPlay, locales.CommonResume
 			}
-			m.button("pause", txt, icon, "ghost").OnClick(func() {
-				s.paused.Set(!s.paused.Peek())
-			})
+			m.button("pause", txt, icon, "ghost").OnClick(s.togglePause)
 		})
 		emptyFn := func() bool { return len(shownMemo.Get()) == 0 }
 		m.button("copy", locales.CommonCopy, icCopy, "ghost").Disabled(emptyFn).OnClick(func() {

@@ -105,6 +105,43 @@ func TestRulesGroupNavigation(t *testing.T) {
 	}
 }
 
+func TestRulesReloadRebindsRowsAndResetsTemporarySwitches(t *testing.T) {
+	m := offlineRules(t, "p")
+	view := func(domain string, disabled bool) RulesView {
+		return RulesView{revision: coreapi.RuleRevision{ConfigHash: domain, AppliedAt: time.Now()}, Rules: []coreapi.Rule{
+			{Index: 0, Type: "Domain", Payload: domain, Proxy: "DIRECT", Extra: &coreapi.RuleExtra{Disabled: disabled}},
+		}}
+	}
+	m.rules.view = view("old.example", true)
+	tt := dialogTester(m, m.rulesView)
+	defer tt.Close()
+	if _, ok := tt.Find("old.example"); !ok {
+		t.Fatal(tt.Texts())
+	}
+	if _, ok := tt.Find(locales.RulesEnableAll()); !ok {
+		t.Fatal("missing temporary switch banner")
+	}
+	next := view("new.example", false)
+	reloaded := view("old.example", false)
+	reloaded.revision.AppliedAt = m.rules.view.revision.AppliedAt.Add(time.Second)
+	if rulesRestored(m.rules.view, m.rules.view) != 0 || rulesRestored(m.rules.view, next) != 0 || rulesRestored(m.rules.view, reloaded) != 1 {
+		t.Fatal("reload notice must only count previously disabled rules")
+	}
+	m.rules.view = next
+	m.rules.viewSig.Set(m.rules.view)
+	tt.Frame()
+	tt.Advance(time.Second)
+	if _, ok := tt.Find("new.example"); !ok {
+		t.Fatal(tt.Texts())
+	}
+	if _, ok := tt.Find("old.example"); ok {
+		t.Fatal("kept a stale row for the same index")
+	}
+	if _, ok := tt.Find(locales.RulesEnableAll()); ok {
+		t.Fatal("temporary switch survived a reload")
+	}
+}
+
 func TestRuleTargetFlags(t *testing.T) {
 	m := offlineRules(t, "p")
 	m.rules.view.Rules = []coreapi.Rule{
