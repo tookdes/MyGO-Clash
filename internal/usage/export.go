@@ -284,37 +284,52 @@ func (s *Store) snapshotPath() string { return filepath.Join(s.dir, "daily.json"
 
 // DailyCompact freezes only the outgoing statistics for a local calendar day.
 func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
-	s.mu.Lock()
-	now := s.now()
-	s.mu.Unlock()
-
-	day := now.Format(dateFormat)
-	var prev dailySnapshot
-	data, err := os.ReadFile(s.snapshotPath())
-	valid := err == nil && json.Unmarshal(data, &prev) == nil && prev.Top == top &&
-		!prev.Updated.IsZero() && len(prev.Usage) > 0 && prev.Usage[0] == '{'
-	if valid && prev.Day == day {
-		return prev.Usage, prev.Updated
-	}
-
-	s.mu.Lock()
-	gen := s.snapshotGen
-	days, resident, since := s.snapshotCompactLocked(now)
-	s.mu.Unlock()
-
-	current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: s.buildCompact(top, since, days, resident)}
-	if valid && bytes.Equal(prev.Usage, current.Usage) {
-		current.Updated = prev.Updated
-	}
-	if data, err := json.Marshal(current); err == nil {
+	// Serialize cache fills without blocking live observations during historical reads.
+	s.dailyMu.Lock()
+	defer s.dailyMu.Unlock()
+	for {
 		s.mu.Lock()
-		same := s.snapshotGen == gen
+		now, gen := s.now(), s.snapshotGen
 		s.mu.Unlock()
-		if same {
-			_ = writeAtomic(s.snapshotPath(), data)
+		day := now.Format(dateFormat)
+		var prev dailySnapshot
+		data, err := os.ReadFile(s.snapshotPath())
+		valid := err == nil && json.Unmarshal(data, &prev) == nil && prev.Top == top &&
+			!prev.Updated.IsZero() && len(prev.Usage) > 0 && prev.Usage[0] == '{'
+		s.mu.Lock()
+		if s.snapshotGen != gen {
+			s.mu.Unlock()
+			continue
 		}
+		if valid && prev.Day == day {
+			s.mu.Unlock()
+			return prev.Usage, prev.Updated
+		}
+		days, resident, since := s.snapshotCompactLocked(now)
+		s.mu.Unlock()
+		current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: s.buildCompact(top, since, days, resident)}
+		if valid && bytes.Equal(prev.Usage, current.Usage) {
+			current.Updated = prev.Updated
+		}
+		if data, err := json.Marshal(current); err == nil && errors.Is(s.publishDailySnapshot(gen, data), errDailyInvalidated) {
+			continue // Clear or retention removed this history while we were building it.
+		}
+		return current.Usage, current.Updated
 	}
-	return current.Usage, current.Updated
+}
+
+var errDailyInvalidated = errors.New("daily snapshot invalidated")
+
+func (s *Store) publishDailySnapshot(gen uint64, data []byte) error {
+	return writeAtomicWithRename(s.snapshotPath(), data, func(tmp, path string) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.snapshotGen != gen {
+			return errDailyInvalidated
+		}
+		// Generation check and final publication must be indivisible with Clear/prune.
+		return os.Rename(tmp, path)
+	})
 }
 
 // topFlows keeps the n busiest combinations, and adds the rest to other,

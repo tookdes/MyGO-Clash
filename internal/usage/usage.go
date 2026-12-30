@@ -133,6 +133,7 @@ type Store struct {
 	dir  string
 	now  func() time.Time
 
+	dailyMu    sync.Mutex // serialize daily cache readers/builders, not live observers
 	flushMu    sync.Mutex // serialize disk commits and destructive clears
 	mu         sync.Mutex
 	opts       Options
@@ -551,6 +552,11 @@ func (s *Store) flush() error {
 }
 
 func writeAtomic(path string, data []byte) error {
+	return writeAtomicWithRename(path, data, os.Rename)
+}
+
+// writeAtomicWithRename stages data before calling rename to publish it.
+func writeAtomicWithRename(path string, data []byte, rename func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -564,7 +570,7 @@ func writeAtomic(path string, data []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, path) // replaces path on Windows too
+		err = rename(tmp, path)
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
