@@ -174,6 +174,9 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	if err != nil {
 		return keys2, fmt.Errorf("the key was replaced, but the backups could not be listed: %w", err)
 	}
+	// Each worker has its own slot. A canceled or never-started item must
+	// not be reported as successfully rotated after the new key is in place.
+	finished := make([]bool, len(list))
 	backupErrs := make([]error, len(list))
 	runErr := runParallel(ctx, e.concurrency(), len(list), func(ctx context.Context, i int) error {
 		b := list[i]
@@ -182,7 +185,8 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 			var plain []byte
 			plain, err = old.Open(data, "backup/"+b.Name)
 			if err != nil {
-				return nil // not of the old key: an older one, already unreadable
+				finished[i] = true // already unreadable under the previous key
+				return nil
 			}
 			var sealed []byte
 			sealed, err = keys2.Seal(plain, "backup/"+b.Name)
@@ -193,13 +197,14 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 		if err != nil {
 			var limitErr *webdav.LimitError
 			if errors.As(err, &limitErr) {
-				backupErrs[i] = err
 				return err
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			backupErrs[i] = err
+		} else {
+			finished[i] = true
 		}
 		return nil
 	})
@@ -209,11 +214,17 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) == 0 && runErr != nil {
+	if runErr != nil {
 		errs = append(errs, runErr)
 	}
 	if len(errs) > 0 {
-		return keys2, fmt.Errorf("the key was replaced, but %d backups could not be encrypted again: %w", len(errs), errors.Join(errs...))
+		remaining := 0
+		for _, done := range finished {
+			if !done {
+				remaining++
+			}
+		}
+		return keys2, fmt.Errorf("the key was replaced, but %d backups could not be encrypted again: %w", remaining, errors.Join(errs...))
 	}
 	return keys2, nil
 }

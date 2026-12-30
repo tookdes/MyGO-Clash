@@ -86,19 +86,11 @@ loop:
 // dirRecovery serializes on-demand objects/ directory creation within a batch
 // so concurrent ErrNotFound responses do not trigger duplicate MkdirAll storms.
 type dirRecovery struct {
-	mu   sync.Mutex
-	done bool
+	once sync.Once
+	err  error
 }
 
 func (d *dirRecovery) ensure(ctx context.Context, fn func(context.Context) error) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.done {
-		return nil
-	}
-	if err := fn(ctx); err != nil {
-		return err
-	}
-	d.done = true
-	return nil
+	d.once.Do(func() { d.err = fn(ctx) })
+	return d.err
 }

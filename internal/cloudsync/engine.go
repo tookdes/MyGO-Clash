@@ -570,7 +570,10 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		// A failed conditional write must not turn a tentative merge into
 		// the next attempt's local hash.
 		planned := maps.Clone(hashes)
-		steps, err := e.plan(ctx, local, planned, rm.m, &rep)
+		// Planning may prefetch several objects. Consume saved choices only after
+		// the whole attempt has committed and been applied locally.
+		choices := maps.Clone(e.State.Resolutions)
+		steps, err := e.plan(ctx, local, planned, rm.m, choices, &rep)
 		if err != nil {
 			return rep, err
 		}
@@ -602,6 +605,8 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		if err := e.applyLocal(ctx, steps, &rep); err != nil {
 			return rep, err
 		}
+		e.State.Resolutions = choices
+		e.State.Conflicts = rep.Conflicts
 		oldBase := e.State.Base
 		e.State.Base = maps.Clone(next.Entries)
 		// The base is what this device has seen: a path it does not sync
@@ -674,7 +679,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 func (e *Engine) mergeable(p string) bool { return e.Mergeable != nil && e.Mergeable(p) }
 
 // plan decides what to do with each path.
-func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[string]string, remote Manifest, rep *Report) ([]step, error) {
+func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[string]string, remote Manifest, choices map[string]string, rep *Report) ([]step, error) {
 	paths := map[string]bool{}
 	for p := range local {
 		paths[p] = true
@@ -744,7 +749,7 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 				s.act = actConverge
 			default:
 				var c []Conflict
-				s.act = e.resolve(p, lp, r, &c)
+				s.act = e.resolve(p, lp, r, choices, &c)
 				if len(c) > 0 {
 					candConflict = &c[0]
 				}
@@ -819,15 +824,14 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			steps = append(steps, s)
 		}
 	}
-	e.State.Conflicts = conflicts
 	rep.Conflicts = conflicts
 	return steps, nil
 }
 
 // resolve decides a path changed differently on both sides.
-func (e *Engine) resolve(p string, lp *Item, r Entry, conflicts *[]Conflict) action {
-	if choice, ok := e.State.Resolutions[p]; ok {
-		delete(e.State.Resolutions, p)
+func (e *Engine) resolve(p string, lp *Item, r Entry, choices map[string]string, conflicts *[]Conflict) action {
+	if choice, ok := choices[p]; ok {
+		delete(choices, p)
 		switch choice {
 		case KeepLocal:
 			return actPush
