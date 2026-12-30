@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 
@@ -60,28 +61,45 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	next := rm.m.clone()
 	e.removeFrom(&next, remove, paths)
 	// Every object again, under the new key.
-	renamed := map[string]string{}
+	var toRotate []Entry
+	seen := map[string]bool{}
+	for _, p := range slices.Sorted(maps.Keys(next.Entries)) {
+		en := next.Entries[p]
+		if en.Deleted || en.Hash == "" || seen[en.Hash] {
+			continue
+		}
+		seen[en.Hash] = true
+		toRotate = append(toRotate, en)
+	}
+	newHashes := make([]string, len(toRotate))
+	if err := runParallel(ctx, e.concurrency(), len(toRotate), func(ctx context.Context, i int) error {
+		en := toRotate[i]
+		data, err := e.download(ctx, en)
+		if err != nil {
+			return err
+		}
+		h2 := keys2.Hash(data)
+		sealed, err := keys2.Seal(data, h2)
+		if err != nil {
+			return err
+		}
+		if _, err := e.Client.Put(ctx, e.p("objects", h2+".bin"), sealed, webdav.Condition{IfNoneMatch: true}); err != nil && !errors.Is(err, webdav.ErrPrecondition) {
+			return err
+		}
+		newHashes[i] = h2
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	renamed := make(map[string]string, len(toRotate))
+	for i, en := range toRotate {
+		renamed[en.Hash] = newHashes[i]
+	}
 	for p, en := range next.Entries {
 		if en.Deleted || en.Hash == "" {
 			continue
 		}
-		h2, ok := renamed[en.Hash]
-		if !ok {
-			data, err := e.download(ctx, en)
-			if err != nil {
-				return nil, err
-			}
-			h2 = keys2.Hash(data)
-			sealed, err := keys2.Seal(data, h2)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := e.Client.Put(ctx, e.p("objects", h2+".bin"), sealed, webdav.Condition{IfNoneMatch: true}); err != nil && !errors.Is(err, webdav.ErrPrecondition) {
-				return nil, err
-			}
-			renamed[en.Hash] = h2
-		}
-		en.Hash = h2
+		en.Hash = renamed[en.Hash]
 		next.Entries[p] = en
 	}
 	now := e.now().UTC()
@@ -156,27 +174,57 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	if err != nil {
 		return keys2, fmt.Errorf("the key was replaced, but the backups could not be listed: %w", err)
 	}
-	var errs []error
-	for _, b := range list {
+	// Each worker has its own slot. A canceled or never-started item must
+	// not be reported as successfully rotated after the new key is in place.
+	finished := make([]bool, len(list))
+	backupErrs := make([]error, len(list))
+	runErr := runParallel(ctx, e.concurrency(), len(list), func(ctx context.Context, i int) error {
+		b := list[i]
 		data, _, err := e.Client.Get(ctx, e.p("backups", b.Name))
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		plain, err := old.Open(data, "backup/"+b.Name)
-		if err != nil {
-			continue // not of the old key: an older one, already unreadable
-		}
-		sealed, err := keys2.Seal(plain, "backup/"+b.Name)
 		if err == nil {
-			_, err = e.Client.Put(ctx, e.p("backups", b.Name), sealed, webdav.Condition{})
+			var plain []byte
+			plain, err = old.Open(data, "backup/"+b.Name)
+			if err != nil {
+				finished[i] = true // already unreadable under the previous key
+				return nil
+			}
+			var sealed []byte
+			sealed, err = keys2.Seal(plain, "backup/"+b.Name)
+			if err == nil {
+				_, err = e.Client.Put(ctx, e.p("backups", b.Name), sealed, webdav.Condition{})
+			}
 		}
+		if err != nil {
+			var limitErr *webdav.LimitError
+			if errors.As(err, &limitErr) {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			backupErrs[i] = err
+		} else {
+			finished[i] = true
+		}
+		return nil
+	})
+	var errs []error
+	for _, err := range backupErrs {
 		if err != nil {
 			errs = append(errs, err)
 		}
 	}
+	if runErr != nil {
+		errs = append(errs, runErr)
+	}
 	if len(errs) > 0 {
-		return keys2, fmt.Errorf("the key was replaced, but %d backups could not be encrypted again: %w", len(errs), errors.Join(errs...))
+		remaining := 0
+		for _, done := range finished {
+			if !done {
+				remaining++
+			}
+		}
+		return keys2, fmt.Errorf("the key was replaced, but %d backups could not be encrypted again: %w", remaining, errors.Join(errs...))
 	}
 	return keys2, nil
 }
