@@ -368,6 +368,9 @@ type Engine struct {
 	// OnKeys keeps the keys the engine adopted when another device
 	// replaced the data key.
 	OnKeys func(*Keys) error
+	// MaxConcurrency limits parallel WebDAV object transfers.
+	// Zero or negative values default to 4.
+	MaxConcurrency int
 
 	// Cache may be carried over between runs on the same server and account.
 	Cache ManifestCache
@@ -689,6 +692,15 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 	for _, c := range e.State.Conflicts {
 		previous[c.Path] = c
 	}
+	type candidate struct {
+		s            step
+		conflict     *Conflict
+		conflictHash string
+	}
+	candidates := make([]candidate, 0, len(sorted))
+	var toDownload []Entry
+	seenDownload := map[string]bool{}
+
 	for _, p := range sorted {
 		if e.Wanted != nil && !e.Wanted(p) {
 			continue
@@ -709,6 +721,7 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		localChanged := lExists != bLive || (lExists && bLive && hashes[p] != b.Hash)
 		remoteChanged := hasRemote && (!hasBase || !r.Clock.Equal(b.Clock))
 		s := step{path: p, local: lp, remote: rp}
+		var candConflict *Conflict
 
 		switch {
 		case !localChanged && !remoteChanged:
@@ -730,7 +743,11 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			case (lExists && rLive && hashes[p] == r.Hash) || (!lExists && !rLive):
 				s.act = actConverge
 			default:
-				s.act = e.resolve(p, lp, r, &conflicts)
+				var c []Conflict
+				s.act = e.resolve(p, lp, r, &c)
+				if len(c) > 0 {
+					candConflict = &c[0]
+				}
 			}
 		}
 		conflictHash := hashes[p]
@@ -740,14 +757,43 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		if c, ok := previous[p]; s.act == actMerge && ok && c.LocalHash == conflictHash && c.RemoteHash == r.Hash {
 			// resolve has already checked for an explicit user choice.
 			s.act = actConflict
-			conflicts = append(conflicts, c)
+			cCopy := c
+			candConflict = &cCopy
+		}
+		if s.act == actMerge && !seenDownload[r.Hash] {
+			seenDownload[r.Hash] = true
+			toDownload = append(toDownload, r)
+		}
+		candidates = append(candidates, candidate{s: s, conflict: candConflict, conflictHash: conflictHash})
+	}
+
+	fetched := make([][]byte, len(toDownload))
+	if err := runParallel(ctx, e.concurrency(), len(toDownload), func(ctx context.Context, i int) error {
+		data, err := e.download(ctx, toDownload[i])
+		if err != nil {
+			return err
+		}
+		fetched[i] = data
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	byHash := make(map[string][]byte, len(toDownload))
+	for i, en := range toDownload {
+		byHash[en.Hash] = fetched[i]
+	}
+
+	for _, cand := range candidates {
+		s := cand.s
+		p := s.path
+		if cand.conflict != nil {
+			conflicts = append(conflicts, *cand.conflict)
 		}
 		if s.act == actMerge {
 			// Merge needs both versions and the base.
-			data, err := e.download(ctx, r)
-			if err != nil {
-				return nil, err
-			}
+			r := *s.remote
+			lp := s.local
+			data := byHash[r.Hash]
 			preferRemote := r.Modified.After(lp.Modified)
 			if e.Policy == KeepRemote {
 				preferRemote = true
@@ -760,7 +806,7 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 				// differ): a conflict, rather than merging again in a loop.
 				s.act = e.conflict(p, lp, r, &conflicts)
 				c := &conflicts[len(conflicts)-1]
-				c.LocalHash, c.RemoteHash = conflictHash, r.Hash
+				c.LocalHash, c.RemoteHash = cand.conflictHash, r.Hash
 			} else {
 				s.data = merged
 				hashes[p] = e.Keys.Hash(merged)
@@ -850,6 +896,10 @@ func (e *Engine) download(ctx context.Context, en Entry) ([]byte, error) {
 
 // upload stores an object, unless the server has it.
 func (e *Engine) upload(ctx context.Context, hash string, plain []byte) error {
+	return e.uploadWithRecovery(ctx, hash, plain, nil)
+}
+
+func (e *Engine) uploadWithRecovery(ctx context.Context, hash string, plain []byte, recovery *dirRecovery) error {
 	sealed, err := e.Keys.Seal(plain, hash)
 	if err != nil {
 		return err
@@ -858,7 +908,15 @@ func (e *Engine) upload(ctx context.Context, hash string, plain []byte) error {
 	_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
 	if errors.Is(err, webdav.ErrNotFound) {
 		// Recover a deleted objects directory on demand, not on every poll.
-		if err := e.Client.MkdirAll(ctx, e.p("objects")); err != nil {
+		mkdir := func(ctx context.Context) error {
+			return e.Client.MkdirAll(ctx, e.p("objects"))
+		}
+		if recovery != nil {
+			err = recovery.ensure(ctx, mkdir)
+		} else {
+			err = mkdir(ctx)
+		}
+		if err != nil {
 			return err
 		}
 		_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
@@ -875,6 +933,12 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 	next := remote.clone()
 	now := e.now().UTC()
 	var changes []Change
+	type uploadJob struct {
+		hash string
+		data []byte
+	}
+	var jobs []uploadJob
+	seen := map[string]bool{}
 	for i := range steps {
 		s := &steps[i]
 		switch s.act {
@@ -901,13 +965,20 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 				if s.local != nil && !s.local.Modified.IsZero() && s.act == actPush {
 					en.Modified = s.local.Modified.UTC()
 				}
-				if err := e.upload(ctx, en.Hash, data); err != nil {
-					return Manifest{}, err
+				if !seen[en.Hash] {
+					seen[en.Hash] = true
+					jobs = append(jobs, uploadJob{hash: en.Hash, data: data})
 				}
 			}
 			next.Entries[s.path] = en
 			changes = append(changes, Change{Path: s.path, Label: en.Label, Deleted: en.Deleted})
 		}
+	}
+	var recovery dirRecovery
+	if err := runParallel(ctx, e.concurrency(), len(jobs), func(ctx context.Context, i int) error {
+		return e.uploadWithRecovery(ctx, jobs[i].hash, jobs[i].data, &recovery)
+	}); err != nil {
+		return Manifest{}, err
 	}
 	if len(changes) > 0 {
 		next.addActivity(Activity{At: now, Device: e.State.DeviceID, Kind: "sync", Changes: changes})
@@ -1101,6 +1172,39 @@ func (e *Engine) lock(ctx context.Context) (func(), error) {
 
 // applyLocal writes what was pulled, merged or copied.
 func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) error {
+	var toDownload []Entry
+	seen := map[string]bool{}
+	for i := range steps {
+		s := &steps[i]
+		switch s.act {
+		case actPull:
+			if s.remote != nil && !s.remote.Deleted && !seen[s.remote.Hash] {
+				seen[s.remote.Hash] = true
+				toDownload = append(toDownload, *s.remote)
+			}
+		case actCopy:
+			if !seen[s.remote.Hash] {
+				seen[s.remote.Hash] = true
+				toDownload = append(toDownload, *s.remote)
+			}
+		}
+	}
+	fetched := make([][]byte, len(toDownload))
+	if err := runParallel(ctx, e.concurrency(), len(toDownload), func(ctx context.Context, i int) error {
+		data, err := e.download(ctx, toDownload[i])
+		if err != nil {
+			return err
+		}
+		fetched[i] = data
+		return nil
+	}); err != nil {
+		return err
+	}
+	byHash := make(map[string][]byte, len(toDownload))
+	for i, en := range toDownload {
+		byHash[en.Hash] = fetched[i]
+	}
+
 	changes := map[string][]byte{}
 	for i := range steps {
 		s := &steps[i]
@@ -1109,10 +1213,7 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 			if s.remote == nil || s.remote.Deleted {
 				changes[s.path] = nil
 			} else {
-				data, err := e.download(ctx, *s.remote)
-				if err != nil {
-					return err
-				}
+				data := byHash[s.remote.Hash]
 				changes[s.path] = data
 				s.data = data
 			}
@@ -1121,10 +1222,7 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 			changes[s.path] = s.data
 			rep.Merged = append(rep.Merged, s.path)
 		case actCopy:
-			data, err := e.download(ctx, *s.remote)
-			if err != nil {
-				return err
-			}
+			data := byHash[s.remote.Hash]
 			cp, err := e.Source.KeepBoth(ctx, s.path, data, e.deviceName(s.remote.Device))
 			if err != nil {
 				return err
@@ -1169,13 +1267,25 @@ func (e *Engine) maybeGC(ctx context.Context, m Manifest) {
 	if err != nil {
 		return
 	}
+	now := e.now()
+	var targets []string
 	for _, info := range infos {
 		// Young objects may belong to a sync in progress on another device.
-		if info.IsDir || used[info.Name] || e.now().Sub(info.ModTime) < 24*time.Hour {
+		if info.IsDir || used[info.Name] || now.Sub(info.ModTime) < 24*time.Hour {
 			continue
 		}
-		_ = e.Client.Delete(ctx, e.p("objects", info.Name), "")
+		targets = append(targets, info.Name)
 	}
+	_ = runParallel(ctx, e.concurrency(), len(targets), func(ctx context.Context, i int) error {
+		err := e.Client.Delete(ctx, e.p("objects", targets[i]), "")
+		if err != nil {
+			var limitErr *webdav.LimitError
+			if errors.As(err, &limitErr) || ctx.Err() != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Devices returns the devices that synced with the vault.
