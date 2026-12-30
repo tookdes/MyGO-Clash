@@ -186,7 +186,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.Chmod(tmp, perm); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path) // replaces path on Windows too
+	return RenameAtomic(tmp, path)
 }
 
 // Secrets is a small sealed store of named secrets: passwords, keys,

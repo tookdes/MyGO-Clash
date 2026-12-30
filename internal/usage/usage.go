@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/secure"
 )
 
 const (
@@ -115,9 +116,8 @@ type Options struct {
 	Exclude func(c *coreapi.Connection) bool
 	// Country returns the country code of an address, "" if not known.
 	Country func(ip string) string
-	// HostCountry returns the country code of a host name, for the
-	// connections that have no address of their own (fake-ip DNS).
-	HostCountry func(host string) string
+	// IsFakeIP checks additional synthetic ranges in the running configuration.
+	IsFakeIP func(netip.Addr) bool
 }
 
 // Keep the counters by value: a caller may reuse its snapshot buffer.
@@ -387,57 +387,49 @@ func rule(c *coreapi.Connection) string {
 	return r
 }
 
-// country is where the connection went: the country of its destination
-// address, or of what the core's rules found out, "" when not known.
-func (s *Store) country(c *coreapi.Connection) string {
-	if ip, err := netip.ParseAddr(DestinationAddr(c)); err == nil {
-		ip = ip.Unmap()
-		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || tailnetRange.Contains(ip) {
-			return "LAN"
-		}
-		if s.opts.Country != nil && !fakeIPRange.Contains(ip) {
-			if cc := strings.ToUpper(s.opts.Country(ip.String())); len(cc) == 2 {
-				return cc
-			}
-		}
-	}
+// CountryTarget uses the core's existing classification first. Only a real
+// public address is eligible for the offline database lookup.
+func CountryTarget(c *coreapi.Connection, fake func(netip.Addr) bool) (string, netip.Addr) {
 	for _, g := range c.Metadata.DestinationGeoIP {
 		if len(g) == 2 {
-			return strings.ToUpper(g)
+			return strings.ToUpper(g), netip.Addr{}
 		}
 	}
-	if s.opts.HostCountry != nil {
-		host := c.Metadata.Host
-		if host == "" {
-			host = c.Metadata.SniffHost
+	ip, _ := netip.ParseAddr(c.Metadata.DestinationIP)
+	ip = ip.Unmap()
+	if !ip.IsValid() || fakeIPRange.Contains(ip) || fake != nil && fake(ip) {
+		// For proxies RemoteDestination is the proxy server, not the site.
+		if node(c) != "DIRECT" {
+			return Unknown, netip.Addr{}
 		}
-		if host != "" {
-			if cc := strings.ToUpper(s.opts.HostCountry(host)); len(cc) == 2 {
-				return cc
-			}
-		}
-	}
-	return Unknown
-}
-
-// DestinationAddr is the address a connection went to: its destination,
-// or, for a direct connection whose destination is a name or a fake
-// address (fake-ip DNS), the address the core dialed.
-func DestinationAddr(c *coreapi.Connection) string {
-	ip, err := netip.ParseAddr(c.Metadata.DestinationIP)
-	if err == nil && !fakeIPRange.Contains(ip.Unmap()) {
-		return c.Metadata.DestinationIP
-	}
-	if node(c) == "DIRECT" && c.Metadata.RemoteDestination != "" {
 		r := c.Metadata.RemoteDestination
 		if ap, err := netip.ParseAddrPort(r); err == nil {
-			return ap.Addr().String()
+			ip = ap.Addr().Unmap()
+		} else {
+			ip, _ = netip.ParseAddr(r)
+			ip = ip.Unmap()
 		}
-		if a, err := netip.ParseAddr(r); err == nil {
-			return a.String()
+		if !ip.IsValid() || fakeIPRange.Contains(ip) || fake != nil && fake(ip) {
+			return Unknown, netip.Addr{}
 		}
 	}
-	return c.Metadata.DestinationIP
+	if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || tailnetRange.Contains(ip) {
+		return "LAN", netip.Addr{}
+	}
+	if !ip.IsGlobalUnicast() {
+		return Unknown, netip.Addr{}
+	}
+	return Unknown, ip
+}
+
+func (s *Store) country(c *coreapi.Connection) string {
+	cc, ip := CountryTarget(c, s.opts.IsFakeIP)
+	if ip.IsValid() && s.opts.Country != nil {
+		if code := s.opts.Country(ip.String()); len(code) == 2 {
+			return strings.ToUpper(code)
+		}
+	}
+	return cc
 }
 
 var (
@@ -561,7 +553,7 @@ func writeAtomic(path string, data []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, path) // replaces path on Windows too
+		err = secure.RenameAtomic(tmp, path)
 	}
 	if err != nil {
 		_ = os.Remove(tmp)

@@ -172,12 +172,12 @@ func (a *App) applyStatsOptions(st config.Settings) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.data = nil // a shorter retention can invalidate today's cached snapshot
-	a.usage.SetOptions(usage.Options{Keep: st.Stats.KeepDays, Exclude: statsExclude(st.Stats), Country: a.geo.lookup, HostCountry: a.geo.lookupHost})
+	a.usage.SetOptions(usage.Options{Keep: st.Stats.KeepDays, Exclude: statsExclude(st.Stats, a.geo.isFake), Country: a.geo.lookup, IsFakeIP: a.geo.isFake})
 }
 
 // statsExclude matches the connections the settings leave out of the
 // statistics, nil when none.
-func statsExclude(st config.Stats) func(c *coreapi.Connection) bool {
+func statsExclude(st config.Stats, fake func(netip.Addr) bool) func(c *coreapi.Connection) bool {
 	var domains, procs []string
 	var prefixes []netip.Prefix
 	for _, p := range st.Exclude {
@@ -197,6 +197,7 @@ func statsExclude(st config.Stats) func(c *coreapi.Connection) bool {
 			}
 		}
 	}
+	explicit := len(prefixes)
 	if st.ExcludeLocal {
 		for _, c := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10", "::1/128", "fd7a:115c:a1e0::/48"} {
 			prefixes = append(prefixes, netip.MustParsePrefix(c))
@@ -218,8 +219,8 @@ func statsExclude(st config.Stats) func(c *coreapi.Connection) bool {
 		}
 		if ip, err := netip.ParseAddr(c.Metadata.DestinationIP); err == nil {
 			ip = ip.Unmap()
-			for _, p := range prefixes {
-				if p.Contains(ip) {
+			for i, p := range prefixes {
+				if p.Contains(ip) && (i < explicit || !fake(ip)) {
 					return true
 				}
 			}
@@ -236,117 +237,101 @@ func statsExclude(st config.Stats) func(c *coreapi.Connection) bool {
 
 // ---- Countries ----
 
-// geoCache remembers the countries of addresses, which the core looks up
-// in its GeoIP database, and of host names without an address of their
-// own (fake-ip DNS), which the core's resolver resolves first.
+// collectUsage owns the cache, including the callbacks during Observe. No
+// domain names leave the snapshot, even for DIRECT or fake-IP connections.
 type geoCache struct {
-	a     *App
-	mu    sync.Mutex
-	m     map[string]string // address: country
-	hosts map[string]string // host: address
+	a      *App
+	v4, v6 netip.Prefix
+	m      map[netip.Addr]string
+	fifo   []netip.Addr
+	next   int
 }
+
+const geoCapacity = 20000
 
 func newGeoCache(a *App) *geoCache {
-	return &geoCache{a: a, m: map[string]string{}, hosts: map[string]string{}}
+	return &geoCache{a: a, m: make(map[netip.Addr]string)}
 }
 
-// lookup is the country of an address that prepare looked up.
 func (g *geoCache) lookup(ip string) string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.m[ip]
+	addr, _ := netip.ParseAddr(ip)
+	return g.m[addr]
 }
 
-// lookupHost is the country of a host that prepare resolved.
-func (g *geoCache) lookupHost(host string) string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.m[g.hosts[strings.ToLower(host)]]
+func (g *geoCache) isFake(ip netip.Addr) bool {
+	return g.v4.Contains(ip) || g.v6.Contains(ip)
 }
 
-func usableIP(s string) bool {
-	a, err := netip.ParseAddr(s)
-	if err != nil {
-		return false
+func (g *geoCache) remember(ip netip.Addr, cc string) {
+	if len(g.fifo) < geoCapacity {
+		g.fifo = append(g.fifo, ip)
+	} else {
+		delete(g.m, g.fifo[g.next])
+		g.fifo[g.next] = ip
+		g.next = (g.next + 1) % geoCapacity
 	}
-	a = a.Unmap()
-	return a.IsGlobalUnicast() && !a.IsPrivate() && !netip.MustParsePrefix("198.18.0.0/15").Contains(a)
+	g.m[ip] = cc
 }
 
-// prepare looks the new destinations of a snapshot up, at once, before the
-// statistics count it.
 func (g *geoCache) prepare(snap coreapi.Connections) {
-	c := g.a.core.Client()
-	if c == nil {
-		return
-	}
-	var want, names []string
-	g.mu.Lock()
-	if len(g.m) > 20000 || len(g.hosts) > 20000 {
-		g.m, g.hosts = map[string]string{}, map[string]string{}
-	}
-	for i := range snap.Connections {
-		conn := &snap.Connections[i]
-		if ip := usage.DestinationAddr(conn); usableIP(ip) {
-			if _, ok := g.m[ip]; !ok {
-				g.m[ip] = "" // asked once, even if the answer does not come
-				want = append(want, ip)
+	g.v4, g.v6 = netip.Prefix{}, netip.Prefix{}
+	if rt := g.a.runtimeConfig(); rt != nil {
+		dns := rt.Core.Map("dns")
+		enabled, set := dns.Bool("enable")
+		mode := dns.String("enhanced-mode")
+		if (!set || enabled) && (mode == "" || strings.EqualFold(mode, "fake-ip")) {
+			if s := dns.String("fake-ip-range"); s != "" {
+				g.v4, _ = netip.ParsePrefix(s)
 			}
+			if s := dns.String("fake-ip-range6"); s != "" {
+				g.v6, _ = netip.ParsePrefix(s)
+			}
+		}
+	}
+	c := g.a.core.Client()
+	if c != nil {
+		g.populate(g.a.ctx, snap, c.GeoIP)
+	}
+}
+
+// The core reads only its local MMDB, up to 512 addresses per call. Keep
+// the IPC wait bounded and retry failed batches on a later snapshot.
+func (g *geoCache) populate(parent context.Context, snap coreapi.Connections, query func(context.Context, []string) (map[string]string, error)) {
+	var want []string
+	var pending map[netip.Addr]struct{}
+	for i := range snap.Connections {
+		_, ip := usage.CountryTarget(&snap.Connections[i], g.isFake)
+		if !ip.IsValid() {
 			continue
 		}
-		host := strings.ToLower(conn.Metadata.Host)
-		if host == "" {
-			host = strings.ToLower(conn.Metadata.SniffHost)
+		if _, ok := g.m[ip]; ok {
+			continue
 		}
-		if _, ok := g.hosts[host]; host != "" && !ok && len(names) < 16 {
-			g.hosts[host] = ""
-			names = append(names, host)
+		if _, ok := pending[ip]; ok {
+			continue
 		}
-	}
-	g.mu.Unlock()
-	if len(want) == 0 && len(names) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(g.a.ctx, 2*time.Second)
-	defer cancel()
-	if len(names) > 0 {
-		var wg sync.WaitGroup
-		for _, h := range names {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				r, err := c.DNSQuery(ctx, h, "A")
-				if err != nil {
-					return
-				}
-				for _, an := range r.Answer {
-					if an.Type == 1 && usableIP(an.Data) {
-						g.mu.Lock()
-						g.hosts[h] = an.Data
-						if _, ok := g.m[an.Data]; !ok {
-							g.m[an.Data] = ""
-							want = append(want, an.Data)
-						}
-						g.mu.Unlock()
-						return
-					}
-				}
-			}()
+		if pending == nil {
+			pending = make(map[netip.Addr]struct{})
 		}
-		wg.Wait()
+		pending[ip] = struct{}{}
+		want = append(want, ip.String())
+		if len(want) == 512 {
+			break
+		}
 	}
 	if len(want) == 0 {
 		return
 	}
-	codes, err := c.GeoIP(ctx, want)
+	ctx, cancel := context.WithTimeout(parent, 200*time.Millisecond)
+	defer cancel()
+	codes, err := query(ctx, want)
 	if err != nil {
 		return
 	}
-	g.mu.Lock()
-	for ip, cc := range codes {
-		g.m[ip] = cc
+	for _, s := range want {
+		ip, _ := netip.ParseAddr(s)
+		g.remember(ip, codes[s])
 	}
-	g.mu.Unlock()
 }
 
 // ---- Statistics of the other devices, through sync ----
