@@ -149,6 +149,8 @@ type Store struct {
 	dirty      bool
 	// closedDirty is set when the closed connections changed.
 	closedDirty bool
+	// snapshotGen tracks destructive snapshot invalidations (Clear/pruneAt).
+	snapshotGen uint64
 }
 
 type file struct {
@@ -498,6 +500,7 @@ func (s *Store) pruneAt(t time.Time) {
 	}
 	if pruned {
 		// A disabled sync must not keep a second copy past retention.
+		s.snapshotGen++
 		_ = os.Remove(s.snapshotPath())
 	}
 	for k := range s.flows {
@@ -578,6 +581,7 @@ func (s *Store) Clear() error {
 	s.flows = map[string]*dayFlows{}
 	s.closed, s.closedHead = nil, 0
 	s.dirty, s.closedDirty = true, true
+	s.snapshotGen++
 	_ = os.Remove(s.snapshotPath())
 	_ = os.RemoveAll(filepath.Join(s.dir, "flows"))
 	s.mu.Unlock()

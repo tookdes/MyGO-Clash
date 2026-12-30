@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,11 +40,25 @@ func (s *Store) daysIn(from, to string) []string {
 // bound), with their combinations, as JSON that Import reads back.
 func (s *Store) Export(from, to, device string) []byte {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	ex := exported{Format: exportFormat, Exported: s.now().UTC(), Device: device, Days: map[string]*Day{}, Flows: map[string]json.RawMessage{}}
-	for _, k := range s.daysIn(from, to) {
-		ex.Days[k] = s.days[k]
-		if m := s.flowsOf(k); m != nil {
+	exportedAt := s.now().UTC()
+	keys := s.daysIn(from, to)
+	days := make(map[string]*Day, len(keys))
+	resident := make(map[string]map[flowKey]Entry)
+	for _, k := range keys {
+		days[k] = cloneDay(s.days[k])
+		if f, ok := s.flows[k]; ok {
+			resident[k] = maps.Clone(f.m)
+		}
+	}
+	s.mu.Unlock()
+
+	ex := exported{Format: exportFormat, Exported: exportedAt, Device: device, Days: days, Flows: map[string]json.RawMessage{}}
+	for _, k := range keys {
+		m, ok := resident[k]
+		if !ok {
+			m = s.readFlows(k)
+		}
+		if m != nil {
 			ex.Flows[k] = encodeFlows(m)
 		}
 	}
@@ -57,15 +72,36 @@ func (s *Store) Export(from, to, device string) []byte {
 // those of device local, when it is not ""; the others come from sources,
 // by device name.
 func (s *Store) ExportCSV(from, to, local string, others map[string]Source) []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var keys []string
+	var days map[string]*Day
+	var resident map[string]map[flowKey]Entry
+	if local != "" {
+		s.mu.Lock()
+		keys = s.daysIn(from, to)
+		days = make(map[string]*Day, len(keys))
+		resident = make(map[string]map[flowKey]Entry)
+		for _, k := range keys {
+			if d := s.days[k]; d != nil {
+				days[k] = &Day{Entry: d.Entry}
+			}
+			if f, ok := s.flows[k]; ok {
+				resident[k] = maps.Clone(f.m)
+			}
+		}
+		s.mu.Unlock()
+	}
+
 	var b bytes.Buffer
 	b.WriteString("\xef\xbb\xbf") // spreadsheets read UTF-8 by it
 	w := csv.NewWriter(&b)
 	_ = w.Write([]string{"device", "date", "hour", "app", "site", "node", "rule", "policy", "country", "upload", "download", "connections"})
 	if local != "" {
-		for _, k := range s.daysIn(from, to) {
-			writeDayCSV(w, local, k, s.days[k], s.flowsOf(k))
+		for _, k := range keys {
+			m, ok := resident[k]
+			if !ok {
+				m = s.readFlows(k)
+			}
+			writeDayCSV(w, local, k, days[k], m)
 		}
 	}
 	names := make([]string, 0, len(others))
@@ -189,14 +225,32 @@ const (
 // another device to show and narrow.
 func (s *Store) Compact(top int) []byte {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.compact(top, s.now())
+	days, resident, since := s.snapshotCompactLocked(s.now())
+	s.mu.Unlock()
+	return s.buildCompact(top, since, days, resident)
 }
 
-func (s *Store) compact(top int, now time.Time) []byte {
-	out := compactFile{Days: map[string]*Day{}, Flows: map[string]json.RawMessage{}}
+func (s *Store) snapshotCompactLocked(now time.Time) (map[string]*Day, map[string]map[flowKey]Entry, string) {
 	since := now.AddDate(0, 0, -(compactFlowDays - 1)).Format(dateFormat)
+	days := make(map[string]*Day, len(s.days))
+	resident := make(map[string]map[flowKey]Entry)
 	for k, d := range s.days {
+		days[k] = cloneDay(d)
+		if k >= since {
+			if f, ok := s.flows[k]; ok {
+				resident[k] = maps.Clone(f.m)
+			}
+		}
+	}
+	return days, resident, since
+}
+
+func (s *Store) buildCompact(top int, since string, days map[string]*Day, resident map[string]map[flowKey]Entry) []byte {
+	out := compactFile{Days: map[string]*Day{}, Flows: map[string]json.RawMessage{}}
+	for k, d := range days {
+		if d == nil {
+			continue
+		}
 		c := &Day{Entry: d.Entry, Hours: d.Hours}
 		c.fixed()
 		for _, dim := range Dims {
@@ -204,7 +258,11 @@ func (s *Store) compact(top int, now time.Time) []byte {
 		}
 		out.Days[k] = c
 		if k >= since {
-			if m := s.flowsOf(k); m != nil {
+			m, ok := resident[k]
+			if !ok {
+				m = s.readFlows(k)
+			}
+			if m != nil {
 				out.Flows[k] = encodeFlows(topFlows(m, compactFlows))
 			}
 		}
@@ -227,8 +285,9 @@ func (s *Store) snapshotPath() string { return filepath.Join(s.dir, "daily.json"
 // DailyCompact freezes only the outgoing statistics for a local calendar day.
 func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now()
+	s.mu.Unlock()
+
 	day := now.Format(dateFormat)
 	var prev dailySnapshot
 	data, err := os.ReadFile(s.snapshotPath())
@@ -237,12 +296,23 @@ func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
 	if valid && prev.Day == day {
 		return prev.Usage, prev.Updated
 	}
-	current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: s.compact(top, now)}
+
+	s.mu.Lock()
+	gen := s.snapshotGen
+	days, resident, since := s.snapshotCompactLocked(now)
+	s.mu.Unlock()
+
+	current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: s.buildCompact(top, since, days, resident)}
 	if valid && bytes.Equal(prev.Usage, current.Usage) {
 		current.Updated = prev.Updated
 	}
 	if data, err := json.Marshal(current); err == nil {
-		_ = writeAtomic(s.snapshotPath(), data)
+		s.mu.Lock()
+		same := s.snapshotGen == gen
+		s.mu.Unlock()
+		if same {
+			_ = writeAtomic(s.snapshotPath(), data)
+		}
 	}
 	return current.Usage, current.Updated
 }

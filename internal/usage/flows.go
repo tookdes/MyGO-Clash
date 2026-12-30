@@ -143,12 +143,9 @@ func (s *Store) flowsFor(date string) *dayFlows {
 	return f
 }
 
-// flowsOf returns the combinations of a day for a query, nil when the day
-// has none recorded (days from before they were).
-func (s *Store) flowsOf(date string) map[flowKey]Entry {
-	if f, ok := s.flows[date]; ok {
-		return f.m
-	}
+// readFlows reads and decodes the combinations of a day from disk without
+// holding s.mu, returning nil when the day has none recorded or was removed.
+func (s *Store) readFlows(date string) map[flowKey]Entry {
 	data, err := os.ReadFile(s.flowPath(date))
 	if err != nil {
 		return nil
