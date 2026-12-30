@@ -2,6 +2,13 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.6
+
+- 更新源和验签密钥改为本 Fork 独立管理。旧版特权服务需要手动更新到协议 9，更新前 TUN 不可用。/ This fork now uses its own release feed and verification key. Manually update older privileged services to revision 9 before using TUN.
+- 修复 Windows 登录时服务尚未就绪被误判为未安装、关机请求取消、临时文件占用、浏览器策略恢复及卸载前的网络清理。/ Fixes Windows service detection at sign-in, cancellation during shutdown, transient file locks, browser policy recovery and network cleanup before uninstall.
+- Windows 按无线网络事件切换配置，重新连接同一网络也能触发规则。统计不再为了判断国家而解析访问过的域名。/ Windows now reacts to Wi-Fi events, including reconnects to the same network. Statistics no longer resolve visited hostnames to infer countries.
+- 节点与规则开关只显示已确认的状态，重载后拒绝旧规则操作。修复托盘双击、同名订阅选择、快捷面板国旗、IPv6 规则草稿和暂停日志的恢复。/ Node and rule switches reflect confirmed state, and stale rule edits are rejected after reloads. Fixes tray double-clicks, duplicate profile names, quick-panel flags, IPv6 rule drafts and paused log history.
+
 ## 1.2.5-test.5
 
 - 「允许局域网连接」改为每台设备独立设置。同步和恢复备份不再覆盖本机开关，升级后请确认各设备当前的监听状态。/ “Allow LAN” is now device-specific. Sync and backup restores preserve the local switch. Check its current value on each device after upgrading.

@@ -4,7 +4,6 @@ go 1.27.3
 
 require (
 	github.com/dop251/goja v0.0.0-20261004200024-481fdb442bb4
-	github.com/easytier/easytier/easytier-go v0.0.0-20261111015056-2abb1676b475
 	github.com/egoist/mygo v1.0.0-beta.16
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gofrs/uuid/v5 v5.4.0
@@ -46,6 +45,7 @@ require (
 	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/dlclark/regexp2/v2 v2.8.1 // indirect
 	github.com/dunglas/httpsfv v1.0.2 // indirect
+	github.com/easytier/easytier/easytier-go v0.0.0-20261111015056-2abb1676b475 // indirect
 	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/elliotchance/orderedmap v1.9.0 // indirect
 	github.com/enfein/mieru/v3 v3.41.0 // indirect
