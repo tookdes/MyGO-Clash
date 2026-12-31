@@ -57,43 +57,127 @@ func compatibleService(st service.Status, key string) bool {
 	return st.Revision == service.Revision && st.UpdateKey == key && st.Updates == (key != "")
 }
 
-// checkService asks the service how it is and records it.
-func (a *App) checkService(ctx context.Context) ServiceState {
-	s := ServiceState{Supported: serviceSupported(), Updating: a.svcUpdating.Load()}
-	if s.Supported {
-		st, err := service.Check(ctx, a.slug)
-		switch {
-		case err == nil:
-			s.Installed, s.Version = true, st.Version
-			s.Outdated = !compatibleService(st, service.UpdateKey)
-			s.Behind = !s.Outdated && st.Version != Version
-		case !errors.Is(err, service.ErrNotInstalled):
-			s.Installed, s.Error = true, err.Error()
-		}
+// Both launcher selection and supervisor restarts must check the live helper.
+func (a *App) serviceStatus(ctx context.Context) (service.Status, error) {
+	if a.probeService != nil {
+		return a.probeService(ctx, a.slug)
 	}
-	a.updateState(func(st *AppState) { st.Service = s })
+	return service.Check(ctx, a.slug)
+}
+
+func (a *App) checkService(ctx context.Context) ServiceState {
+	if !serviceSupported() {
+		return ServiceState{}
+	}
+	st, err := a.serviceStatus(ctx)
+	return a.recordService(ctx, st, err)
+}
+
+func (a *App) recordService(ctx context.Context, st service.Status, err error) ServiceState {
+	s := ServiceState{Supported: true, Updating: a.svcUpdating.Load()}
+	switch {
+	case err == nil:
+		s.Installed, s.Version = true, st.Version
+		s.Outdated = !compatibleService(st, service.UpdateKey)
+		s.Behind = !s.Outdated && st.Version != Version
+	case !errors.Is(err, service.ErrNotInstalled):
+		s.Installed, s.Error = true, err.Error()
+	}
+	if ctx.Err() == nil {
+		a.updateState(func(state *AppState) {
+			state.Service = s
+			state.TunAvailable = state.Core.Privileged || s.Usable()
+		})
+	}
 	return s
 }
 
-// launcher chooses how to run the core: through the service when it is
-// installed and usable (or required), else as a child process. A service
-// of another version, left by an update of the app, runs nothing until the
-// user updates it: the core runs without privileges meanwhile, and the
-// user is told once.
-func (a *App) launcher(ctx context.Context) coremgr.Launcher {
-	st := a.settings.Get()
+// A lost status reply is not proof the installed helper is gone. macOS
+// requires the service for auto+TUN and explicit service mode, including
+// cold starts. Other platforms retain their mixed-proxy startup fallback.
+type coreLaunchPlan struct {
+	primary, fallback      coremgr.Launcher
+	keepRunning            bool
+	required, serviceReady bool
+	recoverTun             bool
+	probeError             string
+}
+
+// The supervisor retains the launcher across process failures. A preflight
+// failure must not send StartCore, nor create an ambiguous process guard.
+type checkedServiceLauncher struct {
+	coremgr.Launcher
+	status func(context.Context) (service.Status, error)
+}
+
+func (l checkedServiceLauncher) Start(ctx context.Context, boot coreapi.Bootstrap) (coremgr.Process, error) {
+	st, err := l.status(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("service unavailable: %w", err)
+	}
+	if !compatibleService(st, service.UpdateKey) {
+		return nil, fmt.Errorf("incompatible service revision or update channel (revision %d, need %d)", st.Revision, service.Revision)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return l.Launcher.Start(ctx, boot)
+}
+
+func planCoreLaunch(goos, mode string, tun bool, svc ServiceState, current coremgr.State, helper checkedServiceLauncher, sidecar coremgr.Launcher) coreLaunchPlan {
+	p := coreLaunchPlan{primary: sidecar}
+	if mode == "sidecar" {
+		return p
+	}
+	p.required = goos == "darwin" && (mode == "service" || tun)
+	p.serviceReady = svc.Usable()
+	p.recoverTun = tun && (p.serviceReady || svc.Error != "" || svc.Updating)
+	p.probeError = svc.Error
+	if p.required || p.serviceReady {
+		p.primary = helper
+		if !p.required {
+			p.fallback = sidecar
+		}
+	}
+	if !p.serviceReady && current.Status == coremgr.StatusRunning && current.Mode == "service" && current.Privileged && (tun || p.required) {
+		p.keepRunning = true
+		p.recoverTun = tun
+	}
+	// During mixed-only fallback, a wake must not pointlessly restart
+	// the same sidecar while its service is still unavailable.
+	if !p.required && !p.serviceReady && p.recoverTun && current.Status == coremgr.StatusRunning && current.Mode == "sidecar" {
+		p.keepRunning = true
+	}
+	return p
+}
+
+func (a *App) launcher(ctx context.Context) coreLaunchPlan {
+	return a.launcherFor(ctx, runtime.GOOS)
+}
+
+func (a *App) launcherFor(ctx context.Context, goos string) coreLaunchPlan {
 	svc := a.checkService(ctx)
-	a.updateServiceQuietly(svc)
-	if st.CoreMode != "sidecar" && svc.Usable() {
+	st := a.settings.Get()
+	if ctx.Err() == nil {
+		a.updateServiceQuietly(svc)
+		if st.CoreMode != "sidecar" && svc.Outdated && !a.inFront() && a.outdatedTold.CompareAndSwap(false, true) {
+			a.notify(Notice{Level: "warning", Message: tr(a, "serviceOutdated"), Action: "repair-service", Page: "settings/network"})
+		}
+	}
+	helper := checkedServiceLauncher{Launcher: a.coreLauncher("service"), status: func(ctx context.Context) (service.Status, error) {
+		info, err := a.serviceStatus(ctx)
+		a.recordService(ctx, info, err)
+		return info, err
+	}}
+	return planCoreLaunch(goos, st.CoreMode, st.Tun.Enabled, svc, a.core.State(), helper, a.coreLauncher("sidecar"))
+}
+
+func (a *App) coreLauncher(mode string) coremgr.Launcher {
+	if a.newLauncher != nil {
+		return a.newLauncher(mode)
+	}
+	if mode == "service" {
 		return coremgr.ServiceLauncher{Client: service.NewClient(a.slug)}
-	}
-	if runtime.GOOS == "windows" && st.CoreMode != "sidecar" && svc.Error != "" && ctx.Err() == nil {
-		a.notify(Notice{Level: "warning", Message: tr(a, "serviceFallback"), Detail: svc.Error, Action: "repair-service", Page: "settings/network"})
-	}
-	if st.CoreMode != "sidecar" && svc.Installed && svc.Outdated && !a.inFront() && a.outdatedTold.CompareAndSwap(false, true) {
-		// The window offers to update it when it opens; away, a
-		// notification says so.
-		a.notify(Notice{Level: "warning", Message: tr(a, "serviceOutdated"), Action: "repair-service", Page: "settings/network"})
 	}
 	return coremgr.Sidecar{Log: a.coreLog}
 }
@@ -120,32 +204,171 @@ func (a *App) tryRestart(start func()) bool {
 
 // A settings/service change is not just a click: wait, then re-evaluate
 // the launcher against the latest settings instead of dropping the change.
-func (a *App) startCore(ctx context.Context) {
+func (a *App) startCore(ctx context.Context) error {
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
-	a.startCoreLocked(ctx)
+	return a.startCoreLocked(ctx)
 }
 
-func (a *App) startCoreLocked(ctx context.Context) {
-	if a.ctx.Err() != nil || ctx.Err() != nil {
-		return
+var errServiceRestartDeferred = errors.New("service not ready; deferring core restart")
+
+type restartIntent struct {
+	mode    string
+	tun     bool
+	pid     int
+	started time.Time
+	// Reject a mode change or off/on cycle even if the current
+	// preference eventually returns to the same value.
+	client *coreapi.Client
+	epoch  uint64
+}
+
+func (want restartIntent) superseded(now restartIntent) bool {
+	return now.mode != want.mode || now.tun != want.tun || now.epoch != want.epoch ||
+		(now.client != nil && now.client != want.client) ||
+		(want.pid > 0 && now.pid > 0 && now.pid != want.pid) ||
+		(!want.started.IsZero() && !now.started.IsZero() && !now.started.Equal(want.started))
+}
+
+func (a *App) coreRestartIntent() restartIntent {
+	st, core := a.settings.Get(), a.core.State()
+	return restartIntent{mode: st.CoreMode, tun: st.Tun.Enabled, pid: core.PID, started: core.StartedAt, client: a.core.Control(), epoch: a.tunEpoch.Load()}
+}
+
+func (a *App) stopping() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.quitting || a.ctx.Err() != nil
+}
+
+func (a *App) startCoreLocked(ctx context.Context) error {
+	if err := a.ctx.Err(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(a.ctx, cancel)
 	defer stop()
-	l := a.launcher(ctx)
-	err := a.core.Start(ctx, l)
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-		return
+	return a.startWithRecoveryLocked(ctx, a.coreRestartIntent, a.launcher, a.launchCorePlan)
+}
+
+// The first probe can block too. Revalidate on both sides of every probe,
+// including the first one, before retiring a live process.
+func (a *App) startWithRecoveryLocked(ctx context.Context, intent func() restartIntent, plan func(context.Context) coreLaunchPlan, launch func(context.Context, coreLaunchPlan) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err != nil && l.Mode() == "service" {
-		a.notify(Notice{Level: "warning", Message: tr(a, "serviceFallback"), Detail: err.Error(), Action: "repair-service", Page: "settings/network"})
-		err = a.core.Start(ctx, coremgr.Sidecar{Log: a.coreLog})
+	if a.stopCoreRetry != nil {
+		a.stopCoreRetry()
+		a.stopCoreRetry = nil
+	}
+	wanted := intent()
+	p := plan(ctx)
+	if ctx.Err() != nil || a.stopping() {
+		return context.Canceled
+	}
+	if wanted.superseded(intent()) {
+		// Settings changes that still need a restart enqueue their own
+		// request. Never retire a newer or reconfigured instance here.
+		return context.Canceled
+	}
+	err := errServiceRestartDeferred
+	if !p.keepRunning {
+		err = launch(ctx, p)
+	}
+	if !(p.required || p.recoverTun) || (!errors.Is(err, errServiceRestartDeferred) && !errors.Is(err, coremgr.ErrServiceStopPending)) {
+		return err
+	}
+	// A mixed-only fallback may itself be a new process. Pin retries to
+	// that instance, not the one retired before it started.
+	now := intent()
+	if now.mode != wanted.mode || now.tun != wanted.tun || now.epoch != wanted.epoch {
+		return err
+	}
+	wanted = now
+	retry, cancel := context.WithCancel(a.ctx)
+	a.stopCoreRetry = cancel
+	go func() {
+		defer cancel()
+		for delay := 3 * time.Second; ; delay = min(delay*2, time.Minute) {
+			select {
+			case <-retry.Done():
+				return
+			case <-time.After(delay):
+			}
+			a.startMu.Lock()
+			if retry.Err() != nil {
+				a.startMu.Unlock()
+				return
+			}
+			done := a.stopping() || wanted.superseded(intent())
+			if !done {
+				next := plan(retry)
+				switch {
+				case retry.Err() != nil || a.stopping() || wanted.superseded(intent()) || !(next.required || next.recoverTun):
+					done = true
+				case next.serviceReady && !next.keepRunning:
+					// A failed launch belongs to the service supervisor. Don't
+					// tear down a working sidecar over and over on each tick.
+					next.fallback = nil
+					done = !errors.Is(launch(retry, next), coremgr.ErrServiceStopPending)
+				}
+			}
+			if done {
+				a.stopCoreRetry = nil
+			}
+			a.startMu.Unlock()
+			if done {
+				return
+			}
+		}
+	}()
+	log.Printf("core: privileged service restart deferred: %v", err)
+	return err
+}
+
+func (a *App) launchCorePlan(ctx context.Context, plan coreLaunchPlan) error {
+	err := a.core.Start(ctx, plan.primary)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	if errors.Is(err, coremgr.ErrServiceStopPending) {
+		if !plan.required && !plan.recoverTun {
+			a.notifyErr("", tr(a, "coreStartFailed"), err)
+		}
+		return err // an automatic fallback must not issue another stop
+	}
+	detail := plan.probeError
+	if err != nil && plan.fallback != nil {
+		detail = err.Error()
+		err = a.core.Start(ctx, plan.fallback)
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		a.notifyErr("", tr(a, "coreStartFailed"), err)
 	}
+	if err == nil && a.core.State().Mode == "sidecar" {
+		if detail != "" {
+			a.notify(Notice{Level: "warning", Message: tr(a, "serviceFallback"), Detail: detail, Action: "repair-service", Page: "settings/network"})
+		}
+		if plan.recoverTun {
+			return errServiceRestartDeferred
+		}
+	}
+	// Start confirms process health, not configuration or TUN readiness.
+	// A failed listener is retried in place; never turn it into a fallback.
+	if err == nil && (plan.required || plan.recoverTun) && a.settings.Get().Tun.Enabled {
+		s := a.snapshot()
+		if !s.Ready {
+			return fmt.Errorf("service core not ready: %s", s.Core.Error)
+		}
+		if !s.Tun {
+			return errTunUnavailable
+		}
+	}
+	return err
 }
 
 func (a *App) onCoreState(s coremgr.State) {
@@ -272,7 +495,11 @@ type appliedRoutes struct {
 	easyTier *enhance.EasyTier
 }
 
-func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly bool) (result error) {
+func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly bool) error {
+	return a.applyAttempt(ctx, initial, routesOnly, nil, 0)
+}
+
+func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int) (result error) {
 	// Resolve new peer names before serializing configuration changes. The
 	// watcher refreshes route-only updates. Re-read settings under the lock:
 	// a slow lookup must never apply a superseded network or profile.
@@ -292,6 +519,14 @@ func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly b
 	}
 	first := a.core.Client() == nil
 	previous := a.snapshot()
+	// BeginSwitch invalidates the old checks context. A retry must
+	// still belong to this exact core before it can touch configuration.
+	if retrySession != nil {
+		session, owner := a.core.Checks()
+		if session != retrySession || retrySession.Err() != nil || owner != c || first || previous.Tun || !previous.Core.Privileged || a.stopping() {
+			return nil
+		}
+	}
 	switching, committed := false, false
 	defer func() {
 		if result == nil || c == nil || a.core.Control() != c {
@@ -319,6 +554,9 @@ func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly b
 		a.updateState(func(s *AppState) { s.ConfigError = result.Error() })
 	}()
 	st := a.settings.Get()
+	if retrySession != nil && (!st.Tun.Enabled || st.CoreMode == "sidecar") {
+		return nil
+	}
 	in := a.inputs(st)
 	routes := appliedRoutes{in.Tailnet, in.EasyTier}
 	if routesOnly && (first || reflect.DeepEqual(a.lastRoutes, routes) || (in.Base.Tun.Enable && !previous.Tun)) {
@@ -408,7 +646,12 @@ func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly b
 	}
 	a.lastRoutes = routes
 	if listenerErr != nil {
-		a.notify(Notice{Level: "warning", Message: listenerErr.Error(), Page: "settings/network"})
+		if retrySession == nil {
+			a.notify(Notice{Level: "warning", Message: listenerErr.Error(), Page: "settings/network"})
+		}
+		if st.CoreMode != "sidecar" && a.core.State().Mode == "service" {
+			a.retryTunListener(c, attempt)
+		}
 	}
 	if first {
 		a.ts.coreReady()
@@ -437,6 +680,33 @@ func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly b
 		go a.tray.rebuild()
 	}
 	return nil
+}
+
+// The helper can be back before the network interface is ready. Reapply
+// configuration to this same ready session, without restarting the process.
+// Bound retries so a permanent route conflict cannot cause endless reloads.
+func (a *App) retryTunListener(c *coreapi.Client, attempt int) {
+	session, owner := a.core.Checks()
+	if session == nil || owner != c || attempt >= 4 {
+		return
+	}
+	go func() {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-session.Done():
+			return
+		case <-time.After((3 * time.Second) << attempt):
+		}
+		a.startMu.Lock()
+		defer a.startMu.Unlock()
+		if session.Err() != nil || a.stopping() {
+			return
+		}
+		if err := a.applyAttempt(a.ctx, nil, false, session, attempt+1); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("TUN: retry failed: %v", err)
+		}
+	}()
 }
 
 func (a *App) watchEasyTier(c *coreapi.Client) {

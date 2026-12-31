@@ -27,6 +27,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
@@ -171,7 +172,7 @@ func (c *Client) StopCore(ctx context.Context, pid int) error {
 	return c.do(ctx, http.MethodPost, fmt.Sprintf("%s?pid=%d", PathCoreStop, pid), nil, nil)
 }
 
-// ErrNotInstalled means no service was found. A Windows pipe failure
+// ErrNotInstalled means no service was found. An unavailable IPC endpoint
 // alone is not sufficient evidence: the service may still be starting.
 var ErrNotInstalled = errors.New("the service is not installed")
 
@@ -183,6 +184,21 @@ func Check(ctx context.Context, slug string) (Status, error) {
 	var ae *coreapi.APIError
 	if errors.As(err, &ae) && ae.Status == http.StatusForbidden {
 		return s, fmt.Errorf("the service belongs to another user: %s", ae.Message)
+	}
+	return s, err
+}
+
+// Only a missing socket AND a missing launchd/systemd unit establish
+// absence. Keep timeouts, explicit API rejections and permission errors.
+func checkServiceSocket(ctx context.Context, unit string, probe statusProbe) (Status, error) {
+	s, err := probe.attempt(ctx)
+	if ctx.Err() != nil {
+		return s, ctx.Err()
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(unit); errors.Is(statErr, os.ErrNotExist) {
+			return s, ErrNotInstalled
+		}
 	}
 	return s, err
 }

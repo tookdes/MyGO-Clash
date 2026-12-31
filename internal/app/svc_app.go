@@ -263,11 +263,8 @@ func (s SettingsService) Patch(ctx context.Context, patch map[string]any) (confi
 	if tun, ok := patch["tun"].(map[string]any); ok && tun["enabled"] == true && s.a.retryMissingTun() {
 		// Don't disable an existing system proxy until the explicit retry
 		// from the takeover dial has actually brought TUN back.
-		if err := s.a.applyConfig(ctx); err != nil {
+		if err := s.a.retryTun(ctx); err != nil {
 			return s.a.settings.Get(), err
-		}
-		if !s.a.snapshot().Tun {
-			return s.a.settings.Get(), errTunUnavailable
 		}
 	}
 	return s.a.changeSettings(from(ctx, "window"), data)
@@ -329,8 +326,10 @@ func (s System) UninstallService(ctx context.Context) error {
 		}
 		return err
 	}
-	_, _, _ = s.a.settings.Update(func(st *config.Settings) { st.Tun.Enabled = false })
-	reverted := s.a.settings.Get()
+	_, reverted, err := s.a.settings.Update(func(st *config.Settings) { serviceUninstalled(runtime.GOOS, st) })
+	if err != nil {
+		return fmt.Errorf("service removed, could not save the new core mode: %w", err)
+	}
 	_ = SettingsEvent.Broadcast(reverted)
 	s.a.main.refresh()
 	if s.a.panel != nil {
@@ -342,8 +341,16 @@ func (s System) UninstallService(ctx context.Context) error {
 	}
 	log.Printf("switch: TUN off (service uninstalled)")
 	s.a.checkService(ctx)
-	s.a.startCoreLocked(s.a.ctx)
-	return nil
+	return s.a.startCoreLocked(s.a.ctx)
+}
+
+// Intentional removal is not a temporary outage. The now-missing helper
+// must no longer be pinned by a saved explicit service preference.
+func serviceUninstalled(goos string, st *config.Settings) {
+	st.Tun.Enabled = false
+	if goos == "darwin" && st.CoreMode == "service" {
+		st.CoreMode = "auto"
+	}
 }
 
 // UWPApps lists the Windows Store apps, and which may reach the proxy on

@@ -185,6 +185,20 @@ func (m *Manager) Client() *coreapi.Client {
 // ErrNotRunning is returned when the core is not running.
 var ErrNotRunning = errors.New("the core is not running")
 
+// ErrServiceStopPending means replacement could not confirm its own service
+// process exited. A later Start may recheck the managed process identity.
+var ErrServiceStopPending = errors.New("service restart waiting for owned core to stop")
+
+func (m *Manager) mayRetryServiceStop(l Launcher) bool {
+	p, ok := m.proc.(*serviceProc)
+	if !ok || (l.Mode() != "service" && l.Mode() != "sidecar") {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.unowned && p.pid > 0 && p.servicePID > 0
+}
+
 // Must returns a client of the running core, or ErrNotRunning.
 func (m *Manager) Must() (*coreapi.Client, error) {
 	if c := m.Client(); c != nil {
@@ -213,10 +227,13 @@ func (m *Manager) Start(ctx context.Context, launcher Launcher) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if m.stopErr != nil && !exited(m.proc) {
+	if m.stopErr != nil && !exited(m.proc) && !m.mayRetryServiceStop(launcher) {
 		return m.stopErr
 	}
 	if err := m.stopLocked(ctx); err != nil {
+		if m.mayRetryServiceStop(launcher) {
+			return errors.Join(ErrServiceStopPending, err)
+		}
 		return err
 	}
 	if err := ctx.Err(); err != nil {

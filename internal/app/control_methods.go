@@ -723,7 +723,7 @@ func ctlTun(ctx context.Context, a *App, raw json.RawMessage) (any, error) {
 		return nil, errors.New("TUN needs the privileged service, which is not installed or not usable: install it from the app (Settings → Network), which asks for an administrator's password")
 	}
 	if *args.On && a.retryMissingTun() {
-		if err := a.applyConfig(ctx); err != nil {
+		if err := a.retryTun(ctx); err != nil {
 			return nil, err
 		}
 	} else if _, err := a.updateSettings(ctx, func(s *config.Settings) { s.Tun.Enabled = *args.On }); err != nil {

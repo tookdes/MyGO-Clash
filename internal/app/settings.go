@@ -69,6 +69,15 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 	// prerequisites before updating tray expectations or spawning work so an
 	// impossible switch never flickers.
 	needRestart := old.CoreMode != cur.CoreMode
+	if needRestart || old.Tun.Enabled != cur.Tun.Enabled {
+		a.tunEpoch.Add(1)
+	}
+	// After a failed required launch there may be no client to reconfigure.
+	// Re-select the launcher when auto no longer requires the helper; don't
+	// leave the old supervisor waiting for a service the user stopped needing.
+	if old.Tun.Enabled && !cur.Tun.Enabled && cur.CoreMode == "auto" && a.core != nil && a.core.Control() == nil {
+		needRestart = true
+	}
 	if !reflect.DeepEqual(old.EasyTier, cur.EasyTier) {
 		if a.moveEasyTierToService(cur) {
 			needRestart = true
@@ -146,7 +155,9 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 	if needRestart && waitRestart {
 		// A handoff from the system proxy needs the result of the new
 		// service's listener check before it may release the old route.
-		a.startCore(ctx)
+		if err := a.startCore(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	} else if needRestart {
 		if tunChange {
 			a.tunApplying.Add(1)
@@ -349,7 +360,7 @@ func (a *App) switchTakeover(ctx context.Context, tun bool) (config.Settings, er
 		if !old.Tun.Enabled {
 			err = a.applySettingsChange(ctx, old, cur, true)
 		} else if a.retryMissingTun() {
-			err = a.applyConfig(ctx)
+			err = a.retryTun(ctx)
 		}
 		if err != nil {
 			return a.settings.Get(), err
@@ -376,7 +387,7 @@ func (a *App) setTun(source string, on bool) {
 		return
 	}
 	if on && a.retryMissingTun() {
-		a.notifyErr("settings/network", tr(a, "applyFailed"), a.applyConfig(a.ctx))
+		a.notifyErr("settings/network", tr(a, "applyFailed"), a.retryTun(a.ctx))
 		return
 	}
 	_, _ = a.updateSettings(from(context.Background(), source), func(s *config.Settings) { s.Tun.Enabled = on })
@@ -387,7 +398,33 @@ func (a *App) setTun(source string, on bool) {
 // is already true. Ordinary settings edits must not do that implicitly.
 func (a *App) retryMissingTun() bool {
 	s := a.snapshot()
-	return s.Ready && !s.Tun && s.Core.Privileged && a.settings.Get().Tun.Enabled
+	st := a.settings.Get()
+	return s.Ready && !s.Tun && st.Tun.Enabled && (s.Core.Privileged || st.CoreMode != "sidecar" && s.Service.Usable())
+}
+
+// The service may have returned while the mixed-only fallback is still
+// running. Reapplying to that sidecar cannot enable TUN. Serialize an
+// explicit retry with the background recovery and recheck who won.
+func (a *App) retryTun(ctx context.Context) error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	if a.snapshot().Tun {
+		return nil
+	}
+	if !a.retryMissingTun() || a.stopping() {
+		return context.Canceled
+	}
+	if !a.core.State().Privileged {
+		if err := a.startCoreLocked(ctx); err != nil {
+			return err
+		}
+	} else if err := a.applyConfig(ctx); err != nil {
+		return err
+	}
+	if !a.snapshot().Tun {
+		return errTunUnavailable
+	}
+	return nil
 }
 
 // toggleTun turns TUN on or off, from source.
@@ -436,8 +473,7 @@ func (a *App) installAndStartService(ctx context.Context) error {
 	if !a.checkService(ctx).Usable() {
 		return errors.New("the service was installed but did not start")
 	}
-	a.startCoreLocked(a.ctx)
-	return nil
+	return a.startCoreLocked(a.ctx)
 }
 
 // installServiceForTun turns TUN on from the tray, the quick panel or a

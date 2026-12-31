@@ -327,3 +327,58 @@ func TestFailedLaunchRetainsProcess(t *testing.T) {
 		}
 	})
 }
+
+type serviceReplacementStub struct {
+	starts int
+	mode   string
+}
+
+func (l *serviceReplacementStub) Mode() string {
+	if l.mode != "" {
+		return l.mode
+	}
+	return "service"
+}
+func (s *serviceReplacementStub) Start(context.Context, coreapi.Bootstrap) (Process, error) {
+	s.starts++
+	return nil, errors.New("test replacement reached")
+}
+
+func TestManualServiceRestartRevalidatesOwnedStop(t *testing.T) {
+	for _, destination := range []string{"service", "sidecar"} {
+		for _, replaced := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				s := &recoveringService{status: service.Status{PID: 7, StartedAt: time.Now(), CoreRunning: true, CorePID: 42}, fail: true}
+				proc, err := (ServiceLauncher{Client: s}).Start(t.Context(), coreapi.Bootstrap{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := proc.(*serviceProc)
+				defer p.finish(nil)
+				m := &Manager{Bootstrap: fakeBoot, proc: p}
+				newSvc := new(serviceReplacementStub)
+				defer m.Stop(t.Context())
+				if err := m.Start(t.Context(), newSvc); !errors.Is(err, ErrServiceStopPending) || s.stops != 1 || newSvc.starts != 0 {
+					t.Fatalf("first stop err=%v stops=%d starts=%d", err, s.stops, newSvc.starts)
+				}
+				s.fail = false
+				newSvc.mode = destination // explicit mode change after the first failed stop
+				if replaced {
+					s.status.CorePID = 99
+				}
+				err = m.Start(t.Context(), newSvc)
+				if replaced {
+					if err == nil || s.stops != 1 || newSvc.starts != 0 {
+						t.Fatalf("stopped a replacement: err=%v stops=%d starts=%d", err, s.stops, newSvc.starts)
+					}
+					_ = m.Start(t.Context(), newSvc)
+					if s.stops != 1 || newSvc.starts != 0 {
+						t.Fatal("unowned stop was retried")
+					}
+				} else if err == nil || s.stops != 2 || newSvc.starts != 1 || !exited(p) {
+					t.Fatalf("owned stop didn't recover: err=%v stops=%d starts=%d", err, s.stops, newSvc.starts)
+				}
+			})
+		}
+	}
+}

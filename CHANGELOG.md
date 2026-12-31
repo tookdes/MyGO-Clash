@@ -4,6 +4,7 @@ The section of each version is what the app's update window shows.
 
 ## 1.2.5-test.6
 
+- 合入 macOS 唤醒修复（`e691fa4`）：服务短暂失联时保留原有特权内核，恢复后重新接管；网卡暂未就绪时限次重试。手动关闭 TUN 或切换内核模式会取消旧请求。/ Integrates the macOS wake fix (`e691fa4`): retain the privileged core during a temporary service outage, restore takeover when it returns, and retry a failed TUN listener a limited number of times. Disabling TUN or changing the core mode supersedes pending recovery.
 - 更新源和验签密钥改为本 Fork 独立管理。旧版特权服务需要手动更新到协议 9，更新前 TUN 不可用。/ This fork now uses its own release feed and verification key. Manually update older privileged services to revision 9 before using TUN.
 - 修复 Windows 登录时服务尚未就绪被误判为未安装、关机请求取消、临时文件占用、浏览器策略恢复及卸载前的网络清理。/ Fixes Windows service detection at sign-in, cancellation during shutdown, transient file locks, browser policy recovery and network cleanup before uninstall.
 - Windows 按无线网络事件切换配置，重新连接同一网络也能触发规则。统计不再为了判断国家而解析访问过的域名。/ Windows now reacts to Wi-Fi events, including reconnects to the same network. Statistics no longer resolve visited hostnames to infer countries.

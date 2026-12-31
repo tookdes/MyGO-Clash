@@ -37,6 +37,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/paths"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
+	"github.com/mygo-clash/mygo-clash/internal/service"
 	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
 	"github.com/mygo-clash/mygo-clash/internal/usage"
 	"github.com/mygo-clash/mygo-clash/internal/webrtc"
@@ -60,6 +61,10 @@ type App struct {
 	profiles *profiles.Manager
 	core     *coremgr.Manager
 	coreLog  *logx.RotatingFile
+
+	// Offline lifecycle tests substitute both OS boundaries.
+	probeService func(context.Context, string) (service.Status, error)
+	newLauncher  func(string) coremgr.Launcher
 
 	guard      sysproxy.Guard
 	proxyLease *sysproxy.Lease
@@ -92,11 +97,13 @@ type App struct {
 	svcUpdating   atomic.Bool  // the service is being updated quietly now
 	coreSeen      atomic.Int32 // the restarts of a crash the user has heard of
 
-	backupMu   sync.Mutex // serialize local backup naming and retention
-	activateMu sync.Mutex // select, apply and possibly restore the previous profile
-	takeoverMu sync.Mutex // serialize the dashboard's two-stage handoffs
-	startMu    sync.Mutex // includes launcher selection and service fallback
-	reapply    struct {
+	backupMu      sync.Mutex         // serialize local backup naming and retention
+	activateMu    sync.Mutex         // select, apply and possibly restore the previous profile
+	takeoverMu    sync.Mutex         // serialize the dashboard's two-stage handoffs
+	startMu       sync.Mutex         // includes launcher selection, fallback and deferred recovery
+	stopCoreRetry context.CancelFunc // guarded by startMu
+	tunEpoch      atomic.Uint64      // invalidate deferred restarts even on off/on cycles
+	reapply       struct {
 		sync.Mutex
 		timer   *time.Timer
 		profile bool
@@ -818,17 +825,29 @@ func (a *App) scheduleWake() {
 	}
 	a.wakeID++
 	id := a.wakeID
+	// A manual restart, supervisor recovery or older deferred wake may
+	// already rebuild the device while this callback is waiting.
+	var before *coreapi.Client
+	if a.core != nil {
+		before = a.core.Control()
+	}
+	epoch := a.tunEpoch.Load()
 	a.wakeTimer = time.AfterFunc(3*time.Second, func() {
+		// Unlike a repeated manual click, a wake is not interchangeable with
+		// the active operation. Serialize first, then recheck the event/intent.
+		a.startMu.Lock()
+		defer a.startMu.Unlock()
 		if !a.claimWake(id) {
 			return
 		}
 		st := a.settings.Get()
-		if !st.Tun.Enabled || a.core.State().Status != coremgr.StatusRunning {
+		if !st.Tun.Enabled || st.CoreMode == "sidecar" || epoch != a.tunEpoch.Load() || before == nil || before != a.core.Client() {
 			return
 		}
 		log.Printf("wake: restarting the core to restore TUN")
-		a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
-		a.requestRestart()
+		if err := a.startCoreLocked(a.ctx); err == nil && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
+			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
+		}
 	})
 }
 
