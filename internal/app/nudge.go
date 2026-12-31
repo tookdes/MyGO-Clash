@@ -48,6 +48,8 @@ type nudger struct {
 	direct   net.Listener // the tailnet address itself, with the Tailscale app
 	directIP string
 	last     time.Time
+	stopped  bool
+	server   *http.Server
 	timer    *time.Timer
 }
 
@@ -61,20 +63,44 @@ func (n *nudger) start() {
 		return
 	}
 	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped || n.local != nil {
+		_ = ln.Close()
+		return
+	}
 	n.local = ln
-	n.mu.Unlock()
-	go func() { _ = (&http.Server{Handler: n, ReadHeaderTimeout: 5 * time.Second}).Serve(ln) }()
+	n.serveLocked(ln)
+}
+
+// Both listeners share the same shutdown boundary, including accepted
+// keepalive connections. Closing only the listeners leaves those alive.
+func (n *nudger) serveLocked(ln net.Listener) {
+	if n.server == nil {
+		n.server = &http.Server{Handler: n, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	}
+	srv := n.server
+	go func() { _ = srv.Serve(ln) }()
 }
 
 func (n *nudger) stop() {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.stopped = true
+	if n.timer != nil {
+		n.timer.Stop()
+		n.timer = nil
+	}
+	srv := n.server
+	n.server = nil
 	for _, ln := range []net.Listener{n.local, n.direct} {
 		if ln != nil {
 			_ = ln.Close()
 		}
 	}
 	n.local, n.direct, n.directIP = nil, nil, ""
+	n.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
 }
 
 func (n *nudger) enabled() bool {
@@ -134,6 +160,9 @@ func (n *nudger) address() string {
 func (n *nudger) listenDirect(ip string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		return false
+	}
 	if n.direct != nil && n.directIP == ip {
 		return true
 	}
@@ -146,7 +175,7 @@ func (n *nudger) listenDirect(ip string) bool {
 		return false
 	}
 	n.direct, n.directIP = ln, ip
-	go func() { _ = (&http.Server{Handler: n, ReadHeaderTimeout: 5 * time.Second}).Serve(ln) }()
+	n.serveLocked(ln)
 	return true
 }
 
@@ -188,8 +217,8 @@ func (n *nudger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (n *nudger) kick() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.timer != nil {
-		return // one is coming
+	if n.stopped || n.timer != nil {
+		return
 	}
 	wait := 2 * time.Second
 	if since := time.Since(n.last); since < nudgeGap {
@@ -197,6 +226,10 @@ func (n *nudger) kick() {
 	}
 	n.timer = time.AfterFunc(wait, func() {
 		n.mu.Lock()
+		if n.stopped {
+			n.mu.Unlock()
+			return
+		}
 		n.timer, n.last = nil, time.Now()
 		n.mu.Unlock()
 		n.a.syncer.nudged()

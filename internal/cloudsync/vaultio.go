@@ -1,6 +1,7 @@
 package cloudsync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/webdav"
 )
+
+const maxVaultBytes = 4 << 20
 
 // ErrNoVault is returned when the server has no vault and none was to be
 // created.
@@ -22,8 +25,8 @@ func OpenVault(ctx context.Context, c *webdav.Client, dir, passphrase string, cr
 	if err := c.MkdirAll(ctx, dir); err != nil {
 		return nil, false, err
 	}
-	data, _, err := c.Get(ctx, path.Join(dir, "vault.json"))
-	if errors.Is(err, webdav.ErrNotFound) {
+	current, err := ReadVault(ctx, c, dir)
+	if errors.Is(err, ErrNoVault) {
 		if !create {
 			return nil, false, ErrNoVault
 		}
@@ -41,45 +44,60 @@ func OpenVault(ctx context.Context, c *webdav.Client, dir, passphrase string, cr
 		} else if err != nil {
 			return nil, false, err
 		}
+		got, _, err := c.GetLimited(ctx, path.Join(dir, "vault.json"), maxVaultBytes)
+		if err != nil {
+			return nil, false, err
+		}
+		if !bytes.Equal(got, out) {
+			return nil, false, webdav.ErrPrecondition
+		}
 		return keys, true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	var meta VaultMeta
-	if err := json.Unmarshal(data, &meta); err != nil {
-		return nil, false, fmt.Errorf("vault.json is damaged: %w", err)
-	}
-	keys, err := meta.Open(passphrase)
+	keys, err := current.Open(passphrase)
 	return keys, false, err
 }
 
 // ReadVault returns the vault in dir on the server, ErrNoVault if none.
 func ReadVault(ctx context.Context, c *webdav.Client, dir string) (VaultMeta, error) {
-	data, _, err := c.Get(ctx, path.Join(dir, "vault.json"))
+	data, _, err := c.GetLimited(ctx, path.Join(dir, "vault.json"), maxVaultBytes)
 	if errors.Is(err, webdav.ErrNotFound) {
 		return VaultMeta{}, ErrNoVault
 	}
 	if err != nil {
 		return VaultMeta{}, err
 	}
-	var meta VaultMeta
+	var meta vaultRecord
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return VaultMeta{}, fmt.Errorf("vault.json is damaged: %w", err)
 	}
-	return meta, nil
+	if meta.Pending == nil {
+		return meta.VaultMeta, nil
+	}
+	e := vaultEngine(c, dir)
+	unlock, err := e.lock(ctx)
+	if err != nil {
+		return VaultMeta{}, err
+	}
+	defer unlock()
+	v, _, err := e.lockedVault(ctx)
+	return v, err
 }
 
 // ChangePassphrase wraps the vault's key with a new passphrase. Other
 // devices keep working with the key they hold; new devices need the new
 // passphrase.
 func ChangePassphrase(ctx context.Context, c *webdav.Client, dir string, keys *Keys, passphrase string) error {
-	data, etag, err := c.Get(ctx, path.Join(dir, "vault.json"))
+	e := vaultEngine(c, dir)
+	unlock, err := e.lock(ctx)
 	if err != nil {
 		return err
 	}
-	var meta VaultMeta
-	if err := json.Unmarshal(data, &meta); err != nil {
+	defer unlock()
+	meta, data, err := e.lockedVault(ctx)
+	if err != nil {
 		return err
 	}
 	if meta.KeyID != keys.ID {
@@ -90,8 +108,7 @@ func ChangePassphrase(ctx context.Context, c *webdav.Client, dir string, keys *K
 		return err
 	}
 	out, _ := json.MarshalIndent(meta, "", "  ")
-	_, err = c.Put(ctx, path.Join(dir, "vault.json"), out, webdav.Condition{IfMatch: etag})
-	return err
+	return e.replaceVault(ctx, data, out)
 }
 
 // exported is the format of backups exported to a file: a vault of its

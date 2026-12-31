@@ -114,7 +114,7 @@ var Methods = []Method{
 			{Name: "path", Type: "string", Desc: "Dot-separated key, e.g. systemProxy.bypass."},
 		}},
 	{Name: "settings.patch", Destructive: true,
-		Desc: "DANGEROUS: change settings with a JSON merge patch, e.g. {\"clash\":{\"allowLan\":true}}. Changing ports (clash.mixedPort…), clash.controller, tun, dns or coreMode reloads or restarts the core and can cut every connection or the network. Masked values (\"[redacted]\") are refused. Prefer sysproxy.set, tun.set and mode.set for those switches.",
+		Desc: "DANGEROUS: change local preferences only (for example {\"theme\":\"dark\"}). Use sysproxy.set, tun.set or mode.set for those switches. Credentials, network settings, null values and masked values are refused.",
 		Params: []Param{
 			{Name: "patch", Type: "object", Desc: "JSON merge patch of the settings.", Required: true},
 		}},

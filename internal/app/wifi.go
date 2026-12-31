@@ -178,7 +178,7 @@ func (a *App) applyWiFiRule(ssid string, r *config.WiFiRule) {
 		}
 	}
 	if r.SysProxy != nil || r.Tun != nil {
-		_, err := a.updateSettings(ctx, func(s *config.Settings) {
+		_, err := a.updateSettings(from(ctx, "wifi"), func(s *config.Settings) {
 			if r.SysProxy != nil {
 				s.SystemProxy.Enabled = *r.SysProxy
 			}

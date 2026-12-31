@@ -108,13 +108,13 @@ func stage(ctx context.Context, p Paths, version, signature string, r io.Reader)
 
 	dst := stagedPath(p)
 	_ = os.Remove(dst)
-	if err := extractExecutable(archive, dst); err != nil {
+	if err := extractExecutableContext(ctx, archive, dst); err != nil {
 		os.Remove(dst)
 		return err
 	}
 	if runtime.GOOS == "darwin" {
 		// Out of its bundle, as when installed (see install).
-		if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", "-", dst).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, "/usr/bin/codesign", "--force", "--sign", "-", dst).CombinedOutput(); err != nil {
 			os.Remove(dst)
 			return fmt.Errorf("codesign: %v: %s", err, out)
 		}
@@ -134,15 +134,39 @@ func stage(ctx context.Context, p Paths, version, signature string, r io.Reader)
 // the one in the bundle's Contents/MacOS on macOS, the .exe on Windows,
 // the executable file elsewhere, at the archive's top.
 func extractExecutable(r io.Reader, dst string) error {
+	return extractExecutableContext(context.Background(), r, dst)
+}
+
+type updateReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r updateReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func extractExecutableContext(ctx context.Context, r io.Reader, dst string) error {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return err
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	// Count skipped files and tar headers too, not just the executable.
+	bounded := &io.LimitedReader{R: updateReader{ctx, gz}, N: 2*maxArchive + 1}
+	tr := tar.NewReader(bounded)
 	found := false
-	for {
+	for entries := 0; ; entries++ {
+		if entries > 16384 {
+			return errors.New("too many files in the update")
+		}
 		h, err := tr.Next()
+		if bounded.N <= 0 {
+			return errors.New("expanded update is too large")
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -163,7 +187,10 @@ func extractExecutable(r io.Reader, dst string) error {
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(out, io.LimitReader(tr, h.Size))
+		_, err = io.CopyN(out, tr, h.Size)
+		if err == nil {
+			err = out.Sync()
+		}
 		if cerr := out.Close(); err == nil {
 			err = cerr
 		}
@@ -202,6 +229,32 @@ func executableVersion(ctx context.Context, path string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
+// Bind the later apply to the exact verified, platform-signed file. Do not
+// trust an orphan left by a previous process or a subsequently replaced path.
+func stagedDigest(p Paths) ([sha256.Size]byte, error) {
+	var result [sha256.Size]byte
+	path := stagedPath(p)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxArchive {
+		return result, errors.New("no valid staged update")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return result, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return result, errors.New("staged file changed")
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, io.LimitReader(f, maxArchive+1)); err != nil || n != info.Size() {
+		return result, errors.New("cannot verify staged file")
+	}
+	copy(result[:], h.Sum(nil))
+	return result, nil
+}
+
 // apply puts the staged executable in place of the service's own. The
 // running one keeps its file: renamed over on Unix, moved aside on
 // Windows, which removes it at the next start (see cleanUpdate).
@@ -210,19 +263,7 @@ func apply(p Paths) error {
 	if _, err := os.Stat(staged); err != nil {
 		return errors.New("no update is staged")
 	}
-	if runtime.GOOS == "windows" {
-		old := p.Bin + ".old"
-		_ = os.Remove(old)
-		if err := os.Rename(p.Bin, old); err != nil {
-			return err
-		}
-		if err := os.Rename(staged, p.Bin); err != nil {
-			_ = os.Rename(old, p.Bin)
-			return err
-		}
-		return nil
-	}
-	return os.Rename(staged, p.Bin)
+	return applyStaged(staged, p.Bin)
 }
 
 // cleanUpdate removes what an update left: the executable it replaced on

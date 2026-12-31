@@ -574,6 +574,26 @@ func ctlDeleteProfile(ctx context.Context, a *App, raw json.RawMessage) (any, er
 // maskSettings returns a redacted snapshot for diagnostics and agent responses.
 // Clone the profile slices before editing so a caller can still use its original.
 func maskSettings(st config.Settings) config.Settings {
+	st.Subscriptions.SubStore = redact(st.Subscriptions.SubStore)
+	st.DNS.Config = redact(st.DNS.Config)
+	st.SystemProxy.PACScript = redact(st.SystemProxy.PACScript)
+	st.Latency.URL = redact(st.Latency.URL)
+	st.WebUIs = slices.Clone(st.WebUIs)
+	for i := range st.WebUIs {
+		st.WebUIs[i] = redact(st.WebUIs[i])
+	}
+	st.RuleSets = slices.Clone(st.RuleSets)
+	for i := range st.RuleSets {
+		st.RuleSets[i].URL = redact(st.RuleSets[i].URL)
+	}
+	st.WiFiRules = slices.Clone(st.WiFiRules)
+	for i := range st.WiFiRules {
+		st.WiFiRules[i].SSID = redact(st.WiFiRules[i].SSID)
+	}
+	st.ProxySequences = slices.Clone(st.ProxySequences)
+	for i := range st.ProxySequences {
+		st.ProxySequences[i].TestURL = redact(st.ProxySequences[i].TestURL)
+	}
 	st.Clash.Controller.Secret = redact(st.Clash.Controller.Secret)
 	st.Clash.LANAuth.Password = redact(st.Clash.LANAuth.Password)
 	st.Sync.URL, st.Sync.Username = redact(st.Sync.URL), redact(st.Sync.Username)
@@ -632,6 +652,30 @@ func lookupPath(doc any, path string) (any, error) {
 	return cur, nil
 }
 
+// Arbitrary merge patches could reset whole sections or turn a saved
+// credential into a request to a different server. Keep this generic API
+// limited to local preferences. Network switches have dedicated methods.
+func checkControlPatch(patch map[string]any) error {
+	for key, value := range patch {
+		switch key {
+		case "theme", "language", "accent", "fontFamily", "startPage", "trayClick", "copyEnvType":
+			if _, ok := value.(string); ok {
+				continue
+			}
+		case "oled", "notifications", "autoCloseConnections":
+			if _, ok := value.(bool); ok {
+				continue
+			}
+		case "agent":
+			if m, ok := value.(map[string]any); ok && len(m) == 1 && m["enabled"] == false {
+				continue
+			}
+		}
+		return errors.New("use the app to change this setting; the control interface only accepts local preferences")
+	}
+	return nil
+}
+
 func ctlPatchSettings(ctx context.Context, a *App, raw json.RawMessage) (any, error) {
 	args, err := decodeArgs[struct {
 		Patch map[string]any `json:"patch"`
@@ -644,6 +688,9 @@ func ctlPatchSettings(ctx context.Context, a *App, raw json.RawMessage) (any, er
 	}
 	if agent.HasRedacted(args.Patch) {
 		return nil, fmt.Errorf("the patch holds %q: masked values cannot be written back; leave those keys out", agent.Redacted)
+	}
+	if err := checkControlPatch(args.Patch); err != nil {
+		return nil, err
 	}
 	// Refuse unknown keys rather than drop them in silence.
 	known, _ := json.Marshal(a.settings.Get())
@@ -719,7 +766,7 @@ func ctlTun(ctx context.Context, a *App, raw json.RawMessage) (any, error) {
 	if args.On == nil {
 		return nil, errors.New("on is required")
 	}
-	if *args.On && !a.snapshot().TunAvailable {
+	if *args.On && !a.snapshot().TunAvailable && !a.serviceForTun(ctx).Usable() {
 		return nil, errors.New("TUN needs the privileged service, which is not installed or not usable: install it from the app (Settings → Network), which asks for an administrator's password")
 	}
 	if *args.On && a.retryMissingTun() {

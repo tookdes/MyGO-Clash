@@ -27,15 +27,16 @@ type sequenceGroup struct {
 	rule coreapi.Sequence
 	wake chan struct{}
 
-	mu      sync.Mutex
-	closed  bool
-	nodes   []*sequenceNode
-	byName  map[string]*sequenceNode
-	members []C.Proxy
-	current *sequenceNode
-	reason  string
-	retired []sequenceRoute
-	resume  map[string]sequenceHealth // consumed only on initial provider population
+	mu          sync.Mutex
+	closed      bool
+	cancelRound context.CancelFunc
+	nodes       []*sequenceNode
+	byName      map[string]*sequenceNode
+	members     []C.Proxy
+	current     *sequenceNode
+	reason      string
+	retired     []sequenceRoute
+	resume      map[string]sequenceHealth // consumed only on initial provider population
 
 	// Only the first pending dial starts a timer. All startup traffic shares
 	// that deadline; individual callers can leave earlier without canceling it.
@@ -69,8 +70,11 @@ func (g *sequenceGroup) refresh(touch bool) {
 			present[name] = p
 		}
 	}
+	changed, added := false, false
 	for _, n := range g.nodes {
 		if p := present[n.Name]; p != n.proxy {
+			changed = true
+			added = added || p != nil
 			n.proxy = p
 			n.epoch++
 			n.SequenceNodeStatus = coreapi.SequenceNodeStatus{Name: n.Name, Present: p != nil}
@@ -86,6 +90,24 @@ func (g *sequenceGroup) refresh(touch bool) {
 		}
 	}
 	g.choose("provider")
+	if !changed {
+		return
+	}
+	// Retire the old generation, including any dials waiting on it. A
+	// replacement needs a fresh check even if its name did not change.
+	g.releaseWaiters()
+	if g.cancelRound != nil {
+		g.cancelRound()
+	}
+	if added || g.cancelRound != nil {
+		g.requestCheck()
+	}
+	if g.current == nil {
+		g.reason = "unavailable"
+		if len(present) != 0 && (added || g.cancelRound != nil) {
+			g.reason = "pending"
+		}
+	}
 }
 
 func (g *sequenceGroup) fail(n *sequenceNode) {

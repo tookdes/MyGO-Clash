@@ -71,13 +71,40 @@ func TestEasyTierReleaseLayout(t *testing.T) {
 		if err := f.Close(); err != nil {
 			t.Fatal(err)
 		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.digest = fmt.Sprintf("%x", sha256.Sum256(data))
 		err = extractBinaries(file, dir, a)
 		if (err == nil) != (broken == "") {
 			t.Fatalf("case %q: %v", broken, err)
 		}
 		if broken == "" {
-			if !a.installed(dir) {
-				t.Fatal("complete package not recognized")
+			r, err := a.verifiedArchive(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.verifyInstalled(dir, r); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range a.files() {
+				path := filepath.Join(dir, name)
+				if err := os.WriteFile(path, []byte("changed"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if a.verifyInstalled(dir, r) == nil {
+					t.Fatalf("accepted modified %s", name)
+				}
+				if err := os.WriteFile(path, []byte("fixture"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(file, append(data, 0), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.verifiedArchive(file); err == nil {
+				t.Fatal("accepted modified archive")
 			}
 			if _, err := os.Stat(filepath.Join(dir, "easytier-web.exe")); !os.IsNotExist(err) {
 				t.Fatal("unexpected executable extracted")
@@ -85,7 +112,7 @@ func TestEasyTierReleaseLayout(t *testing.T) {
 			if err := os.Remove(filepath.Join(dir, "Packet.dll")); err != nil {
 				t.Fatal(err)
 			}
-			if a.installed(dir) {
+			if a.verifyInstalled(dir, r) == nil {
 				t.Fatal("accepted incomplete install from older release")
 			}
 		}

@@ -64,6 +64,25 @@ func TestLANAutoDetectLease(t *testing.T) {
 	}
 }
 
+func TestLANGuardDetectsCompetingRoutes(t *testing.T) {
+	want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
+	for _, p := range []Proxy{
+		lanProxy(1, want.Server(), "", ""),
+		lanProxy(3, "127.0.0.1:8888", "", ""),
+		lanProxy(3, "http="+want.Server()+";https=other:8080", "", ""),
+		lanProxy(3, "https="+want.Server(), "", ""),
+		lanProxy(11, want.Server(), "", ""),
+		lanProxy(7, want.Server(), "", "http://localhost/pac"),
+	} {
+		if want.Matches(p) {
+			t.Fatal("missed a disabled, split or competing route", p)
+		}
+	}
+	if !want.Matches(lanProxy(3, want.Server(), "changed", "inactive")) {
+		t.Fatal("bypass or inactive data caused a repair")
+	}
+}
+
 func TestLANProxyFlags(t *testing.T) {
 	const pac = "http://127.0.0.1:33331/commands/pac"
 	read := func(flags uint32) Proxy {

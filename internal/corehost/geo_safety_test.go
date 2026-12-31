@@ -141,7 +141,7 @@ func TestPlaceRejectsBadReplacement(t *testing.T) {
 			if err := os.WriteFile(path, old, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := place(path, tc.src, "asn"); !errors.Is(err, tc.want) {
+			if err := place(t.Context(), path, tc.src, "asn"); !errors.Is(err, tc.want) {
 				t.Fatalf("place: %v, want %v", err, tc.want)
 			}
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, old) {

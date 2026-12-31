@@ -65,6 +65,9 @@ type App struct {
 	// Offline lifecycle tests substitute both OS boundaries.
 	probeService func(context.Context, string) (service.Status, error)
 	newLauncher  func(string) coremgr.Launcher
+	probeTun     func(*coreapi.TunState) (tunObservation, error)
+	tunState     *coreapi.TunState // observed listener and owner, guarded by applyMu
+	tunOwner     *coreapi.Client
 
 	guard      sysproxy.Guard
 	proxyLease *sysproxy.Lease
@@ -108,33 +111,39 @@ type App struct {
 		timer   *time.Timer
 		profile bool
 	}
-	lastRoutes  appliedRoutes // guarded by applyMu
-	applyMu     sync.Mutex    // one configuration at a time
-	sysproxyMu  sync.Mutex    // one system proxy switch at a time
-	sysApplying atomic.Int32  // in-flight system proxy applies; tray keeps expected state until 0
-	tunApplying atomic.Int32  // in-flight TUN applies/restarts; tray keeps expected state until 0
+	lastRoutes  appliedRoutes  // guarded by applyMu
+	applyRetry  *applyRecovery // guarded by applyMu
+	mixedID     string         // last locally probed commit; guarded by applyMu
+	applyMu     sync.Mutex     // one configuration at a time
+	sysproxyMu  sync.Mutex     // one system proxy switch at a time
+	sysApplying atomic.Int32   // in-flight system proxy applies; tray keeps expected state until 0
+	tunApplying atomic.Int32   // in-flight TUN applies/restarts; tray keeps expected state until 0
 
+	quitRestore    chan struct{} // macOS: cleanup joins the early restore
+	quitDeadline   time.Time     // shared across beforeQuit and cleanup
 	lastSysApplied bool
 	policyPending  bool        // retry a failed browser restore during cleanup
 	proxyPending   bool        // a failed restore must be retried even after saving "off"
-	proxyRetry     *time.Timer // pending restoration, under sysproxyMu
+	proxyRetry     *time.Timer // pending guard enable or restoration, under sysproxyMu
 	proxyRetryWait time.Duration
 	lastSysSpec    sysProxySpec
-	setSysProxy    func(sysproxy.Proxy) error // test seam for sysproxy.Set; nil uses sysproxy.Set
+	writeWebRTC    func(webrtc.Handling, string) error // simulated policy store in lifecycle tests
+	setSysProxy    func(sysproxy.Proxy) error          // test seam for sysproxy.Set; nil uses sysproxy.Set
 
-	mu          sync.Mutex
-	state       AppState
-	runtime     *profiles.Runtime
-	win         *mygo.Window
-	lightTimer  *time.Timer
-	lightID     uint64
-	wakeTimer   *time.Timer
-	wakeID      uint64
-	quitting    bool
-	cleaned     bool
-	released    bool // the system proxy is off for good
-	pendingURLs []string
-	hotkeys     []string
+	mu         sync.Mutex
+	state      AppState
+	runtime    *profiles.Runtime
+	win        *mygo.Window
+	lightTimer *time.Timer
+	lightID    uint64
+	wakeTimer  *time.Timer
+	wakeID     uint64
+	quitting   bool
+	cleaned    bool
+	released   bool // the system proxy is off for good
+	pendingURL *url.URL
+	linksReady bool
+	hotkeys    []string
 }
 
 // Main runs the app. It returns when the app quits.
@@ -229,11 +238,9 @@ func (a *App) start() {
 		mygo.App.Exit(1)
 		return
 	}
-	// A previous unclean exit may have left browser policies in place.
-	// Recover before even starting the core: its configuration may fail.
-	if st := a.settings.Get(); webrtcHandling(st, true) == webrtc.Unset {
-		a.applyWebRTC(st)
-	}
+	// Never carry default-interface UDP permission from a previous TUN
+	// across startup. The first confirmed route can relax it again.
+	a.applyWebRTC(a.settings.Get())
 	close(a.ready)
 	// The proxy serves the whole system from the tray: macOS's App Nap
 	// would slow it as soon as no window shows.
@@ -242,7 +249,7 @@ func (a *App) start() {
 	a.applyTheme(st)
 	a.applyLocale(st)
 	profiles.HomeCountry = homeCountry(mygo.App.Region().Locale)
-	log.Printf("switch: at start, system proxy %s, TUN %s, mode %s", onOff(st.SystemProxy.Enabled), onOff(st.Tun.Enabled), st.Clash.Mode)
+	log.Printf("switch: at start, system proxy %s, guard %s (%ds), TUN %s, mode %s", onOff(st.SystemProxy.Enabled), onOff(st.SystemProxy.Guard), st.SystemProxy.GuardInterval, onOff(st.Tun.Enabled), st.Clash.Mode)
 	a.tray = newTrayUI(a)
 	a.panel = newQuickPanel(a)
 	if st.TrayClick == "panel" {
@@ -262,6 +269,7 @@ func (a *App) start() {
 	}
 	go func() {
 		a.startCore(context.Background())
+		go a.watchServiceAvailability()
 		// A native WLAN snapshot can arrive immediately. Don't let a
 		// matching TUN rule run before the first service check completes.
 		a.watchWiFi()
@@ -272,11 +280,11 @@ func (a *App) start() {
 	a.startDebug()
 	a.applyControl(st)
 	a.mu.Lock()
-	urls := a.pendingURLs
-	a.pendingURLs = nil
+	a.linksReady = true
+	pending := a.pendingURL
 	a.mu.Unlock()
-	for _, u := range urls {
-		go a.handleURL(u)
+	if pending != nil {
+		a.reviewSubscription(pending)
 	}
 }
 
@@ -617,49 +625,48 @@ func (a *App) navigate(page string) {
 
 // ---- Deep links ----
 
-// handleURL imports a profile from clash://install-config?url=...&name=...
+// Keep at most one request, including while the UI dispatch is pending.
 func (a *App) handleURL(raw string) {
-	select {
-	case <-a.ready:
-	default:
-		a.mu.Lock()
-		a.pendingURLs = append(a.pendingURLs, raw)
+	sub := deepLinkSubscription(raw)
+	if sub == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.pendingURL != nil || a.quitting {
 		a.mu.Unlock()
 		return
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return
+	a.pendingURL = sub
+	ready := a.linksReady
+	a.mu.Unlock()
+	if ready {
+		a.reviewSubscription(sub)
 	}
-	a.showMain()
-	if u.Host != "install-config" && strings.Trim(u.Path, "/") != "install-config" {
-		return
-	}
-	sub := u.Query().Get("url")
-	if sub == "" {
-		return
-	}
-	a.notify(Notice{Level: "info", Message: tr(a, "importing"), Detail: u.Query().Get("name"), Page: "profiles"})
-	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
-	defer cancel()
-	p, err := a.profiles.Create(ctx, profiles.NewProfile{Type: profiles.TypeRemote, URL: sub, Name: u.Query().Get("name")})
-	if err != nil {
-		a.notifyErr("profiles", tr(a, "importFailed"), err)
-		return
-	}
-	a.notify(Notice{Level: "success", Message: tr(a, "imported"), Detail: p.Name, Page: "profiles"})
-	a.navigate("profiles")
 }
 
 // ---- Quitting ----
 
-// beforeQuit lets the windows close for good and puts the system's network
-// back first. It never holds the quit up: on macOS that would cancel a
-// shutdown. The rest waits for OnQuit, which runs on every way out, Windows
-// ending the session (which skips this) included.
-func (a *App) beforeQuit(*mygo.QuitEvent) {
+// MyGo calls this for an OS logout too. Restore before destroying windows;
+// never veto shutdown. Cleanup retries anything still pending on OnQuit.
+func (a *App) beforeQuit(event *mygo.QuitEvent) {
+	if event != nil && event.SessionEnding && a.setSysProxy == nil {
+		sysproxy.SessionEnding()
+	}
 	a.mu.Lock()
 	a.quitting = true
+	if runtime.GOOS == "darwin" && a.quitRestore == nil && !a.cleaned {
+		// Begin immediately, not inside applicationShouldTerminate's main-
+		// thread callback. OnQuit joins before the PAC or core is closed.
+		done := make(chan struct{})
+		a.quitRestore = done
+		a.quitDeadline = time.Now().Add(8 * time.Second)
+		a.mu.Unlock()
+		go func() {
+			defer close(done)
+			a.releaseSystem()
+		}()
+		return
+	}
 	a.mu.Unlock()
 	a.releaseSystem()
 }
@@ -685,7 +692,7 @@ func (a *App) releaseSystem() {
 	a.stopProxyRetry()
 	a.guard.Stop()
 	if a.proxyLease != nil || a.snapshot().SystemProxy || a.proxyPending {
-		err := a.sysproxySet(sysproxy.Proxy{})
+		err := a.restoreProxyOnExit()
 		a.proxyPending = err != nil
 		if err != nil {
 			log.Printf("restore the system proxy: %v", err)
@@ -723,7 +730,7 @@ func (a *App) clearStaleProxy(st config.Settings) {
 		// a PAC path that might belong to a different client.
 		if err := a.sysproxySet(sysproxy.Proxy{}); err != nil {
 			a.proxyPending = true
-			a.scheduleProxyRetry()
+			a.scheduleProxyRetry(false)
 			a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
 			log.Printf("restore the system proxy: %v", err)
 		} else if a.proxyPending {
@@ -776,7 +783,7 @@ func (a *App) cleanup() {
 		a.keepRunning()
 	}
 	a.mu.Lock()
-	done := a.cleaned
+	done, restore := a.cleaned, a.quitRestore
 	a.cleaned, a.quitting = true, true
 	if a.wakeTimer != nil {
 		a.wakeTimer.Stop()
@@ -787,6 +794,9 @@ func (a *App) cleanup() {
 		return
 	}
 	control.stop()
+	if restore != nil {
+		<-restore
+	}
 	a.releaseSystem()
 	a.stop()
 	if err := a.usage.Flush(); err != nil {
@@ -833,19 +843,19 @@ func (a *App) scheduleWake() {
 	}
 	epoch := a.tunEpoch.Load()
 	a.wakeTimer = time.AfterFunc(3*time.Second, func() {
+		// Do not tear down a functioning TUN while the physical interface
+		// is still associating or acquiring its first address.
+		if before != nil && a.settings.Get().Tun.Enabled && !a.awaitWakeLink(id, epoch, uplinkReady) {
+			return
+		}
 		// Unlike a repeated manual click, a wake is not interchangeable with
 		// the active operation. Serialize first, then recheck the event/intent.
 		a.startMu.Lock()
 		defer a.startMu.Unlock()
-		if !a.claimWake(id) {
+		if !a.claimWake(id) || before == nil {
 			return
 		}
-		st := a.settings.Get()
-		if !st.Tun.Enabled || st.CoreMode == "sidecar" || epoch != a.tunEpoch.Load() || before == nil || before != a.core.Client() {
-			return
-		}
-		log.Printf("wake: restarting the core to restore TUN")
-		if err := a.startCoreLocked(a.ctx); err == nil && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
+		if err := a.recoverLiveTunLocked(before, epoch, true); err == nil && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
 			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
 		}
 	})

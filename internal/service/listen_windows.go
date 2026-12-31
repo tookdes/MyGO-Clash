@@ -16,17 +16,25 @@ import (
 
 // coreSDDL lets only SYSTEM and Administrators reach the core's pipe; the
 // app reaches the core through the service.
-const coreSDDL = "D:PAI(A;OICI;GWGR;;;SY)(A;OICI;GWGR;;;BA)"
+const coreSDDL = "O:SYD:PAI(A;OICI;GWGR;;;SY)(A;OICI;GWGR;;;BA)"
 
 var sidRe = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+)+$`)
+
+func validOwner(owner string) bool {
+	if !sidRe.MatchString(owner) {
+		return false
+	}
+	sid, err := windows.StringToSid(owner)
+	return err == nil && sid.String() == owner
+}
 
 // listen listens on the service's pipe, which only the owner, SYSTEM and
 // Administrators may open.
 func listen(path, owner string) (net.Listener, error) {
-	if !sidRe.MatchString(owner) {
+	if !validOwner(owner) {
 		return nil, fmt.Errorf("invalid owner %q", owner)
 	}
-	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:PAI(A;OICI;GWGR;;;%s)(A;OICI;GWGR;;;SY)(A;OICI;GWGR;;;BA)", owner))
+	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("O:SYD:PAI(A;OICI;GWGR;;;%s)(A;OICI;GWGR;;;SY)(A;OICI;GWGR;;;BA)", owner))
 	if err != nil {
 		return nil, err
 	}

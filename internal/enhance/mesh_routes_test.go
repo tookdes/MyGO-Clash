@@ -42,7 +42,7 @@ func TestMeshConflictIsExplicit(t *testing.T) {
 	if !slices.Contains(cfg.Slice("rules"), any("IP-CIDR,100.110.1.0/24,DIRECT,no-resolve")) {
 		t.Fatal("missing EasyTier direct rule")
 	}
-	if got := cfg.Map("dns").Map("nameserver-policy").String("+.et.net"); got != "system" {
+	if got := cfg.Map("dns").Map("nameserver-policy").String("+.et.net"); got != "rcode://name_error" {
 		t.Fatal(got)
 	}
 	et.Priority = "tailscale"

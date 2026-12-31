@@ -1,20 +1,63 @@
 package sysproxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Keep the command boundary injectable: parser, failure and multi-service
 // rollback tests must not touch any real interface (including on macOS).
 type networkBackend struct {
-	begin      func() func()
+	begin      func(context.Context) func()
 	services   func() ([]string, error)
 	identities func() (serviceNames, error)
 	confirm    func(target) error
 	run        func(...string) (string, error)
+}
+
+// Bound the number of networksetup processes even on machines with many
+// virtual interfaces. Keep each service's fields ordered. Workers only own
+// their result slots; the caller commits the journal after all workers join.
+const networkWorkers = 5
+
+func (b *networkBackend) forServices(keys []target, stopOnError bool, fn func(int) error) []error {
+	groups := make(map[string][]int)
+	var names []string
+	for i, key := range keys {
+		if groups[key.Service] == nil {
+			names = append(names, key.Service)
+		}
+		groups[key.Service] = append(groups[key.Service], i)
+	}
+	errs := make([]error, len(keys))
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	jobs := make(chan string, len(names))
+	for _, name := range names {
+		jobs <- name
+	}
+	close(jobs)
+	for range min(networkWorkers, len(names)) {
+		wg.Go(func() {
+			for name := range jobs {
+				for _, i := range groups[name] {
+					if stopOnError && failed.Load() {
+						return
+					}
+					if errs[i] = fn(i); errs[i] != nil {
+						failed.Store(true)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return errs
 }
 
 var errRemovedService = errors.New("macOS network service no longer exists")

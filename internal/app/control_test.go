@@ -89,14 +89,46 @@ func TestMaskSettings(t *testing.T) {
 	st.Clash.LANAuth.Password = "pw"
 	st.Sync.URL, st.Sync.Username = "https://dav.example.com/u", "me"
 	st.Tailscale.ControlURL = "https://hs.example.com"
+	st.Subscriptions.SubStore = "https://host.invalid/substore-token"
+	st.DNS.Config, st.SystemProxy.PACScript = "dns-token", "pac-token"
+	st.RuleSets = []config.RuleSet{{URL: "https://host.invalid/rule-token"}}
+	st.WebUIs = []string{"https://host.invalid/ui-token"}
+	st.WiFiRules = []config.WiFiRule{{SSID: "private-wifi"}}
 	b, _ := json.Marshal(maskSettings(st))
-	for _, s := range []string{"s3cret", `"pw"`, "dav.example.com", `"me"`, "hs.example.com"} {
+	for _, s := range []string{"s3cret", `"pw"`, "dav.example.com", `"me"`, "hs.example.com", "-token", "private-wifi"} {
 		if strings.Contains(string(b), s) {
 			t.Errorf("%s leaked", s)
 		}
 	}
-	if !st.Agent.Enabled {
-		t.Error("agent control is off by default")
+	if st.Agent.Enabled {
+		t.Error("agent control must be opt-in on new installations")
+	}
+}
+
+func TestControlPatchIsLimitedToPreferences(t *testing.T) {
+	for _, raw := range []string{`{"clash":null}`, `{"sync":{"url":"https://other.invalid"}}`, `{"theme":null}`, `{"agent":{"enabled":true}}`, `{"dns":{}}`, `{"theme":"light","systemProxy":null}`} {
+		var patch map[string]any
+		if err := json.Unmarshal([]byte(raw), &patch); err != nil || checkControlPatch(patch) == nil {
+			t.Fatal(raw, err)
+		}
+	}
+	if err := checkControlPatch(map[string]any{"theme": "dark", "agent": map[string]any{"enabled": false}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeepLinkQueuesOnlyOneForReview(t *testing.T) {
+	a := new(App)
+	for _, raw := range []string{"clash://install-config?url=file:///tmp/no", "clash://other?url=https://a.invalid", "clash://install-config?url=https://a.invalid&url=https://b.invalid", "clash://install-config?url=https://user@bad.invalid"} {
+		a.handleURL(raw)
+		if a.pendingURL != nil {
+			t.Fatal("accepted invalid URL", raw)
+		}
+	}
+	a.handleURL("clash://install-config?url=https://first.invalid/path")
+	a.handleURL("clash://install-config?url=https://second.invalid/path")
+	if a.pendingURL == nil || a.pendingURL.Hostname() != "first.invalid" {
+		t.Fatal("pending URL overwritten")
 	}
 }
 

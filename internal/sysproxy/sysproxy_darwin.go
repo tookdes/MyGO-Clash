@@ -24,8 +24,8 @@ func nativeBackend() backend {
 	// Bound the whole multi-service operation, not just a single command.
 	// Lease serializes operations, so its current context is not shared.
 	b := &networkBackend{}
-	b.begin = func() func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	b.begin = func(parent context.Context) func() {
+		ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 		b.run = func(args ...string) (string, error) { return networkCommand(ctx, args...) }
 		b.services = func() ([]string, error) { return services(ctx) }
 		var query setupQuery = func(input string) (string, error) {

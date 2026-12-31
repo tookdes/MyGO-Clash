@@ -20,7 +20,7 @@ func TestWebRTCHandling(t *testing.T) {
 		{true, true, true, true, webrtc.PublicOnly},
 		// TUN waiting for the service: the system proxy is what runs.
 		{true, true, true, false, webrtc.ProxiedOnly},
-		{true, false, true, false, webrtc.Unset},
+		{true, false, true, false, webrtc.ProxiedOnly},
 	}
 	for _, c := range cases {
 		st.WebRTCGuard, st.SystemProxy.Enabled, st.Tun.Enabled = c.guard, c.proxy, c.tun

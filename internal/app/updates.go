@@ -419,6 +419,24 @@ func (c *updateChecker) schedule() {
 // check looks for a new version. Unless the user skipped it, the update
 // window offers it; with automatic downloads, it is installed without
 // asking and runs at the next launch.
+// Automatic installs may move from a test build to stable but never the
+// reverse, even if a pre-release is accidentally marked latest upstream.
+func eligibleUpdate(current, offered string) bool {
+	v := "v" + strings.TrimPrefix(current, "v")
+	next := "v" + strings.TrimPrefix(offered, "v")
+	if !semver.IsValid(v) || !semver.IsValid(next) || semver.Compare(next, v) <= 0 {
+		return false
+	}
+	if semver.Prerelease(next) == "" {
+		return true
+	}
+	channel := func(v string) string {
+		name, _, _ := strings.Cut(semver.Prerelease(v), ".")
+		return name
+	}
+	return channel(v) == channel(next)
+}
+
 func (c *updateChecker) check() {
 	c.mu.Lock()
 	if c.checking {
@@ -436,7 +454,7 @@ func (c *updateChecker) check() {
 	switch {
 	case err != nil:
 		log.Printf("checking for updates: %v", err)
-	case up == nil, up.Version == skippedVersion():
+	case up == nil, up.Version == skippedVersion(), !eligibleUpdate(Version, up.Version):
 	case updater.AutomaticDownloads():
 		if err = c.ensureBackup(up.Version, c.a.createLocalBackup); err != nil {
 			log.Printf("automatic update to %s deferred: backup failed: %v", up.Version, err)

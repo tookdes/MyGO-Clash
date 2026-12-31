@@ -8,7 +8,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
-	"net/http"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -94,9 +94,17 @@ func (s Profiles) ImportFile(ctx context.Context) (*profiles.Profile, error) {
 	if err != nil || len(paths) == 0 {
 		return nil, err
 	}
-	data, err := os.ReadFile(paths[0])
+	f, err := os.Open(paths[0])
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, profiles.MaxSubscription+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > profiles.MaxSubscription {
+		return nil, fmt.Errorf("the profile is larger than %d MiB", profiles.MaxSubscription>>20)
 	}
 	name := strings.TrimSuffix(filepath.Base(paths[0]), filepath.Ext(paths[0]))
 	p, err := s.a.profiles.Create(ctx, profiles.NewProfile{Type: profiles.TypeLocal, Name: name, Content: string(data)})
@@ -191,7 +199,7 @@ func decodeQRCode(data []byte) (string, error) {
 }
 
 // Update downloads a remote profile again; withProxy chooses the route
-// (nil: as the profile says, falling back to the proxy).
+// (nil: follow the profile's saved choice).
 func (s Profiles) Update(ctx context.Context, uid string, withProxy *bool) (profiles.Profile, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return profiles.Profile{}, err
@@ -513,18 +521,14 @@ func (s Profiles) RulesOf(ctx context.Context, uid string) ([]string, error) {
 }
 
 // SubStore lists the subscriptions and collections of a Sub-Store backend,
-// and keeps its address. It asks directly, and through the proxy when that
-// fails.
+// and keeps its address. Never send the backend token through a proxy
+// just because the origin failed.
 func (s Profiles) SubStore(ctx context.Context, base string) ([]profiles.SubStoreItem, error) {
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
-	items, err := profiles.SubStoreList(ctx, &http.Client{Timeout: 15 * time.Second}, base)
-	if err != nil {
-		if proxy := s.a.proxyURL(); proxy != "" {
-			if items2, err2 := profiles.SubStoreList(ctx, tools.Client(proxy, 15*time.Second, true), base); err2 == nil {
-				items, err = items2, nil
-			}
-		}
+	if err := s.a.waitReady(ctx); err != nil {
+		return nil, err
 	}
+	items, err := profiles.SubStoreList(ctx, tools.Client("", 15*time.Second, true), base)
 	if err != nil {
 		return nil, err
 	}

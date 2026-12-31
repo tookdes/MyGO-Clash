@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,8 +15,10 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
@@ -544,6 +547,12 @@ type Sync struct {
 	Tailnet bool `json:"tailnet"`
 }
 
+// SameTarget identifies the endpoint and trust settings for saved DAV credentials.
+func (s Sync) SameTarget(other Sync) bool {
+	return s.URL == other.URL && s.Username == other.Username && s.Dir == other.Dir &&
+		s.PinnedKey == other.PinnedKey && s.AllowInsecure == other.AllowInsecure
+}
+
 // Stats is how the traffic statistics count.
 type Stats struct {
 	// KeepDays is how many days are kept; 0 keeps everything.
@@ -661,7 +670,6 @@ func Defaults() Settings {
 		},
 		Hotkeys:               Hotkeys{Bindings: map[string]string{}},
 		Tray:                  Tray{Groups: "submenu", ShowSpeed: false},
-		Agent:                 Agent{Enabled: true},
 		ConnectivityFavorites: slices.Clone(tools.DefaultFavoriteSiteIDs),
 		ConnectivityModel:     connectivityModel,
 		Lightweight: Lightweight{
@@ -693,6 +701,7 @@ func Defaults() Settings {
 	}
 	if runtime.GOOS == "windows" {
 		s.CopyEnvType = "powershell"
+		s.SystemProxy.Guard, s.SystemProxy.GuardInterval = true, 5
 	}
 	if runtime.GOOS == "darwin" {
 		s.Tray.ShowSpeed = false
@@ -764,6 +773,52 @@ func (s *Settings) Normalize() error {
 	return s.normalize(nil)
 }
 
+func (c *Clash) validateListeners() error {
+	var errs []error
+	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	ports := map[int]string{}
+	checkPort := func(name string, port int, on bool) {
+		if !on {
+			return
+		}
+		if port < 1 || port > 65535 {
+			bad("the %s port %d is not between 1 and 65535", name, port)
+			return
+		}
+		if other, ok := ports[port]; ok {
+			bad("the %s port %d is also the %s port", name, port, other)
+		}
+		ports[port] = name
+	}
+	checkPort("mixed", c.MixedPort, true)
+	checkPort("SOCKS", c.SocksPort, c.SocksEnabled)
+	checkPort("HTTP", c.HTTPPort, c.HTTPEnabled)
+	checkPort("redir", c.RedirPort, c.RedirEnabled && runtime.GOOS != "windows")
+	checkPort("TProxy", c.TProxyPort, c.TProxyEnabled && runtime.GOOS == "linux")
+	c.LANAuth.Username = strings.TrimSpace(c.LANAuth.Username)
+	if c.LANAuth.Enabled {
+		switch {
+		case c.LANAuth.Username == "" || c.LANAuth.Password == "":
+			bad("the LAN proxy login needs a username and a password")
+		case strings.Contains(c.LANAuth.Username, ":"):
+			bad("the LAN proxy username cannot contain a colon")
+		}
+	}
+	if c.Controller.Enabled {
+		host, port, err := net.SplitHostPort(c.Controller.Address)
+		n, parseErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || parseErr != nil {
+			bad("the controller address %q is not host:port", c.Controller.Address)
+		} else {
+			checkPort("controller", int(n), true)
+			if host != "localhost" && !net.ParseIP(host).IsLoopback() && strings.TrimSpace(c.Controller.Secret) == "" {
+				bad("a controller reachable from the network needs a secret")
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	d := Defaults()
 	var errs []error
@@ -816,7 +871,7 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	} else if net.ParseIP(sp.Host) == nil && !validHostname(sp.Host) {
 		bad("the proxy host %q is not an address", sp.Host)
 	}
-	if sp.GuardInterval < 1 {
+	if sp.GuardInterval < 1 || sp.GuardInterval > 86400 {
 		sp.GuardInterval = d.SystemProxy.GuardInterval
 	}
 	if strings.TrimSpace(sp.PACScript) == "" {
@@ -848,41 +903,8 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	if !oneOf(c.FindProcessMode, "", "always", "strict", "off") {
 		c.FindProcessMode = ""
 	}
-	ports := map[int]string{}
-	checkPort := func(name string, port int, on bool) {
-		if !on {
-			return
-		}
-		if port < 1 || port > 65535 {
-			bad("the %s port %d is not between 1 and 65535", name, port)
-			return
-		}
-		if other, ok := ports[port]; ok {
-			bad("the %s port %d is also the %s port", name, port, other)
-		}
-		ports[port] = name
-	}
-	checkPort("mixed", c.MixedPort, true)
-	checkPort("SOCKS", c.SocksPort, c.SocksEnabled)
-	checkPort("HTTP", c.HTTPPort, c.HTTPEnabled)
-	checkPort("redir", c.RedirPort, c.RedirEnabled && runtime.GOOS != "windows")
-	checkPort("TProxy", c.TProxyPort, c.TProxyEnabled && runtime.GOOS == "linux")
-	c.LANAuth.Username = strings.TrimSpace(c.LANAuth.Username)
-	if c.LANAuth.Enabled {
-		switch {
-		case c.LANAuth.Username == "" || c.LANAuth.Password == "":
-			bad("the LAN proxy login needs a username and a password")
-		case strings.Contains(c.LANAuth.Username, ":"):
-			bad("the LAN proxy username cannot contain a colon")
-		}
-	}
-	if c.Controller.Enabled {
-		host, port, err := net.SplitHostPort(c.Controller.Address)
-		if err != nil || port == "" {
-			bad("the controller address %q is not host:port", c.Controller.Address)
-		} else if host != "" && host != "127.0.0.1" && host != "localhost" && host != "::1" && c.Controller.Secret == "" {
-			bad("a controller reachable from the network needs a secret")
-		}
+	if err := c.validateListeners(); err != nil {
+		errs = append(errs, err)
 	}
 	c.Controller.AllowOrigins = cleanList(c.Controller.AllowOrigins)
 
@@ -928,7 +950,7 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	}
 
 	if err := s.normalizeRouting(previous); err != nil {
-		return err
+		errs = append(errs, err)
 	}
 	ts := &s.Tailscale
 	if !oneOf(ts.Mode, "off", "embedded", "system") {
@@ -1095,7 +1117,29 @@ type Store struct {
 // The in-memory/API representation continues to use the original TOML.
 type diskSettings struct {
 	Settings
-	EasyTierConfigs map[string][]byte `json:"easyTierConfigs,omitempty"`
+	EasyTierConfigs     map[string][]byte `json:"easyTierConfigs,omitempty"`
+	ListenerCredentials []byte            `json:"listenerCredentials,omitempty"`
+	// Local disk marker only. A subsequent opt-out must survive every restart.
+	WindowsGuardDefaults bool `json:"windowsGuardDefaults,omitempty"`
+}
+
+// Store the exposure switches alongside their credentials. Older clients
+// ignore this envelope; they must see disabled listeners, not empty passwords.
+type protectedListeners struct {
+	Credentials                   listenerCredentials
+	AllowLAN, LANAuth, Controller bool
+}
+
+type listenerCredentials struct {
+	Username, Password, Secret string
+}
+
+func (c Clash) credentials() listenerCredentials {
+	return listenerCredentials{c.LANAuth.Username, c.LANAuth.Password, c.Controller.Secret}
+}
+
+func (c *Clash) setCredentials(v listenerCredentials) {
+	c.LANAuth.Username, c.LANAuth.Password, c.Controller.Secret = v.Username, v.Password, v.Secret
 }
 
 // TourInviteLaunches is how many launches the sidebar's mark invites on.
@@ -1129,14 +1173,54 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 	// A file from before the first-run guide has no word of it: its user
 	// is no newcomer, so the guide waits for Settings to replay it.
 	disk.UI.OnboardingSeen = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !utf8.Valid(data) {
+		return nil, errors.New("settings must be a UTF-8 JSON object")
+	}
 	if err := json.Unmarshal(data, &disk); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	migrate := false
+	// Older builds serialized guard=false, interval=30 even when untouched.
+	// Upgrade that default, not a customized interval or the proxy switch.
+	if runtime.GOOS == "windows" && !disk.WindowsGuardDefaults && !disk.SystemProxy.Guard && disk.SystemProxy.GuardInterval == 30 {
+		disk.SystemProxy.Guard = true
+		disk.SystemProxy.GuardInterval = s.cur.SystemProxy.GuardInterval
+	}
+	creds := disk.Clash.credentials()
+	migrate := sealer != nil && creds != (listenerCredentials{})
+	if disk.ListenerCredentials != nil {
+		if sealer == nil || creds != (listenerCredentials{}) {
+			return nil, errors.New("cannot load listener credentials: missing key or conflicting plaintext")
+		}
+		plain, err := sealer.Unseal(disk.ListenerCredentials, "settings/listener-credentials")
+		if err != nil {
+			return nil, fmt.Errorf("open listener credentials: %w", err)
+		}
+		var listeners protectedListeners
+		if err := json.Unmarshal(plain, &listeners); err != nil {
+			return nil, err
+		}
+		if listeners.Credentials == (listenerCredentials{}) {
+			return nil, errors.New("empty sealed listener credentials")
+		}
+		disk.Clash.setCredentials(listeners.Credentials)
+		disk.Clash.AllowLAN, disk.Clash.LANAuth.Enabled, disk.Clash.Controller.Enabled = listeners.AllowLAN, listeners.LANAuth, listeners.Controller
+	}
+	// Unlike cosmetic normalization, invalid listeners must fail closed.
+	if err := disk.Clash.validateListeners(); err != nil {
+		return nil, err
+	}
+	sealedIDs := make(map[string]bool)
 	for i := range disk.EasyTier.Profiles {
 		p := &disk.EasyTier.Profiles[i]
+		if sealedIDs[p.ID] {
+			return nil, errors.New("ambiguous sealed EasyTier profile ID")
+		}
 		sealed, ok := disk.EasyTierConfigs[p.ID]
 		if !ok {
+			if p.ConfigTOML != "" && sealer == nil {
+				return nil, errors.New("cannot migrate EasyTier configuration without a sealer")
+			}
 			migrate = migrate || p.ConfigTOML != ""
 			continue
 		}
@@ -1147,18 +1231,33 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open EasyTier profile: %w", err)
 		}
+		if len(plain) == 0 || !utf8.Valid(plain) {
+			return nil, errors.New("invalid sealed EasyTier configuration")
+		}
 		p.ConfigTOML = string(plain)
+		sealedIDs[p.ID] = true
 		delete(disk.EasyTierConfigs, p.ID)
 	}
 	if len(disk.EasyTierConfigs) != 0 {
 		return nil, errors.New("sealed EasyTier profile without matching ID")
 	}
+	if err := disk.normalize(disk.ProxySequences); err != nil {
+		if sealer == nil && creds != (listenerCredentials{}) {
+			return nil, errors.New("cannot archive listener credentials without a sealer")
+		}
+		if err := disk.recoverSettings(); err != nil {
+			return nil, fmt.Errorf("recover settings: %w", err)
+		}
+		if err := s.backupOriginal(data); err != nil {
+			return nil, fmt.Errorf("back up settings: %w", err)
+		}
+		migrate = true
+	}
 	if migrate {
 		if err := s.save(disk.Settings); err != nil {
-			return nil, fmt.Errorf("protect EasyTier profiles: %w", err)
+			return nil, fmt.Errorf("save migrated settings: %w", err)
 		}
 	}
-	_ = disk.normalize(disk.ProxySequences) // keep what a newer or hand-edited file has; fix the rest
 	s.cur = disk.Settings
 	return s, nil
 }
@@ -1230,6 +1329,10 @@ func applyPatch(st *Settings, patch []byte) error {
 	if err := json.Unmarshal(merged, &next); err != nil {
 		return err
 	}
+	// Only account setup may switch endpoints together with saved credentials.
+	if !next.Sync.SameTarget(st.Sync) {
+		return errors.New("change the WebDAV target through sync setup")
+	}
 	*st = next
 	return nil
 }
@@ -1240,7 +1343,16 @@ func (s *Store) Replace(next Settings) (old, cur Settings, err error) {
 }
 
 func (s *Store) save(st Settings) error {
-	disk := diskSettings{Settings: st, EasyTierConfigs: make(map[string][]byte)}
+	disk := diskSettings{Settings: st, EasyTierConfigs: make(map[string][]byte), WindowsGuardDefaults: runtime.GOOS == "windows"}
+	if creds := st.Clash.credentials(); s.sealer != nil && creds != (listenerCredentials{}) {
+		plain, err := json.Marshal(protectedListeners{Credentials: creds, AllowLAN: st.Clash.AllowLAN, LANAuth: st.Clash.LANAuth.Enabled, Controller: st.Clash.Controller.Enabled})
+		if err != nil {
+			return err
+		}
+		disk.ListenerCredentials = s.sealer.Seal(plain, "settings/listener-credentials")
+		disk.Clash.setCredentials(listenerCredentials{})
+		disk.Clash.AllowLAN, disk.Clash.LANAuth.Enabled, disk.Clash.Controller.Enabled = false, false, false
+	}
 	disk.EasyTier.Profiles = slices.Clone(st.EasyTier.Profiles)
 	for i := range disk.EasyTier.Profiles {
 		p := &disk.EasyTier.Profiles[i]

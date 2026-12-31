@@ -109,16 +109,17 @@ func TestMeshSystemBypassReadsOnlyCachedDNS(t *testing.T) {
 	st.EasyTier = dnsProfile("[[peer]]\nuri='tcp://peer.test.invalid:1'")
 	st.EasyTier.Coexist = true
 	st.Tailscale.Mode, st.Tailscale.Coexist = "system", true
-	st.SystemProxy.Enabled, st.SystemProxy.UseDefaultBypass, st.SystemProxy.PAC = true, true, false
+	// Use a learned private /25 not already covered by the default bypass.
+	st.SystemProxy.Enabled, st.SystemProxy.UseDefaultBypass, st.SystemProxy.PAC = true, false, false
 	for i := range 3 {
 		if i == 1 {
-			a.et.snapshot.Routes = []string{"198.51.100.0/25"}
+			a.et.snapshot.Routes = []string{"192.168.100.0/25"}
 		}
 		if err := a.applySystemProxy(st); err != nil {
 			t.Fatal(err)
 		}
 		if runtime.GOOS == "windows" && i > 0 {
-			if calls != 1 || !slices.Equal(a.lastSysSpec.omitted, []string{"198.51.100.0/25"}) || !a.snapshot().SystemProxy || a.snapshot().SystemProxyError != "" {
+			if calls != 1 || !slices.Equal(a.lastSysSpec.omitted, []string{"192.168.100.0/25"}) || !a.snapshot().SystemProxy || a.snapshot().SystemProxyError != "" {
 				t.Fatalf("must warn without reapplying or marking the proxy off: writes=%d, omitted=%v", calls, a.lastSysSpec.omitted)
 			}
 		}

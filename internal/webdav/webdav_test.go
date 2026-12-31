@@ -62,11 +62,11 @@ func TestGetIfChanged(t *testing.T) {
 func TestTraffic(t *testing.T) {
 	c := localClient(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
-		switch r.URL.Path {
-		case "/redirect":
-			w.Header().Set("Location", "/put")
+		switch {
+		case r.URL.Path == "/redirect" && r.URL.RawQuery == "":
+			w.Header().Set("Location", "/redirect?done")
 			w.WriteHeader(307)
-		case "/put":
+		case r.URL.Path == "/redirect":
 			io.WriteString(w, "unread")
 		default:
 			w.WriteHeader(500)

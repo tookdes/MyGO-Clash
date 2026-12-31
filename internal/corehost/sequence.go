@@ -150,6 +150,22 @@ func (m *sequenceManager) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	for _, g := range m.groups {
+		// Providers expose versions, not notifications. Observe membership
+		// without touching providers or running probes on unchanged snapshots.
+		m.wg.Go(func() {
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					g.mu.Lock()
+					g.refresh(false)
+					g.unlock()
+				}
+			}
+		})
 		m.wg.Go(func() {
 			for ctx.Err() == nil {
 				g.check(ctx)
@@ -247,6 +263,14 @@ func (g *sequenceGroup) check(ctx context.Context) {
 	}
 	g.mu.Lock()
 	g.refresh(false)
+	// This snapshot already covers any request queued before capture.
+	select {
+	case <-g.wake:
+	default:
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	g.cancelRound = cancel
 	startup := g.reason == "pending"
 	g.resume = nil // never reuse old health on subsequent provider updates
 	var batch []trial
@@ -280,6 +304,9 @@ func (g *sequenceGroup) check(ctx context.Context) {
 			return
 		}
 		g.refresh(false)
+		if ctx.Err() != nil {
+			return
+		}
 		for prefix < len(batch) && batch[prefix].done {
 			b := &batch[prefix]
 			commit(b)
@@ -309,10 +336,11 @@ func (g *sequenceGroup) check(ctx context.Context) {
 	wg.Wait()
 	g.mu.Lock()
 	defer g.unlock()
+	g.refresh(false)
+	g.cancelRound = nil
 	if ctx.Err() != nil || g.closed {
 		return
 	}
-	g.refresh(false)
 	for i := prefix; i < len(batch); i++ {
 		commit(&batch[i])
 	}

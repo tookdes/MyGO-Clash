@@ -363,6 +363,66 @@ func TestTakeoverKeepsWorkingRouteUntilReplacementConfirmed(t *testing.T) {
 	}
 }
 
+// A click can arrive while BeginSwitch has temporarily hidden the listener.
+// Once the core answers, use the confirmed port even on a pre-commit rejection.
+func TestSystemProxyEnableDuringSwitch(t *testing.T) {
+	for _, scenario := range []string{"commit", "reject", "cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			var a *App
+			var applies, writes, port atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc(coreapi.PathHealth, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"pid":42,"features":1}`) })
+			mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"proxies":{}}`) })
+			mux.HandleFunc(coreapi.PathApply, func(w http.ResponseWriter, r *http.Request) {
+				if applies.Add(1) == 1 {
+					fmt.Fprint(w, `{"mixedPort":7897,"tunEnabled":false}`)
+					return
+				}
+				if a.snapshot().Ready || a.core.Client() != nil {
+					t.Error("expected a pending switch")
+				}
+				if _, err := a.requestSystemProxy(r.Context(), true); err != nil {
+					t.Error(err)
+				}
+				if scenario == "cancel" {
+					if _, err := a.requestSystemProxy(r.Context(), false); err != nil {
+						t.Error(err)
+					}
+				}
+				if writes.Load() != 0 {
+					t.Error("used an unconfirmed listener")
+				}
+				if scenario == "reject" {
+					http.Error(w, `{"message":"port busy"}`, http.StatusBadRequest)
+					return
+				}
+				fmt.Fprint(w, `{"mixedPort":8000,"tunEnabled":false}`)
+			})
+			var l *startupLauncher
+			a, l = startupApp(t, mux)
+			a.setSysProxy = func(p sysproxy.Proxy) error {
+				writes.Add(1)
+				port.Store(int32(p.Port))
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := a.core.Start(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := a.settings.Update(func(s *config.Settings) { s.Clash.MixedPort = 8000 }); err != nil {
+				t.Fatal(err)
+			}
+			err := a.applyConfig(ctx)
+			want := map[string]int32{"commit": 8000, "reject": 7897, "cancel": 0}[scenario]
+			s := a.snapshot()
+			if (err != nil) != (scenario == "reject") || !s.Ready || s.SystemProxy != (want != 0) || port.Load() != want || writes.Load() > 1 {
+				t.Fatalf("apply err=%v ready=%v proxy=%v port=%d want=%d writes=%d", err, s.Ready, s.SystemProxy, port.Load(), want, writes.Load())
+			}
+		})
+	}
+}
+
 func TestProxySwitchUsesLastVerifiedPort(t *testing.T) {
 	var a *App
 	var calls, live atomic.Int32

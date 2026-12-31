@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -23,6 +24,30 @@ import (
 var DefaultUserAgent = "mihomo/1.19 clash-verge/v2.4 MyGO-Clash"
 
 const maxSubscription = 32 << 20
+
+// MaxSubscription is the input byte limit for both file and network imports.
+const MaxSubscription = maxSubscription
+
+// A redirect may not change the authority chosen by the user (including
+// an explicitly configured loopback Sub-Store), or downgrade TLS.
+func subscriptionRedirect(req *http.Request, via []*http.Request) error {
+	first := via[0].URL
+	if len(via) >= 10 || !strings.EqualFold(req.URL.Host, first.Host) || req.URL.User != nil ||
+		(req.URL.Scheme != "https" && req.URL.Scheme != via[len(via)-1].URL.Scheme) {
+		return errors.New("unsafe subscription redirect")
+	}
+	req.Header.Del("Referer")
+	return nil
+}
+
+func safeHome(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "\\\r\n\t") {
+		return ""
+	}
+	return u.String()
+}
 
 // FetchOptions configures a download.
 type FetchOptions struct {
@@ -46,6 +71,7 @@ type Fetched struct {
 	Skipped        int
 	Proxies        int
 	Groups         int
+	refreshErr     error // stricter checks only apply when replacing existing content
 }
 
 // Fetch downloads a subscription and checks that it is a profile. Lists
@@ -53,8 +79,8 @@ type Fetched struct {
 // a profile with a selector and an automatic group.
 func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*Fetched, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("%q is not an http(s) URL", rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, errors.New("invalid HTTP(S) subscription URL")
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 60 * time.Second
@@ -63,19 +89,19 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*Fetched, err
 	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: opts.Insecure, MinVersion: tls.VersionTLS12}
 	if opts.Proxy != "" {
 		pu, err := url.Parse(opts.Proxy)
-		if err != nil {
-			return nil, err
+		if err != nil || pu.Hostname() == "" || (pu.Scheme != "http" && pu.Scheme != "https" && pu.Scheme != "socks5" && pu.Scheme != "socks5h") {
+			return nil, errors.New("invalid subscription proxy URL")
 		}
 		transport.Proxy = http.ProxyURL(pu)
 	} else {
 		transport.Proxy = nil // not the system proxy, which may be the app itself
 	}
-	client := &http.Client{Transport: transport, Timeout: opts.Timeout}
+	client := &http.Client{Transport: transport, Timeout: opts.Timeout, CheckRedirect: subscriptionRedirect}
 	defer client.CloseIdleConnections()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid subscription request")
 	}
 	ua := opts.UserAgent
 	if ua == "" {
@@ -88,23 +114,23 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*Fetched, err
 		return nil, describeNetError(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("the server answered %s", resp.Status)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the server answered HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscription+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxSubscription+1))
 	if err != nil {
 		return nil, describeNetError(err)
 	}
-	if len(body) > maxSubscription {
-		return nil, fmt.Errorf("the subscription is larger than %d MiB", maxSubscription>>20)
+	if len(body) > MaxSubscription {
+		return nil, fmt.Errorf("the subscription is larger than %d MiB", MaxSubscription>>20)
 	}
 
 	f := &Fetched{
 		Name:  filenameOf(resp.Header.Get("Content-Disposition")),
 		Usage: parseUserinfo(resp.Header.Get("Subscription-Userinfo")),
-		Home:  strings.TrimSpace(resp.Header.Get("Profile-Web-Page-Url")),
+		Home:  safeHome(resp.Header.Get("Profile-Web-Page-Url")),
 	}
-	if h, err := strconv.ParseFloat(strings.TrimSpace(resp.Header.Get("Profile-Update-Interval")), 64); err == nil && h > 0 {
+	if h, err := strconv.ParseFloat(strings.TrimSpace(resp.Header.Get("Profile-Update-Interval")), 64); err == nil && h > 0 && h <= maxInterval/60 {
 		f.UpdateInterval = int(h * 60)
 	}
 	if f.Name == "" {
@@ -118,26 +144,32 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*Fetched, err
 	if converted {
 		f.Skipped = len(SkippedLinks(body))
 	}
-	if cfg, err := yamlx.Parse(content); err == nil {
-		f.Proxies, f.Groups = countOf(cfg)
+	cfg, err := yamlx.Parse(content)
+	if err != nil {
+		return nil, errors.New("invalid subscription configuration")
 	}
+	f.Proxies, f.Groups = countOf(cfg)
+	f.refreshErr = validateRefresh(cfg)
 	return f, nil
 }
 
 func describeNetError(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		if ue.Timeout() {
-			return errors.New("the download timed out; try again, or download through the proxy")
-		}
-		return fmt.Errorf("the download failed: %v", ue.Err)
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
 	}
-	return err
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("subscription download timed out: %w", context.DeadlineExceeded)
+	}
+	// Even the inner error may quote a malformed Location or proxy URL.
+	return errors.New("subscription download failed; check the address, network and TLS settings")
 }
 
 // Normalize checks that data is a profile: a Clash configuration, or a
 // list of share links, which it converts.
 func Normalize(data []byte) (content []byte, converted bool, err error) {
+	if len(data) > MaxSubscription {
+		return nil, false, errors.New("profile exceeds subscription size limit")
+	}
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	if cfg, perr := yamlx.Parse(data); perr == nil {
 		if cfg.Has("proxies") || cfg.Has("proxy-providers") || cfg.Has("proxy-groups") || cfg.Has("rules") {
@@ -230,23 +262,37 @@ func parseUserinfo(h string) *Usage {
 		if !ok {
 			continue
 		}
-		n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		v = strings.TrimSpace(v)
+		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
+			// Some providers send fractional bytes or scientific notation.
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || !(f >= 0 && f < 1<<63) {
+				continue
+			}
+			n = int64(f)
+		}
+		if n < 0 {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "upload":
+			u.Upload = n
+		case "download":
+			u.Download = n
+		case "total":
+			u.Total = n
+		case "expire":
+			if n > 253402300799 {
+				continue
+			} // beyond year 9999
+			u.Expire = n
+		default:
 			continue
 		}
 		found = true
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "upload":
-			u.Upload = int64(n)
-		case "download":
-			u.Download = int64(n)
-		case "total":
-			u.Total = int64(n)
-		case "expire":
-			u.Expire = int64(n)
-		}
 	}
-	if !found {
+	if !found || u.Upload > math.MaxInt64-u.Download {
 		return nil
 	}
 	return &u
@@ -289,6 +335,9 @@ func filenameOf(h string) string {
 		if strings.HasSuffix(strings.ToLower(name), ext) {
 			name = name[:len(name)-len(ext)]
 		}
+	}
+	if strings.ContainsAny(name, "\r\n\x00") {
+		return ""
 	}
 	return name
 }

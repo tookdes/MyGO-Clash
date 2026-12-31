@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/easynet"
+	"github.com/mygo-clash/mygo-clash/internal/enhance"
 )
 
 const (
@@ -43,32 +44,14 @@ func (c *peerDNSCache) clock() time.Time {
 }
 
 func validPeerHost(host string) bool {
-	if len(host) > 253 || host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return false
-	}
-	letter := false
-	for label := range strings.SplitSeq(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			switch {
-			case r >= 'a' && r <= 'z':
-				letter = true
-			case r == '-' || r >= '0' && r <= '9':
-			default:
-				return false
-			}
-		}
-	}
-	return letter
+	return enhance.ValidMeshHost(host)
 }
 
 var peerFakeRange = netip.MustParsePrefix("198.18.0.0/15")
 
 func validPeerIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return easynet.IsOverlayIPv4(ip) && !peerFakeRange.Contains(ip)
+	return ip.Is4() && ip.IsGlobalUnicast() && !peerFakeRange.Contains(ip)
 }
 
 func (c *peerDNSCache) endpoints(info easynet.ConfigInfo, refresh context.Context) (addrs, hosts []string) {

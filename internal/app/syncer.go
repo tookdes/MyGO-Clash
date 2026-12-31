@@ -72,6 +72,7 @@ type syncer struct {
 	account             sync.RWMutex
 	mu                  sync.Mutex
 	stateErr            error // sticky until restart: never overwrite unreadable state
+	saveErr             error // retry only the last committed state, never a failed account change
 	state               *cloudsync.State
 	status              SyncStatus
 	running             bool
@@ -97,7 +98,8 @@ func newSyncer(a *App) *syncer {
 		// A dangling link is not a missing state file.
 		if _, statErr := os.Lstat(s.statePath()); errors.Is(statErr, os.ErrNotExist) {
 			id := strings.ToLower(base64.RawURLEncoding.EncodeToString(secure.RandomBytes(6)))
-			s.commitLocked(&cloudsync.State{DeviceID: id})
+			s.state.DeviceID = id
+			s.commitLocked(s.state)
 			return s
 		}
 	}
@@ -128,10 +130,11 @@ func (s *syncer) commitLocked(next *cloudsync.State) error {
 		err = s.a.sealer.WriteFile(s.statePath(), data, syncStateLabel)
 	}
 	if err != nil {
-		s.stateErr = fmt.Errorf("save sync state: %w", err)
-		log.Print(s.stateErr)
-		return s.stateErr
+		s.saveErr = fmt.Errorf("save sync state: %w", err)
+		log.Print(s.saveErr)
+		return s.saveErr
 	}
+	s.saveErr = nil
 	s.state = next
 	return nil
 }
@@ -139,6 +142,9 @@ func (s *syncer) commitLocked(next *cloudsync.State) error {
 func (s *syncer) checkState() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.saveErr != nil && s.stateErr == nil {
+		return s.commitLocked(s.state)
+	}
 	return s.stateErr
 }
 
@@ -186,8 +192,8 @@ func (s *syncer) statusSnapshot() SyncStatus {
 		out.Conflicts = []cloudsync.Conflict{}
 	}
 	out.DeviceID, out.DeviceName, out.KeyID = s.state.DeviceID, s.deviceName(), s.state.KeyID
-	if s.stateErr != nil {
-		out.LastError = s.stateErr.Error()
+	if err := errors.Join(s.stateErr, s.saveErr); err != nil {
+		out.LastError = err.Error()
 		out.Enabled, out.NeedPassphrase = false, false
 	} else if k, err := s.savedKeys(); err == nil {
 		out.Plain = k.Plain()
@@ -359,6 +365,7 @@ func (s *syncer) withEngine(fn func(eng *cloudsync.Engine) error) error {
 	work := cloneState(s.state)
 	s.mu.Unlock()
 	eng.State = work
+	defer eng.Client.CloseIdleConnections()
 	defer s.recordDAV("device-management", eng)
 	err = fn(eng)
 	s.mu.Lock()
@@ -404,6 +411,7 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 	if err != nil {
 		return cloudsync.Report{}, err
 	}
+	defer eng.Client.CloseIdleConnections()
 	// The engine works on a copy, which replaces the state when it is done:
 	// the status reads the state meanwhile.
 	s.mu.Lock()
@@ -888,11 +896,11 @@ func stripDeviceSettings(settings map[string]any) {
 		var fields []string
 		switch {
 		case strings.EqualFold(key, "clash"):
-			fields = []string{"allowLan", "interface"}
+			fields = []string{"allowLan", "interface", "lanAuth", "controller"}
 		case strings.EqualFold(key, "tun"):
 			fields = []string{"enabled", "device"}
 		case strings.EqualFold(key, "systemProxy"):
-			fields = []string{"enabled"}
+			fields = []string{"enabled", "guard", "guardInterval"}
 		default:
 			continue
 		}
@@ -966,8 +974,14 @@ func (s appSource) KeepBoth(ctx context.Context, path string, remote []byte, dev
 	meta := it.Meta
 	meta.UID = uid + "c" + strings.ToLower(base64.RawURLEncoding.EncodeToString(secure.RandomBytes(3)))
 	meta.Name = fmt.Sprintf("%s (%s %s)", meta.Name, tr(s.a, "conflictFrom"), device)
-	// A copy of a profile has no extensions of its own.
-	meta.Option.Merge, meta.Option.Script, meta.Option.Rules, meta.Option.Proxies, meta.Option.Groups = "", "", "", "", ""
+	// Freeze a subscription: neither URL deduplication nor a later refresh
+	// may replace the exact version the user chose to preserve.
+	if meta.IsProfile() {
+		meta.Type, meta.URL, meta.Home = profiles.TypeLocal, "", ""
+		meta.Usage, meta.Suggested = nil, 0
+	}
+	meta.Option = profiles.Option{}
+	meta.Selected, meta.LastError, meta.Prev = nil, "", nil
 	if err := s.a.profiles.UpsertItem(&meta, meta.UID, it.Content); err != nil {
 		return "", err
 	}
@@ -981,14 +995,24 @@ func (s appSource) KeepBoth(ctx context.Context, path string, remote []byte, dev
 const pathLocalRouting = "local/routing-v1"
 
 type backupRouting struct {
-	EasyTier  config.EasyTier     `json:"easyTier"`
-	Sequences []coreapi.Sequence  `json:"proxySequences"`
-	Chains    []config.ProxyChain `json:"proxyChains"`
+	LANAuth    *config.LANAuth     `json:"lanAuth,omitempty"`
+	Controller *config.Controller  `json:"controller,omitempty"`
+	EasyTier   config.EasyTier     `json:"easyTier"`
+	Sequences  []coreapi.Sequence  `json:"proxySequences"`
+	Chains     []config.ProxyChain `json:"proxyChains"`
 }
 
 func (b backupRouting) patch(dst map[string]any) {
 	// Patch is a merge, not a replacement. Explicitly clear omitted fields
 	// (including an empty list of profiles) instead of keeping stale secrets.
+	if b.LANAuth != nil && b.Controller != nil {
+		clash, _ := dst["clash"].(map[string]any)
+		if clash == nil {
+			clash = make(map[string]any)
+			dst["clash"] = clash
+		}
+		clash["lanAuth"], clash["controller"] = b.LANAuth, b.Controller
+	}
 	e := b.EasyTier
 	dst["easyTier"] = map[string]any{
 		"mode": e.Mode, "active": e.Active, "interface": e.Interface, "profiles": e.Profiles,
@@ -1003,7 +1027,10 @@ func (a *App) snapshotAll() (cloudsync.Snapshot, error) {
 		return cloudsync.Snapshot{}, err
 	}
 	st := a.settings.Get()
-	snap.Files[pathLocalRouting] = canonical(backupRouting{EasyTier: st.EasyTier, Sequences: st.ProxySequences, Chains: st.ProxyChains})
+	snap.Files[pathLocalRouting] = canonical(backupRouting{
+		EasyTier: st.EasyTier, Sequences: st.ProxySequences, Chains: st.ProxyChains,
+		LANAuth: &st.Clash.LANAuth, Controller: &st.Clash.Controller,
+	})
 	return snap, nil
 }
 
@@ -1159,7 +1186,7 @@ type Sync struct{ a *App }
 type SyncSetup struct {
 	URL        string `json:"url"`
 	Username   string `json:"username"`
-	Password   string `json:"password"` // "" keeps the saved one
+	Password   string `json:"password"` // "" keeps the saved one only for the same target
 	Dir        string `json:"dir"`
 	Passphrase string `json:"passphrase"`
 	// Plain creates a vault that is not encrypted; an existing vault
@@ -1183,13 +1210,14 @@ type SyncProbe struct {
 }
 
 func (s Sync) setupClient(setup SyncSetup) (*webdav.Client, config.Sync, string, error) {
-	st := s.a.settings.Get().Sync
+	saved := s.a.settings.Get().Sync
+	st := saved
 	st.URL, st.Username, st.AllowInsecure, st.PinnedKey = strings.TrimSpace(setup.URL), setup.Username, setup.AllowInsecure, setup.PinnedKey
 	if d := strings.Trim(strings.TrimSpace(setup.Dir), "/"); d != "" {
 		st.Dir = d
 	}
 	password := setup.Password
-	if password == "" {
+	if password == "" && st.SameTarget(saved) {
 		password = s.a.secrets.Get(secretSyncPassword)
 	}
 	c, err := s.a.syncer.client(st, password)
@@ -1212,6 +1240,7 @@ func (s Sync) Probe(ctx context.Context, setup SyncSetup) SyncProbe {
 		p.Error = err.Error()
 		return p
 	}
+	defer c.CloseIdleConnections()
 	if _, err := c.Stat(ctx, ""); err != nil && !errors.Is(err, webdav.ErrNotFound) {
 		p.Error = err.Error()
 		return p
@@ -1244,6 +1273,7 @@ func (s Sync) Setup(ctx context.Context, setup SyncSetup) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	defer c.CloseIdleConnections()
 	keys, created, err := cloudsync.OpenVault(ctx, c, st.Dir, setup.Passphrase, true, setup.Plain)
 	if err != nil {
 		return false, err
@@ -1405,6 +1435,7 @@ func (s Sync) ChangePassphrase(ctx context.Context, passphrase string) error {
 	if err != nil {
 		return err
 	}
+	defer eng.Client.CloseIdleConnections()
 	return cloudsync.ChangePassphrase(ctx, eng.Client, eng.Dir, eng.Keys, passphrase)
 }
 
@@ -1441,6 +1472,7 @@ func (s Sync) Devices(ctx context.Context) ([]DeviceInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer eng.Client.CloseIdleConnections()
 	devs, err := eng.Devices(ctx)
 	if err != nil {
 		return nil, err
@@ -1562,6 +1594,7 @@ func (s Sync) Activity(ctx context.Context) ([]SyncActivity, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer eng.Client.CloseIdleConnections()
 	m, err := eng.Manifest(ctx)
 	if err != nil {
 		return nil, err
@@ -1614,6 +1647,7 @@ func (s Sync) Backups(ctx context.Context) ([]cloudsync.BackupInfo, error) {
 		}
 		defer s.a.syncer.account.RUnlock()
 		if eng, err := s.a.syncer.engine(); err == nil {
+			defer eng.Client.CloseIdleConnections()
 			defer s.a.syncer.recordDAV("backup-list", eng)
 			if remote, err := eng.ListBackups(ctx); err == nil {
 				out = append(out, remote...)
@@ -1642,6 +1676,7 @@ func (s Sync) CreateBackup(ctx context.Context, remote bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer eng.Client.CloseIdleConnections()
 	defer s.a.syncer.recordDAV("backup-upload", eng)
 	return eng.UploadBackup(ctx, snap, s.a.settings.Get().Backup.Keep)
 }
@@ -1658,6 +1693,7 @@ func (s Sync) load(ctx context.Context, name string, remote bool) (cloudsync.Sna
 	if err != nil {
 		return cloudsync.Snapshot{}, err
 	}
+	defer eng.Client.CloseIdleConnections()
 	defer s.a.syncer.recordDAV("backup-download", eng)
 	snap, err := eng.DownloadBackup(ctx, name)
 	delete(snap.Files, pathLocalRouting)
@@ -1699,6 +1735,7 @@ func (s Sync) DeleteBackup(ctx context.Context, name string, remote bool) error 
 	if err != nil {
 		return err
 	}
+	defer eng.Client.CloseIdleConnections()
 	defer s.a.syncer.recordDAV("backup-delete", eng)
 	return eng.DeleteBackup(ctx, name)
 }

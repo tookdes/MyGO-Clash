@@ -1,6 +1,7 @@
 package easynet
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -40,7 +41,7 @@ func TestMain(m *testing.M) {
 
 func TestExternalHostCrashReleasesRPC(t *testing.T) {
 	if home := os.Getenv("MYGO_TEST_ET_CRASH_HOME"); home != "" {
-		e := NewExternal(home)
+		e := fixtureExternal(home)
 		if err := e.Configure(&coreapi.EasyTierConfig{Enabled: true, External: true, ConfigTOML: "hostname='lab'", RPCPortal: os.Getenv("MYGO_TEST_ET_CRASH_PORT")}); err != nil {
 			t.Fatal(err)
 		}
@@ -87,6 +88,14 @@ func TestExternalHostCrashReleasesRPC(t *testing.T) {
 	})
 }
 
+func fixtureExternal(home string) *External {
+	e := NewExternal(home)
+	e.resolveBinaries = func(context.Context) (string, string, error) {
+		return filepath.Join(home, "bin", "easytier-core"), filepath.Join(home, "bin", "easytier-cli"), nil
+	}
+	return e
+}
+
 func fakeExternal(t *testing.T, core, cli string) (*External, *coreapi.EasyTierConfig) {
 	t.Helper()
 	home := t.TempDir()
@@ -105,7 +114,7 @@ func fakeExternal(t *testing.T, core, cli string) (*External, *coreapi.EasyTierC
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	e := NewExternal(home)
+	e := fixtureExternal(home)
 	t.Cleanup(e.Close)
 	return e, &coreapi.EasyTierConfig{Enabled: true, External: true, RPCPortal: addr, ConfigTOML: "hostname = 'lab'\n"}
 }

@@ -31,12 +31,13 @@ const runtimeConfig = "easytier-core.toml"
 // External runs the official core as a child process. Each generation owns
 // both its child and its CLI poller; neither may outlive a configuration.
 type External struct {
-	home      string
-	mixedPort atomic.Int32 // download route only; changing it must not restart the tunnel
-	change    sync.Mutex
-	cfg       *coreapi.EasyTierConfig
-	cancel    context.CancelFunc
-	done      chan struct{}
+	home            string
+	resolveBinaries func(context.Context) (string, string, error)
+	mixedPort       atomic.Int32 // download route only; changing it must not restart the tunnel
+	change          sync.Mutex
+	cfg             *coreapi.EasyTierConfig
+	cancel          context.CancelFunc
+	done            chan struct{}
 
 	mu     sync.RWMutex
 	status coreapi.EasyTierStatus
@@ -46,6 +47,7 @@ type External struct {
 // service or abrupt shutdown, even when EasyTier is now disabled.
 func NewExternal(home string) *External {
 	e := &External{home: home, status: coreapi.EasyTierStatus{Source: "off", BackendState: "Stopped"}}
+	e.resolveBinaries = e.ensureBinaries
 	if err := e.clearConfig(); err != nil {
 		log.Warnln("[EasyTier] %v", err)
 	}
@@ -154,15 +156,16 @@ func (e *External) run(ctx context.Context, cfg coreapi.EasyTierConfig, done cha
 	stopped := func(err error) {
 		e.setStatus(coreapi.EasyTierStatus{Source: "external", BackendState: "Stopped", Error: err.Error()})
 	}
-	corePath, cliPath, err := e.ensureBinaries(ctx)
-	if err != nil {
-		stopped(err)
-		return
-	}
 	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, 15*time.Second) {
+		// Recheck the complete release on every restart, not only Configure.
+		corePath, cliPath, err := e.resolveBinaries(ctx)
+		if err != nil {
+			stopped(err)
+			return
+		}
 		start := time.Now()
 		e.setStatus(coreapi.EasyTierStatus{Source: "external", BackendState: "Starting"})
-		err := e.runOnce(ctx, corePath, cliPath, cfg)
+		err = e.runOnce(ctx, corePath, cliPath, cfg)
 		if cleanup := e.clearConfig(); cleanup != nil {
 			stopped(cleanup)
 			return
@@ -231,7 +234,9 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 	go func() {
 		defer close(pollDone)
 		info, err := InspectConfig(cfg.ConfigTOML)
-		e.poll(pollCtx, cliPath, cfg.RPCPortal, instance, err == nil && !info.wantsIPv4())
+		e.poll(pollCtx, err == nil && !info.wantsIPv4(), func(ctx context.Context) (coreapi.EasyTierStatus, error) {
+			return readCLIStatus(ctx, cliPath, cfg.RPCPortal, instance)
+		})
 	}()
 	err = cmd.Wait()
 	cancel()
@@ -242,27 +247,36 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 	return nil
 }
 
-func (e *External) poll(ctx context.Context, cliPath, rpc, instance string, noIPv4 bool) {
+func (e *External) poll(ctx context.Context, noIPv4 bool, read func(context.Context) (coreapi.EasyTierStatus, error)) {
 	failures := 0
 	configPending := true
+	// Keep cleanup in this generation's joined poller. A detached timer
+	// could delete the NEXT child's configuration after a fast restart.
+	deadline := time.Now().Add(30 * time.Second)
 	for ctx.Err() == nil {
 		job, cancel := context.WithTimeout(ctx, 4*time.Second)
-		st, err := readCLIStatus(job, cliPath, rpc, instance)
+		st, err := read(job)
 		cancel()
 		if ctx.Err() != nil {
 			return
 		}
+		// Ordinarily the first reply proves the child consumed -c. A
+		// broken CLI must not retain secrets for the tunnel's lifetime.
+		if configPending && (err == nil || !time.Now().Before(deadline)) {
+			if cleanup := e.clearConfig(); cleanup != nil {
+				st.Error = cleanup.Error()
+				if err != nil {
+					err = errors.Join(err, cleanup)
+				}
+			} else {
+				configPending = false
+			}
+		}
 		if err == nil {
 			if noIPv4 && st.BackendState == "Waiting" {
-				st.BackendState, st.Error = "Running", ""
-			}
-			// A response from this generation proves the child has read -c.
-			// Don't leave its plaintext around for the lifetime of the tunnel.
-			if configPending {
-				if cleanup := e.clearConfig(); cleanup != nil {
-					st.Error = cleanup.Error()
-				} else {
-					configPending = false
+				st.BackendState = "Running"
+				if !configPending {
+					st.Error = ""
 				}
 			}
 			failures = 0

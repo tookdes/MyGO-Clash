@@ -89,7 +89,9 @@ func (k KDFParams) derive(passphrase string) ([]byte, error) {
 	if k.Alg != "argon2id" {
 		return nil, fmt.Errorf("unknown key derivation %q", k.Alg)
 	}
-	if k.Memory < 8*1024 || k.Time < 1 || k.Threads < 1 || len(k.Salt) < 16 || k.Memory > 4*1024*1024 || k.Time > 64 {
+	// Bound server-supplied work before allocating memory or starting workers.
+	if k.Memory < 8*1024 || k.Memory > 256*1024 || k.Time < 1 || k.Time > 10 ||
+		k.Threads < 1 || k.Threads > 16 || len(k.Salt) < 16 || len(k.Salt) > 1024 {
 		return nil, errors.New("the vault's key derivation parameters are unsafe")
 	}
 	return argon2.IDKey([]byte(passphrase), k.Salt, k.Time, k.Memory, k.Threads, chacha20poly1305.KeySize), nil
@@ -281,6 +283,9 @@ func (k *Keys) Hash(plain []byte) string {
 
 // Seal compresses and encrypts plaintext stored under name.
 func (k *Keys) Seal(plain []byte, name string) ([]byte, error) {
+	if len(plain) > maxPlain {
+		return nil, errors.New("the object is too large")
+	}
 	var zipped bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&zipped, gzip.BestCompression)
 	if _, err := zw.Write(plain); err != nil {
@@ -303,6 +308,10 @@ func (k *Keys) Seal(plain []byte, name string) ([]byte, error) {
 
 // Open decrypts what Seal made for name.
 func (k *Keys) Open(sealed []byte, name string) ([]byte, error) {
+	return k.openLimited(sealed, name, maxPlain)
+}
+
+func (k *Keys) openLimited(sealed []byte, name string, limit int) ([]byte, error) {
 	var zipped []byte
 	if k.plain {
 		if len(sealed) < 5 || string(sealed[:4]) != plainMagic {
@@ -331,11 +340,12 @@ func (k *Keys) Open(sealed []byte, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := io.ReadAll(io.LimitReader(zr, maxPlain+1))
+	defer zr.Close()
+	plain, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(plain) > maxPlain {
+	if len(plain) > limit {
 		return nil, errors.New("the object is too large")
 	}
 	return plain, nil

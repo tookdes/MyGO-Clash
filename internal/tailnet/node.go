@@ -43,7 +43,7 @@ var ErrOff = errors.New("tailscale is off")
 
 // Node is the embedded Tailscale node of the core. Its server lives across
 // configuration changes; Configure restarts it only when the identity of
-// the node changes (hostname, control server, ephemeral, control proxy).
+// the node changes (node ID, control server, ephemeral, control proxy).
 //
 // The mutex guards the fields below it and is never held across calls to
 // Tailscale's local API, which may block on the network.
@@ -276,7 +276,7 @@ func applyPrefs(lc *local.Client, old, cfg *coreapi.TailscaleConfig) error {
 	if old == nil || old.ExitNodeAllowLAN != cfg.ExitNodeAllowLAN {
 		mp.ExitNodeAllowLANAccess, mp.ExitNodeAllowLANAccessSet = cfg.ExitNodeAllowLAN, true
 	}
-	if mp.RouteAllSet || mp.ExitNodeAllowLANAccessSet {
+	if mp.HostnameSet || mp.RouteAllSet || mp.ExitNodeAllowLANAccessSet {
 		if _, err := lc.EditPrefs(ctx, mp); err != nil {
 			return err
 		}
@@ -827,31 +827,61 @@ func (n *Node) restartShareLocked() {
 // serveShare forwards connections from the tailnet to the mixed proxy.
 // Only devices of the node's own user may use it.
 func (n *Node) serveShare(ln net.Listener, lc *local.Client, target string) {
+	serving, stop := context.WithCancel(context.Background())
+	defer stop()
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		go func() {
-			defer c.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(serving, 5*time.Second)
 			who, err := lc.WhoIs(ctx, c.RemoteAddr().String())
 			cancel()
 			st := n.Status()
-			if err != nil || who.UserProfile == nil || st.User == nil || who.UserProfile.LoginName != st.User.LoginName {
+			if err != nil || who == nil || who.UserProfile == nil || st.User == nil || who.UserProfile.LoginName != st.User.LoginName {
 				log.Warnln("[Tailscale] share proxy: refused %s, not a device of %s", c.RemoteAddr(), loginName(st))
+				_ = c.Close()
 				return
 			}
-			up, err := net.DialTimeout("tcp", target, 5*time.Second)
+			dialer := net.Dialer{Timeout: 5 * time.Second}
+			up, err := dialer.DialContext(serving, "tcp", target)
 			if err != nil {
+				_ = c.Close()
 				return
 			}
-			defer up.Close()
-			done := make(chan struct{}, 2)
-			go func() { _, _ = io.Copy(up, c); done <- struct{}{} }()
-			go func() { _, _ = io.Copy(c, up); done <- struct{}{} }()
-			<-done
+			relayShare(serving, c, up, 2*time.Minute)
 		}()
+	}
+}
+
+// relayShare propagates EOF without discarding the response. Bound the
+// remaining drain in case the peer never sends its FIN.
+func relayShare(ctx context.Context, a, b net.Conn, drain time.Duration) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer a.Close()
+	defer b.Close()
+	done := make(chan bool, 2)
+	pump := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		cw, ok := dst.(interface{ CloseWrite() error })
+		done <- err == nil && ok && cw.CloseWrite() == nil
+	}
+	wg.Go(func() { pump(a, b) })
+	wg.Go(func() { pump(b, a) })
+	select {
+	case <-ctx.Done():
+		return
+	case halfClosed := <-done:
+		if !halfClosed {
+			return
+		}
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(drain):
 	}
 }
 

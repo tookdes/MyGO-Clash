@@ -15,6 +15,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
+	"go4.org/netipx"
 )
 
 // A single observer serves every window. Never start a second network node
@@ -133,7 +134,18 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 		if err != nil {
 			return nil
 		}
-		out.Routes, out.PeerHosts = dns.endpoints(info, refresh)
+		// Bootstrap queries bypass mihomo and go to public resolvers. Never
+		// send either mesh's private names through that path.
+		if dns != nil && refresh != nil {
+			_, hosts := (*peerDNSCache)(nil).endpoints(info, nil)
+			hosts = slices.DeleteFunc(hosts, func(h string) bool {
+				return h == out.Zone || strings.HasSuffix(h, "."+out.Zone) || h == "ts.net" || strings.HasSuffix(h, ".ts.net")
+			})
+			if len(hosts) > 0 {
+				dns.refresh(refresh, hosts)
+			}
+		}
+		out.Routes, out.PeerHosts = dns.endpoints(info, nil)
 		if info.Flags.NoTUN {
 			// No OS route to the virtual network exists in this mode.
 			if len(out.Routes) == 0 && len(out.PeerHosts) == 0 {
@@ -165,22 +177,77 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 			out.Routes = append(out.Routes, out.NativePrefix)
 		}
 	}
-	var covered []netip.Prefix
+	// Check the union as well: a peer can split a forbidden /15 into
+	// two /16 advertisements. Preserve original OS prefix lengths for
+	// protectMeshRoutes, and keep configured endpoints outside this set.
+	var learned netipx.IPSetBuilder
+	var prefixes []netip.Prefix
 	for _, raw := range st.Routes {
 		if p, valid := easynet.MeshRoute(raw); valid && p.Bits() < 32 && !(native.Contains(p.Addr()) && p.Bits() >= native.Bits()) {
-			out.Routes = append(out.Routes, p.String())
-			covered = append(covered, p)
+			learned.AddPrefix(p)
+			prefixes = append(prefixes, p)
 		}
+	}
+	var accepted netipx.IPSetBuilder
+	if union, err := learned.IPSet(); err == nil {
+		for _, p := range union.Prefixes() {
+			if _, valid := easynet.MeshRoute(p.String()); valid {
+				accepted.AddPrefix(p)
+			}
+		}
+	}
+	covered, err := accepted.IPSet()
+	if err != nil {
+		return nil
+	}
+	for _, p := range prefixes {
+		if covered.ContainsPrefix(p) {
+			out.Routes = append(out.Routes, p.String())
+		}
+	}
+	// Use the same live RPC sample for DNS and routes. Duplicate names are
+	// ambiguous even if one peer is listed more often: never pick a winner.
+	if out.MagicDNS {
+		out.MagicHosts = meshHostRecords(st, out.Zone)
 	}
 	for _, p := range st.Peers {
 		ip, err := netip.ParseAddr(p.IPv4)
-		if err == nil && easynet.IsOverlayIPv4(ip) && !native.Contains(ip) && !slices.ContainsFunc(covered, func(r netip.Prefix) bool { return r.Contains(ip) }) {
+		if err == nil && easynet.IsOverlayIPv4(ip) && !native.Contains(ip) && !covered.Contains(ip) {
 			out.Routes = append(out.Routes, ip.String()+"/32")
 		}
 	}
 	slices.Sort(out.Routes)
 	out.Routes = slices.Compact(out.Routes)
 	return out
+}
+
+func meshHostRecords(st coreapi.EasyTierStatus, zone string) map[string]netip.Addr {
+	records := map[string]netip.Addr{}
+	add := func(raw, address string) {
+		label := strings.TrimSuffix(strings.ToLower(strings.TrimSuffix(raw, ".")), "."+zone)
+		name := label + "." + zone
+		ip, err := netip.ParseAddr(address)
+		if err != nil || !easynet.IsOverlayIPv4(ip) || strings.Contains(label, ".") || !enhance.ValidMeshHost(name) {
+			return
+		}
+		if old, ok := records[name]; ok && old != ip {
+			ip = netip.Addr{}
+		}
+		records[name] = ip
+	}
+	add(st.Hostname, st.IPv4)
+	for _, p := range st.Peers {
+		add(p.Hostname, p.IPv4)
+	}
+	for k, v := range records {
+		if !v.IsValid() {
+			delete(records, k)
+		}
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	return records
 }
 
 // cachedRoutes never starts or waits on DNS, even on a cold cache.

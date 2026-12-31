@@ -28,7 +28,7 @@ func (a *App) changeSettings(ctx context.Context, patch []byte) (config.Settings
 		return old, err
 	}
 	if err := a.settingsChanged(ctx, old, cur); err != nil {
-		return cur, err
+		return a.settings.Get(), err
 	}
 	return cur, nil
 }
@@ -39,7 +39,10 @@ func (a *App) updateSettings(ctx context.Context, fn func(*config.Settings)) (co
 	if err != nil {
 		return old, err
 	}
-	return cur, a.settingsChanged(ctx, old, cur)
+	if err := a.settingsChanged(ctx, old, cur); err != nil {
+		return a.settings.Get(), err
+	}
+	return cur, nil
 }
 
 // settingsChanged applies the differences between two settings: as little
@@ -69,8 +72,9 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 	// prerequisites before updating tray expectations or spawning work so an
 	// impossible switch never flickers.
 	needRestart := old.CoreMode != cur.CoreMode
+	epoch := a.tunEpoch.Load()
 	if needRestart || old.Tun.Enabled != cur.Tun.Enabled {
-		a.tunEpoch.Add(1)
+		epoch = a.tunEpoch.Add(1)
 	}
 	// After a failed required launch there may be no client to reconfigure.
 	// Re-select the launcher when auto no longer requires the helper; don't
@@ -86,11 +90,17 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		}
 	}
 	if cur.Tun.Enabled && !old.Tun.Enabled && (a.core == nil || !a.core.State().Privileged) {
-		svc := a.snapshot().Service
+		svc := a.serviceForTun(ctx)
 		if !svc.Usable() {
-			// TUN needs the service: undo the switch and say why. The
-			// pages, the tray and the hotkey install it first instead.
-			_, _, _ = a.settings.Update(func(s *config.Settings) { s.Tun.Enabled = false })
+			// Revert just this request. A Wi-Fi rule or settings patch may also
+			// have changed the proxy, mode or WebRTC guard: apply those below.
+			_, _, revertErr := a.settings.Update(func(s *config.Settings) {
+				if a.tunEpoch.Load() == epoch {
+					s.Tun.Enabled = false
+				}
+			})
+			cur.Tun.Enabled = false
+			errs = append(errs, revertErr)
 			reverted := a.settings.Get()
 			_ = SettingsEvent.Broadcast(reverted)
 			a.main.refresh()
@@ -102,14 +112,15 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 				go a.tray.rebuild()
 			}
 			log.Printf("switch: TUN off again: the service is not usable")
+			message, action := tr(a, "tunNeedsService"), "install-tun"
 			if svc.Installed && svc.Outdated {
-				a.notify(Notice{Level: "warning", Message: tr(a, "serviceOutdated"), Action: "repair-service", Page: "settings/network"})
-				return errors.New(tr(a, "serviceOutdated"))
+				message, action = tr(a, "serviceOutdated"), "repair-service"
 			}
-			a.notify(Notice{Level: "warning", Message: tr(a, "tunNeedsService"), Action: "install-tun", Page: "settings/network"})
-			return errors.New(tr(a, "tunNeedsService"))
+			a.notify(Notice{Level: "warning", Message: message, Action: action, Page: "settings/network"})
+			errs = append(errs, errors.New(message))
+		} else {
+			needRestart = true // move the core to the service
 		}
-		needRestart = true // move the core to the service
 	}
 
 	sysChange := changed(func(s config.Settings) any { return []any{s.SystemProxy, s.Clash.MixedPort} })
@@ -194,7 +205,17 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		a.logs.hub.restart()
 	}
 	if sysChange {
-		if err := a.applySystemProxy(cur); err != nil {
+		// Turning off just the guard must not itself retry a failed takeover.
+		before := old.SystemProxy
+		before.Guard, before.GuardInterval = cur.SystemProxy.Guard, cur.SystemProxy.GuardInterval
+		if !cur.SystemProxy.Guard && before == cur.SystemProxy && old.Clash.MixedPort == cur.Clash.MixedPort {
+			a.sysproxyMu.Lock()
+			if sp := a.settings.Get().SystemProxy; !sp.Guard {
+				a.guard.Stop()
+				a.lastSysSpec.guard = false
+			}
+			a.sysproxyMu.Unlock()
+		} else if err := a.applySystemProxy(cur); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -265,6 +286,12 @@ func (a *App) patchMode(ctx context.Context) error {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
 	mode := a.settings.Get().Clash.Mode
+	a.mu.Lock()
+	bare := a.runtime != nil && a.runtime.Bare
+	a.mu.Unlock()
+	if bare && mode == "global" {
+		mode = "rule" // the empty GLOBAL selector would choose DIRECT
+	}
 	c := a.core.Client()
 	if c == nil || a.snapshot().Mode == mode {
 		return nil
@@ -480,6 +507,21 @@ func (a *App) installAndStartService(ctx context.Context) error {
 // hotkey when the service is missing or outdated: the system's
 // authorization dialog asks first, and declining it changes nothing.
 func (a *App) installServiceForTun() {
+	// The UI snapshot can predate launchd/SCM starting the existing helper.
+	// Don't ask for elevation if a live probe makes a normal switch possible.
+	svc := a.serviceForTun(a.ctx)
+	if a.stopping() {
+		return
+	}
+	if svc.Usable() || a.snapshot().Core.Privileged {
+		if a.retryMissingTun() {
+			a.notifyErr("settings/network", tr(a, "applyFailed"), a.retryTun(a.ctx))
+		} else {
+			_, err := a.updateSettings(from(a.ctx, "service available"), func(s *config.Settings) { s.Tun.Enabled = true })
+			a.notifyErr("settings/network", tr(a, "applyFailed"), err)
+		}
+		return
+	}
 	err := a.installService(context.Background(), true)
 	if err != nil && !errors.Is(err, service.ErrCanceled) {
 		a.notifyErr("settings/network", tr(a, "serviceFailed"), err)
@@ -509,6 +551,40 @@ func (a *App) sysproxySet(want sysproxy.Proxy) error {
 	return a.proxyLease.Set(want)
 }
 
+// restoreProxyOnExit runs under sysproxyMu after stopping the guard. The
+// normal async retry is no longer available. Only retry fast failures; a
+// slow native call already has its own budget. Never detach a late writer.
+func (a *App) restoreProxyOnExit() error {
+	a.mu.Lock()
+	budget := a.quitDeadline
+	a.mu.Unlock()
+	ctx := context.Background()
+	if !budget.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, budget)
+		defer cancel()
+	}
+	restore := func() error {
+		if a.setSysProxy != nil {
+			return a.sysproxySet(sysproxy.Proxy{})
+		}
+		return a.proxyLease.Restore(ctx)
+	}
+	deadline := time.Now().Add(time.Second)
+	err := restore()
+	for _, wait := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond} {
+		if ctx.Err() != nil || err == nil || time.Now().Add(wait).After(deadline) {
+			break
+		}
+		time.Sleep(wait)
+		if time.Now().After(deadline) {
+			break
+		}
+		err = restore() // re-read lease and OS ownership
+	}
+	return err
+}
+
 func (a *App) isReleased() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -525,17 +601,17 @@ func (a *App) suspendProxyIfOffline() {
 	if a.isReleased() || st.Ready || (!st.SystemProxy && !a.proxyPending && !(a.lastSysApplied && a.lastSysSpec.want.Enabled)) {
 		return
 	}
+	log.Printf("system proxy: suspending while core unavailable (status=%s pid=%d restarts=%d)", st.Core.Status, st.Core.PID, st.Core.Restarts)
 	if err := a.disableSystemProxy(); err != nil {
 		log.Printf("restore proxy while core is unavailable: %v", err)
 	}
 }
 
-// Only retry a failed restore, never a takeover. Each attempt goes through
-// Lease again so an external edit during the delay wins. The timer identity
-// also retires a callback already waiting on sysproxyMu during a new apply.
-// All restore/retry state is protected by sysproxyMu.
-func (a *App) scheduleProxyRetry() {
-	if a.proxyRetry != nil || a.ctx == nil || a.ctx.Err() != nil || a.isReleased() || (a.proxyLease == nil && a.setSysProxy == nil) {
+// Each retry belongs to a specific operation under sysproxyMu. Never let a
+// queued restore undo a later enable, or a failed enable resurrect a proxy
+// after the user switched it off. Do not retain a stale endpoint or PAC URL.
+func (a *App) scheduleProxyRetry(enable bool) {
+	if a.proxyRetry != nil || a.ctx == nil || a.ctx.Err() != nil || a.isReleased() || (a.proxyLease == nil && a.setSysProxy == nil) || (enable && a.settings == nil) {
 		return
 	}
 	a.proxyRetryWait = min(max(time.Second, 2*a.proxyRetryWait), time.Minute)
@@ -547,7 +623,15 @@ func (a *App) scheduleProxyRetry() {
 			return
 		}
 		a.proxyRetry = nil
-		if a.proxyPending && a.ctx.Err() == nil && !a.isReleased() {
+		if a.ctx.Err() != nil || a.isReleased() {
+			return
+		}
+		if enable {
+			st := a.settings.Get()
+			if st.SystemProxy.Enabled && st.SystemProxy.Guard {
+				_ = a.applySystemProxyLocked(st, false)
+			}
+		} else if a.proxyPending {
 			_ = a.disableSystemProxy() // records the error and schedules the next attempt
 		}
 	})
@@ -565,6 +649,9 @@ func (a *App) stopProxyRetry() {
 // Caller holds sysproxyMu. Keep the PAC alive if the OS still points at it.
 func (a *App) disableSystemProxy() error {
 	a.guard.Stop()
+	if a.proxyRetry != nil {
+		a.stopProxyRetry()
+	}
 	if !a.snapshot().SystemProxy && (!a.lastSysApplied || !a.lastSysSpec.want.Enabled) && !a.proxyPending {
 		a.pac.Close()
 		if a.snapshot().SystemProxyError != "" {
@@ -582,7 +669,7 @@ func (a *App) disableSystemProxy() error {
 	if err == nil {
 		a.stopProxyRetry()
 	} else {
-		a.scheduleProxyRetry()
+		a.scheduleProxyRetry(false)
 	}
 	a.updateState(func(s *AppState) {
 		if err == nil {
@@ -609,6 +696,7 @@ func (a *App) observeSystemProxy(read func() (sysproxy.Proxy, error)) {
 	}
 	active := a.lastSysSpec.want.Matches(current)
 	if a.snapshot().SystemProxy != active {
+		log.Printf("system proxy: observed active=%t OS-enabled=%t PAC=%t guard=%t", active, current.Enabled, current.PAC != "", a.lastSysSpec.guard)
 		a.updateState(func(s *AppState) { s.SystemProxy = active })
 	}
 }
@@ -634,9 +722,20 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 	if a.settings != nil {
 		st = a.settings.Get()
 	}
+	return a.applySystemProxyLocked(st, explicit)
+}
+
+// Caller holds sysproxyMu and has refreshed the saved intent.
+func (a *App) applySystemProxyLocked(st config.Settings, explicit bool) error {
 	sp := st.SystemProxy
 	if !sp.Enabled {
 		return a.disableSystemProxy()
+	}
+	// Even an early return (offline or externally displaced) must retire
+	// the old watch. Record that it needs restarting if re-enabled.
+	if !sp.Guard && a.lastSysSpec.guard {
+		a.guard.Stop()
+		a.lastSysSpec.guard = false
 	}
 	if a.core != nil {
 		s := a.snapshot()
@@ -692,9 +791,20 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 	if !sp.PAC {
 		want.Bypass, omitted = sysproxy.AppendNetworkBypass(want.Bypass, meshCIDRs, sp.UseDefaultBypass)
 	}
+	// A pending restore no longer describes the current operation. The
+	// timer callback clears its own pointer first to preserve its backoff.
+	if a.proxyRetry != nil {
+		a.stopProxyRetry()
+	}
 	if sp.PAC {
 		url, err := a.pac.Serve(sysproxy.RenderPAC(sp.PACScript, sp.Host, st.Clash.MixedPort))
 		if err != nil {
+			a.guard.Stop()
+			a.lastSysSpec.guard = false
+			a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
+			if sp.Guard {
+				a.scheduleProxyRetry(true)
+			}
 			return err
 		}
 		want.PAC = url
@@ -706,7 +816,7 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 		guard:         sp.Guard,
 		guardInterval: sp.GuardInterval,
 	}
-	if a.lastSysApplied && a.snapshot().SystemProxy && sysProxySpecEqual(a.lastSysSpec, spec) {
+	if !explicit && a.lastSysApplied && a.snapshot().SystemProxy && sysProxySpecEqual(a.lastSysSpec, spec) {
 		if a.lastSysSpec.guard != spec.guard || a.lastSysSpec.guardInterval != spec.guardInterval {
 			a.watchSystemProxy(spec)
 		}
@@ -715,12 +825,33 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 		return nil
 	}
 	a.guard.Stop()
-	err := a.sysproxySet(want)
+	previous := a.lastSysSpec.want
+	var err error
+	if !explicit && a.setSysProxy == nil && a.lastSysApplied && want.PAC == "" &&
+		want.Matches(previous) && !slices.Equal(previous.Bypass, want.Bypass) {
+		err = a.proxyLease.UpdateBypass(previous, want.Bypass)
+		if err != nil {
+			// Keep the last confirmed spec: a later routine reload must
+			// not turn this conflict into an unconditional takeover.
+			a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
+			a.lastSysSpec.guard, a.lastSysSpec.guardInterval = spec.guard, spec.guardInterval
+			a.watchSystemProxy(a.lastSysSpec)
+			return err
+		}
+	} else {
+		err = a.sysproxySet(want)
+	}
 	if err != nil && a.snapshot().SystemProxy && a.lastSysSpec.want.Enabled && a.lastSysSpec.want.Port != want.Port {
 		// OS rollback can point back at a port the committed core no longer
 		// serves. Restore the pre-takeover route instead of leaving a dead port.
 		err = errors.Join(err, a.disableSystemProxy())
 		a.updateState(func(s *AppState) { s.SystemProxyError = err.Error() })
+		if sp.Guard {
+			if a.proxyRetry != nil {
+				a.stopProxyRetry()
+			}
+			a.scheduleProxyRetry(true)
+		}
 		return err
 	}
 	if err == nil {
@@ -745,20 +876,63 @@ func (a *App) applySystemProxyRequest(st config.Settings, explicit bool) error {
 		s.SystemProxyError = errString(err)
 	})
 	if err != nil {
+		log.Printf("system proxy: apply failed (port=%d guard=%t): %v", want.Port, sp.Guard, err)
+		if sp.Guard {
+			a.scheduleProxyRetry(true)
+		}
 		return err
 	}
+	log.Printf("system proxy: applied port=%d PAC=%t guard=%t interval=%ds", want.Port, sp.PAC, sp.Guard, sp.GuardInterval)
 	a.warnBypass(previousOmissions, omitted)
 	a.watchSystemProxy(spec)
 	return nil
 }
 
+// Guard holds its write lock here. Never wait on sysproxyMu: Stop takes
+// those locks in the opposite order. A saved switch may precede Stop.
+func (a *App) repairSystemProxy(want sysproxy.Proxy) error {
+	// A concurrent switch or observation takes precedence over this check.
+	if !a.sysproxyMu.TryLock() {
+		return context.Canceled
+	}
+	defer a.sysproxyMu.Unlock()
+	if a.isReleased() || (a.ctx != nil && a.ctx.Err() != nil) {
+		return context.Canceled
+	}
+	if a.settings != nil {
+		sp := a.settings.Get().SystemProxy
+		if !sp.Enabled || !sp.Guard || sp.PAC != (want.PAC != "") || sp.Host != want.Host {
+			return context.Canceled
+		}
+	}
+	if a.core != nil {
+		s := a.snapshot()
+		if !s.Ready || s.MixedPort != want.Port || a.core.Client() == nil {
+			return context.Canceled
+		}
+	}
+	err := a.sysproxySet(want)
+	if err != nil {
+		log.Printf("system proxy: guard repair failed: %v", err)
+	}
+	a.updateState(func(s *AppState) {
+		s.SystemProxy = err == nil
+		s.SystemProxyError = errString(err)
+	})
+	return err
+}
+
 func (a *App) watchSystemProxy(spec sysProxySpec) {
 	if spec.guard && a.setSysProxy == nil {
-		a.guard.OnFix = func() { log.Printf("the system proxy was changed; set it again") }
-		a.guard.OnFail = func(err error) {
-			a.notify(Notice{Level: "warning", Message: tr(a, "guardStopped"), Detail: err.Error(), Page: "settings/network"})
+		a.guard.OnRepair = func(current sysproxy.Proxy) {
+			log.Printf("system proxy: guard restored port=%d PAC=%t (previous OS-enabled=%t PAC=%t)", spec.want.Port, spec.want.PAC != "", current.Enabled, current.PAC != "")
 		}
-		a.guard.WatchWith(spec.want, time.Duration(spec.guardInterval)*time.Second, a.sysproxySet)
+		a.guard.OnFail = func(err error) {
+			if !errors.Is(err, context.Canceled) {
+				a.notify(Notice{Level: "warning", Message: tr(a, "sysproxyFailed"), Detail: err.Error(), Page: "settings/network"})
+			}
+		}
+		a.guard.WatchWith(spec.want, time.Duration(spec.guardInterval)*time.Second, a.repairSystemProxy)
 	} else {
 		a.guard.Stop()
 	}
@@ -813,6 +987,9 @@ func logSwitches(ctx context.Context, old, cur config.Settings) {
 	if old.SystemProxy.Enabled != cur.SystemProxy.Enabled {
 		log.Printf("switch: system proxy %s (%s)", onOff(cur.SystemProxy.Enabled), src)
 	}
+	if old.SystemProxy.Guard != cur.SystemProxy.Guard || old.SystemProxy.GuardInterval != cur.SystemProxy.GuardInterval {
+		log.Printf("switch: system proxy guard %s (%ds, %s)", onOff(cur.SystemProxy.Guard), cur.SystemProxy.GuardInterval, src)
+	}
 	if old.Tun.Enabled != cur.Tun.Enabled {
 		log.Printf("switch: TUN %s (%s)", onOff(cur.Tun.Enabled), src)
 	}
@@ -821,17 +998,16 @@ func logSwitches(ctx context.Context, old, cur config.Settings) {
 	}
 }
 
-// webrtcHandling is what the browsers' WebRTC may use while the proxy
-// runs as the settings say: in TUN mode, the tunnel only, which carries
-// UDP; with the system proxy, UDP only through the proxy, so TCP; and as
-// it likes when nothing is proxied.
-func webrtcHandling(st config.Settings, tunAvailable bool) webrtc.Handling {
+// Only a confirmed, live tunnel can carry default-interface UDP. Keep the
+// stricter policy during startup, failed takeovers and recovery, even when
+// TUN was requested without a system proxy.
+func webrtcHandling(st config.Settings, tunActive bool) webrtc.Handling {
 	switch {
 	case !st.WebRTCGuard:
 		return webrtc.Unset
-	case st.Tun.Enabled && tunAvailable:
+	case st.Tun.Enabled && st.Tun.AutoRoute && tunActive:
 		return webrtc.PublicOnly
-	case st.SystemProxy.Enabled:
+	case st.SystemProxy.Enabled || st.Tun.Enabled:
 		return webrtc.ProxiedOnly
 	}
 	return webrtc.Unset
@@ -839,7 +1015,7 @@ func webrtcHandling(st config.Settings, tunAvailable bool) webrtc.Handling {
 
 // applyWebRTC sets the browsers' WebRTC policy for the settings.
 func (a *App) applyWebRTC(st config.Settings) {
-	if a.setSysProxy != nil {
+	if a.setSysProxy != nil && a.writeWebRTC == nil {
 		// A simulated system proxy must never write real browser policies.
 		return
 	}
@@ -853,8 +1029,13 @@ func (a *App) applyWebRTC(st config.Settings) {
 	if a.settings != nil {
 		st = a.settings.Get()
 	}
-	h := webrtcHandling(st, a.snapshot().TunAvailable)
-	if err := webrtc.Apply(h, filepath.Join(a.dirs.Data, "webrtc-policy.json")); err != nil {
+	s := a.snapshot()
+	h := webrtcHandling(st, s.Ready && s.Tun)
+	write := a.writeWebRTC
+	if write == nil {
+		write = webrtc.Apply
+	}
+	if err := write(h, filepath.Join(a.dirs.Data, "webrtc-policy.json")); err != nil {
 		log.Printf("webrtc policy: %v", err)
 		return
 	}
@@ -968,6 +1149,8 @@ func syncable(s config.Settings) map[string]any {
 	if c, ok := m["clash"].(map[string]any); ok {
 		delete(c, "interface")
 		delete(c, "allowLan")
+		delete(c, "lanAuth")
+		delete(c, "controller")
 	}
 	if t, ok := m["tun"].(map[string]any); ok {
 		delete(t, "enabled")
@@ -975,6 +1158,8 @@ func syncable(s config.Settings) map[string]any {
 	}
 	if sp, ok := m["systemProxy"].(map[string]any); ok {
 		delete(sp, "enabled")
+		delete(sp, "guard")
+		delete(sp, "guardInterval")
 	}
 	return m
 }

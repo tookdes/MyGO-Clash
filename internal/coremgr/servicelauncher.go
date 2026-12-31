@@ -2,6 +2,7 @@ package coremgr
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"sync"
 	"time"
@@ -26,32 +27,35 @@ func (ServiceLauncher) Mode() string { return "service" }
 
 // Start implements Launcher.
 func (l ServiceLauncher) Start(ctx context.Context, boot coreapi.Bootstrap) (Process, error) {
-	st, err := l.Client.StartCore(ctx, service.StartRequest{LogLevel: boot.LogLevel})
-	if err == nil && !st.CoreRunning && st.CorePID == 0 {
-		return nil, errors.New("service has no running core")
-	}
-	if err != nil || !st.CoreRunning || st.CorePID <= 0 {
-		if err == nil {
+	req := service.StartRequest{LogLevel: boot.LogLevel, Nonce: rand.Text()}
+	st, err := l.Client.StartCore(ctx, req)
+	p := &serviceProc{client: l.Client, done: make(chan struct{}), coreID: req.CoreID(), pending: true, unowned: true}
+	if err == nil && st.CoreRunning && st.CorePID > 0 && st.CoreID == "" {
+		// Older services can establish ownership only by a direct reply.
+		p.coreID, p.pending, p.unowned = "", false, false
+		p.pid, p.servicePID, p.serviceStart = st.CorePID, st.PID, st.StartedAt
+	} else if err == nil {
+		if idle, owned := p.observe(st); idle {
+			return nil, errors.New("service has no running core")
+		} else if !owned {
 			err = errors.New("inconsistent service start status")
 		}
-		// Start may have succeeded even if its response was lost. A status
-		// snapshot cannot establish ownership, so don't stop the observed PID.
+	}
+	if err != nil {
+		// A status probe can recover a lost reply only for this exact launch.
 		probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		st, probeErr := l.Client.Status(probe)
-		if probeErr == nil && !st.CoreRunning && st.CorePID == 0 {
+		if probeErr != nil {
+			err = errors.Join(err, probeErr)
+		} else if idle, owned := p.observe(st); idle {
 			return nil, err
+		} else if owned {
+			err = nil // Manager still checks health and PID before configuring.
 		}
-		p := &serviceProc{client: l.Client, unowned: true, done: make(chan struct{})}
-		if probeErr == nil {
-			p.pid = st.CorePID
-		}
-		go p.watch()
-		return p, errors.Join(err, probeErr)
 	}
-	p := &serviceProc{client: l.Client, pid: st.CorePID, servicePID: st.PID, serviceStart: st.StartedAt, done: make(chan struct{})}
 	go p.watch()
-	return p, nil
+	return p, err
 }
 
 type serviceControl interface {
@@ -61,6 +65,8 @@ type serviceControl interface {
 
 type serviceProc struct {
 	client       serviceControl
+	coreID       string
+	pending      bool // no successful status observation since a lost reply
 	pid          int
 	servicePID   int
 	serviceStart time.Time
@@ -79,7 +85,14 @@ func (p *serviceProc) observe(st service.Status) (idle, owned bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	idle = !st.CoreRunning && st.CorePID == 0
-	if idle || st.PID != p.servicePID || !st.StartedAt.Equal(p.serviceStart) || (st.CorePID > 0 && st.CorePID != p.pid) {
+	matches := st.CoreID == p.coreID && (p.coreID == "" ||
+		(st.Revision == service.Revision && st.UpdateKey == service.UpdateKey && st.Updates == (service.UpdateKey != "")))
+	if p.pending {
+		p.pending = false
+		p.pid, p.servicePID, p.serviceStart = st.CorePID, st.PID, st.StartedAt
+		p.unowned = !matches || p.coreID == "" || !st.CoreRunning || st.CorePID <= 0 || st.PID <= 0 || st.StartedAt.IsZero()
+	}
+	if idle || !matches || st.PID != p.servicePID || !st.StartedAt.Equal(p.serviceStart) || (st.CorePID > 0 && st.CorePID != p.pid) {
 		p.unowned = true
 	}
 	return idle, !p.unowned && st.CoreRunning && st.CorePID == p.pid && p.pid > 0
@@ -138,7 +151,17 @@ func (p *serviceProc) Err() error {
 	return p.err
 }
 
-func (p *serviceProc) PID() int { return p.pid }
+func (p *serviceProc) PID() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pid
+}
+
+func (p *serviceProc) verifiedLaunch() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.unowned && p.coreID != ""
+}
 
 func (p *serviceProc) Stop(ctx context.Context) error {
 	p.mu.Lock()
@@ -152,7 +175,18 @@ func (p *serviceProc) Stop(ctx context.Context) error {
 		if !owned {
 			return errors.New("service core ownership unknown")
 		}
-		if err := p.client.StopCore(ctx, p.pid); err != nil {
+		if p.coreID != "" {
+			guard, ok := p.client.(interface {
+				StopCoreInstance(context.Context, int, string) error
+			})
+			if !ok {
+				return errors.New("service client cannot stop a specific launch")
+			}
+			err = guard.StopCoreInstance(ctx, st.CorePID, p.coreID)
+		} else {
+			err = p.client.StopCore(ctx, st.CorePID)
+		}
+		if err != nil {
 			return err
 		}
 		// A PID mismatch is also a successful StopCore (a no-op).

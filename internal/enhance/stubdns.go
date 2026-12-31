@@ -70,6 +70,11 @@ func AvoidStubDNS(cfg *yamlx.Map, upstreams []string) []LogEntry {
 			if fb := stubFallback[key]; fb != nil {
 				out = strAny(fb)
 			} else {
+				if key == "proxy-server-nameserver" {
+					// Without a separate proxy resolver mihomo uses the main
+					// policy and rejects an orphan proxy policy.
+					dns.Delete("proxy-server-nameserver-policy")
+				}
 				dns.Delete(key)
 				continue
 			}

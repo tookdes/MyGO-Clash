@@ -105,7 +105,7 @@ mygo-clash ctl proxy on                    # 系统代理；ctl tun on|off、ctl
 mygo-clash ctl conns github --limit 10     # 连接；ctl close <id>… 或 ctl close --all
 mygo-clash ctl traffic                     # 实时速率与总量；ctl stats 7d 看统计
 mygo-clash ctl profiles                    # 订阅列表（地址已掩码）；import <url>、update --all、use <名称>
-mygo-clash ctl settings clash.mixedPort    # 读设置；ctl set clash.allowLan=true 改设置
+mygo-clash ctl settings clash.mixedPort    # 读设置；ctl set theme=dark 修改外观
 mygo-clash ctl logs -n 50 --level warning  # 日志尾部
 mygo-clash ctl tailscale                   # Tailscale 状态和设备
 mygo-clash ctl --json status               # 任何命令加 --json 输出 JSON
@@ -136,7 +136,7 @@ Claude Desktop、Cursor 等客户端用 JSON 配置：
 
 - 不监听任何网络端口。socket 放在只有当前用户能进入的数据目录里（权限 0600）；每次启动生成新的随机令牌，写进同目录的 `control.token`（0600），每次调用都要带上它
 - 控制器密钥、局域网认证密码、WebDAV 地址与用户名、Tailscale 控制服务器地址一律显示为 `[redacted]`；订阅地址只保留协议和域名，错误信息和日志里出现的网址同样掩码。带 `[redacted]` 的补丁会被拒绝，避免把掩码写回去
-- 默认开启，可随时关闭：`mygo-clash ctl set agent.enabled=false`，或在 `settings.json` 里把 `agent.enabled` 设为 `false`。这个开关只作用于本机，不参与同步
+- 新安装默认关闭。需要时在应用的高级设置中开启；原有设备保留已保存的选择。可用 `mygo-clash ctl set agent.enabled=false` 关闭。该开关不参与同步。通用 `ctl set` 只接受本机偏好，网络与凭据设置请在应用内修改
 - 开发版加 `--dev`（`ctl --dev …`、`mcp --dev`）连接开发构建
 
 ## 下载

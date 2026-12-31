@@ -105,7 +105,7 @@ mygo-clash ctl proxy on                    # system proxy; ctl tun on|off, ctl m
 mygo-clash ctl conns github --limit 10     # connections; ctl close <id>… or ctl close --all
 mygo-clash ctl traffic                     # current speed and totals; ctl stats 7d for statistics
 mygo-clash ctl profiles                    # profiles (URLs masked); import <url>, update --all, use <name>
-mygo-clash ctl settings clash.mixedPort    # read a setting; ctl set clash.allowLan=true changes one
+mygo-clash ctl settings clash.mixedPort    # read a setting; ctl set theme=dark changes appearance
 mygo-clash ctl logs -n 50 --level warning  # the latest logs
 mygo-clash ctl tailscale                   # Tailscale's state and peers
 mygo-clash ctl --json status               # --json on any command prints JSON
@@ -136,7 +136,7 @@ Security:
 
 - Nothing listens on the network. The socket sits in the data directory, which only the user can enter (mode 0600), and every call carries a random token the app writes beside it at each start (`control.token`, 0600)
 - The controller secret, the LAN password, the WebDAV address and user name and the Tailscale control server read `[redacted]`; subscription URLs keep only their scheme and host, and URLs in errors and logs are masked too. A patch holding `[redacted]` is refused, so a mask is never written back
-- On by default, off at any time: `mygo-clash ctl set agent.enabled=false`, or `agent.enabled` in `settings.json`. The switch belongs to the device and does not sync
+- Off on new installations. Opt in under advanced settings; existing saved choices are preserved. Turn it off with `mygo-clash ctl set agent.enabled=false`. This is a device-only setting. Generic `ctl set` accepts local preferences only; change network settings and credentials in the app
 - `--dev` (`ctl --dev …`, `mcp --dev`) talks to the development build
 
 ## Download

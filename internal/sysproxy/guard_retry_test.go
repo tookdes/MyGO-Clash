@@ -1,0 +1,223 @@
+package sysproxy
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestGuardRetryRecoveryAndStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := Proxy{Enabled: true, Host: "localhost", Port: 7897, Bypass: []string{"local"}}
+		reads, writes, warnings, fixes := 0, 0, 0, 0
+		g := Guard{OnFail: func(error) { warnings++ }, OnRepair: func(Proxy) { fixes++ }}
+		defer g.Stop()
+		busy := errors.New("busy")
+		g.watchWith(want, time.Second, func() (Proxy, error) {
+			reads++
+			switch reads {
+			case 13:
+				return Proxy{}, nil // recovery
+			case 14:
+				cur := want
+				cur.Bypass = []string{"external"}
+				return cur, nil
+			}
+			if reads < 13 {
+				return Proxy{}, busy
+			}
+			return Proxy{}, nil
+		}, func(Proxy) error {
+			writes++
+			if writes > 1 {
+				return busy
+			}
+			return nil
+		}, nil)
+		synctest.Wait()
+		for i, seconds := range []int{1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 60, 60, 60, 1, 1, 1, 1, 1, 1} {
+			time.Sleep(time.Duration(seconds)*time.Second - time.Millisecond)
+			synctest.Wait()
+			if reads != i {
+				t.Fatalf("early check: got %d, want %d", reads, i)
+			}
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			if reads != i+1 {
+				t.Fatalf("missing check %d", i+1)
+			}
+		}
+		if warnings != 2 || fixes != 1 || writes != 6 {
+			t.Fatalf("warnings=%d fixes=%d writes=%d", warnings, fixes, writes)
+		}
+		g.Stop()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if reads != 19 {
+			t.Fatal("guard retried after Stop")
+		}
+	})
+}
+
+func TestGuardTemporaryContention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Guard
+		events := make(chan struct{}, 1)
+		writes := 0
+		g.OnFail = func(error) { t.Error("a busy app is not an OS write failure") }
+		g.watchWith(Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}, time.Hour,
+			func() (Proxy, error) { return Proxy{}, nil },
+			func(Proxy) error {
+				writes++
+				if writes <= 6 {
+					return context.Canceled
+				}
+				return nil
+			}, func(context.Context) <-chan struct{} { return events })
+		defer g.Stop()
+		events <- struct{}{}
+		time.Sleep(7 * time.Second)
+		synctest.Wait()
+		if writes != 7 {
+			t.Fatalf("lost repair after temporary contention: %d attempts", writes)
+		}
+	})
+}
+
+func TestGuardEventBurstAndFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
+		other := Proxy{Enabled: true, Host: "other", Port: 8888}
+		cur := want
+		events := make(chan struct{}, 1)
+		notify := func() {
+			select {
+			case events <- struct{}{}:
+			default:
+			}
+		}
+		var g Guard
+		var writes, reads int
+		g.watchWith(want, 5*time.Second, func() (Proxy, error) {
+			reads++
+			return cur, nil
+		}, func(p Proxy) error {
+			writes++
+			cur = p
+			notify() // our own update also signals a change
+			return nil
+		}, func(context.Context) <-chan struct{} { return events })
+		defer g.Stop()
+		synctest.Wait()
+		advance := func(d time.Duration) {
+			time.Sleep(d)
+			synctest.Wait()
+		}
+		for i, changed := range []Proxy{{}, other, {Enabled: true, PAC: "http://example.invalid/pac"}} {
+			cur = changed
+			for range 3 {
+				notify()
+				synctest.Wait()
+			}
+			advance(300 * time.Millisecond)
+			if writes != i+1 || !want.Matches(cur) {
+				t.Fatalf("repair %d: writes=%d current=%+v", i, writes, cur)
+			}
+			advance(1100 * time.Millisecond)
+			if writes != i+1 || reads != 2*(i+1) {
+				t.Fatal("notification loop", reads, writes)
+			}
+		}
+		cur = other
+		advance(5 * time.Second) // missed notification
+		if writes != 4 || !want.Matches(cur) {
+			t.Fatal("no fallback check")
+		}
+		g.Stop()
+		cur = other
+		notify()
+		advance(time.Minute)
+		if writes != 4 {
+			t.Fatal("repaired after stop")
+		}
+	})
+}
+
+type changingLAN struct {
+	*fakeOS
+	onRead func()
+}
+
+func (b *changingLAN) read(k target) (value, error) {
+	v, err := b.fakeOS.read(k)
+	if b.onRead != nil {
+		b.onRead()
+		b.onRead = nil
+	}
+	return v, err
+}
+
+func (b *changingLAN) plan(_ target, _ value, p Proxy) (value, error) {
+	return value{Flags: 3, Server: p.Server(), Bypass: strings.Join(p.Bypass, ";")}, nil
+}
+
+func TestBypassUpdateAndRestoreRecheckOwnership(t *testing.T) {
+	for _, scenario := range []string{"owned", "released", "bypass", "server", "restore race", "bypass race"} {
+		t.Run(scenario, func(t *testing.T) {
+			l, os := fakeLease(t)
+			b := &changingLAN{fakeOS: os}
+			l.os = b
+			k := target{Field: "LAN"}
+			b.keys = []target{k}
+			p := Proxy{Enabled: true, Host: "localhost", Port: 7897, Bypass: []string{"old"}}
+			if err := l.Set(p); err != nil {
+				t.Fatal(err)
+			}
+			external := value{Flags: 3, Server: "corp:80", Bypass: "corp"}
+			switch scenario {
+			case "owned":
+				if err := l.UpdateBypass(p, []string{"new"}); err != nil || b.current[k].Bypass != "new" {
+					t.Fatal(err, b.current[k])
+				}
+				if err := l.Set(Proxy{}); err != nil || b.current[k] != (value{}) {
+					t.Fatal(err, b.current[k])
+				}
+				return
+			case "released":
+				same := b.current[k]
+				if err := l.Set(Proxy{}); err != nil {
+					t.Fatal(err)
+				}
+				b.current[k] = same
+				if err := l.UpdateBypass(p, []string{"new"}); !errors.Is(err, errExternalChange) || b.writes != 2 {
+					t.Fatal("matching unowned endpoint modified", err, b.writes)
+				}
+				return
+			case "bypass":
+				external.Server = p.Server()
+				b.current[k] = external
+			case "server":
+				b.current[k] = external
+			default:
+				b.onRead = func() { b.current[k] = external }
+			}
+			var err error
+			if scenario == "restore race" {
+				err = l.Set(Proxy{})
+			} else {
+				err = l.UpdateBypass(p, []string{"new"})
+			}
+			if !errors.Is(err, errExternalChange) || b.writes != 1 || b.current[k] != external {
+				t.Fatal(err, b.writes, b.current[k])
+			}
+			if scenario == "restore race" {
+				if err := l.Set(Proxy{}); err != nil || b.writes != 1 {
+					t.Fatal("retry overwrote external route", err)
+				}
+			}
+		})
+	}
+}

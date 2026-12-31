@@ -84,8 +84,15 @@ func (a *appCaller) call(ctx context.Context, method string, args json.RawMessag
 	if err != nil && (errors.As(err, &ue) || strings.Contains(err.Error(), "bad control token")) {
 		// The app restarted (a new socket, a new token): find it again.
 		a.mu.Lock()
-		a.c = nil
+		if a.c == c {
+			a.c = nil
+		}
 		a.mu.Unlock()
+		// A lost reply does not mean a write failed. Reconnect for the
+		// next call, but only retry known, read-only operations here.
+		if m, ok := MethodByName(method); !ok || !m.ReadOnly || m.Name == "proxies.delay" {
+			return nil, err
+		}
 		if c, derr := a.client(ctx); derr == nil {
 			return c.CallRaw(ctx, method, args)
 		}
@@ -120,7 +127,8 @@ func serveMCP(in io.Reader, out io.Writer, version string, app caller) error {
 	}
 	var wg sync.WaitGroup
 	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	sc.Buffer(make([]byte, 64<<10), MaxRequestBytes)
+	slots := make(chan struct{}, 8)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -137,9 +145,16 @@ func serveMCP(in io.Reader, out io.Writer, version string, app caller) error {
 		if msg.Method == "tools/call" {
 			// Calls can take long (a delay test, a download): answer the
 			// rest meanwhile.
+			select {
+			case slots <- struct{}{}:
+			default:
+				write(rpcReply{ID: msg.ID, Error: &rpcError{-32000, "too many concurrent calls"}})
+				continue
+			}
 			wg.Add(1)
 			go func(msg rpcMessage) {
 				defer wg.Done()
+				defer func() { <-slots }()
 				write(rpcReply{ID: msg.ID, Result: callTool(app, msg.Params)})
 			}(msg)
 			continue
@@ -237,14 +252,13 @@ func callTool(app caller, params json.RawMessage) map[string]any {
 		if errors.Is(err, ErrNotRunning) {
 			return toolText(err.Error()+". Call app_launch to start it.", true)
 		}
-		return toolText(err.Error(), true)
+		return toolText(ScrubURLs(err.Error()), true)
 	}
 	var v any
 	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
 		return toolText("ok", false)
 	}
-	b, _ := json.MarshalIndent(v, "", "  ")
-	res := toolText(string(b), false)
+	res := toolText(string(raw), false)
 	if obj, ok := v.(map[string]any); ok {
 		res["structuredContent"] = obj
 	}

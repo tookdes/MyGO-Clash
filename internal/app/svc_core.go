@@ -263,15 +263,23 @@ func (a *App) selectProxy(ctx context.Context, group, name string) error {
 			break
 		}
 	}
+	// Serialize the choice with group restoration, but do not queue a
+	// stale click behind a switch to a different profile or process.
+	a.applyMu.Lock()
+	if a.core.Client() != c || a.snapshot().ProfileUID != profile {
+		a.applyMu.Unlock()
+		return context.Canceled
+	}
+	job, cancel := context.WithTimeout(ctx, 5*time.Second)
 	if temporary {
-		if err := c.SelectTemporary(ctx, group, name); err != nil {
-			return err
-		}
-	} else {
-		if err := c.SelectProxy(ctx, group, name); err != nil {
-			return err
-		}
-		a.profiles.RecordSelection(group, name)
+		err = c.SelectTemporary(job, group, name)
+	} else if err = c.SelectProxy(job, group, name); err == nil && profile != "" {
+		err = a.profiles.RecordSelectionFor(profile, group, name)
+	}
+	cancel()
+	a.applyMu.Unlock()
+	if err != nil {
+		return err
 	}
 	if !temporary && st.AutoCloseConnections {
 		if snap, err := c.Connections(ctx); err == nil {

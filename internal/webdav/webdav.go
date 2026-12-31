@@ -26,6 +26,7 @@ import (
 
 // Errors of requests.
 var (
+	ErrTooLarge     = errors.New("the WebDAV response is too large")
 	ErrNotFound     = errors.New("not found on the server")
 	ErrPrecondition = errors.New("the file changed on the server")
 	ErrAuth         = errors.New("the server refused the user name or password")
@@ -100,7 +101,7 @@ func New(rawURL, user, password string, opts Options) (*Client, error) {
 		TLSClientConfig:     tlsCfg,
 		TLSHandshakeTimeout: 15 * time.Second,
 		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
+		IdleConnTimeout:     5 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
 	c := &Client{base: u, user: user, password: password}
@@ -108,6 +109,12 @@ func New(rawURL, user, password string, opts Options) (*Client, error) {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" && !opts.AllowInsecure {
 				return ErrInsecure // never follow a redirect to plain HTTP
+			}
+			first := via[0]
+			if req.Method != first.Method || req.URL.Scheme != first.URL.Scheme ||
+				!strings.EqualFold(req.URL.Host, first.URL.Host) || req.URL.User != nil ||
+				req.URL.EscapedPath() != first.URL.EscapedPath() {
+				return errors.New("WebDAV redirect changed origin, path or method")
 			}
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -263,28 +270,60 @@ func (c *Client) propfind(ctx context.Context, p, depth string) ([]Info, error) 
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
 		return nil, statusError(resp)
 	}
+	const maxListing = 32 << 20
+	if resp.ContentLength > maxListing {
+		return nil, ErrTooLarge
+	}
 	var ms multistatus
-	if err := xml.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&ms); err != nil {
+	body := &io.LimitedReader{R: resp.Body, N: maxListing + 1}
+	err = xml.NewDecoder(body).Decode(&ms)
+	if err == nil {
+		// Decode can stop at the closing tag before EOF.
+		_, err = io.Copy(io.Discard, body)
+	}
+	if body.N == 0 {
+		return nil, ErrTooLarge
+	}
+	if err != nil {
 		return nil, fmt.Errorf("the server's answer is not WebDAV: %w", err)
 	}
 	var out []Info
 	for _, r := range ms.Responses {
-		href, err := url.PathUnescape(r.Href)
-		if err != nil {
-			href = r.Href
+		hu, err := url.Parse(r.Href)
+		if err != nil || hu.Opaque != "" || hu.User != nil || hu.RawQuery != "" || hu.Fragment != "" {
+			continue
 		}
-		if hu, err := url.Parse(href); err == nil && hu.Path != "" {
-			href = hu.Path
+		if depth == "1" {
+			// Only direct children may supply names and timestamps for deletion.
+			if hu.Host != "" && (!strings.EqualFold(hu.Host, c.base.Host) || hu.Scheme != c.base.Scheme) {
+				continue
+			}
+			child := strings.TrimSuffix(hu.EscapedPath(), "/")
+			if strings.HasPrefix(child, "/") {
+				var ok bool
+				child, ok = strings.CutPrefix(child, resp.Request.URL.EscapedPath())
+				if !ok {
+					continue
+				}
+			}
+			name, err := url.PathUnescape(child)
+			if err != nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+				continue
+			}
 		}
+		href := hu.Path
 		info := Info{Name: path.Base(strings.TrimSuffix(href, "/"))}
 		info.IsDir = strings.HasSuffix(href, "/")
 		for _, ps := range r.Propstat {
-			if !strings.Contains(ps.Status, " 200") {
+			if fields := strings.Fields(ps.Status); len(fields) < 2 || fields[1] != "200" {
 				continue
 			}
 			pr := ps.Prop
 			info.Size, _ = strconv.ParseInt(pr.Length, 10, 64)
-			if t, err := http.ParseTime(pr.LastModified); err == nil {
+			stamp := strings.TrimSpace(pr.LastModified)
+			if t, err := http.ParseTime(stamp); err == nil {
+				info.ModTime = t
+			} else if t, err := time.Parse(time.RFC3339, stamp); err == nil {
 				info.ModTime = t
 			}
 			info.ETag = strings.TrimSpace(pr.ETag)
@@ -334,6 +373,16 @@ func (c *Client) Get(ctx context.Context, p string) ([]byte, string, error) {
 // GetIfChanged downloads a file unless the server confirms etag is current.
 // An empty etag requests an unconditional download.
 func (c *Client) GetIfChanged(ctx context.Context, p, etag string) (data []byte, newETag string, unchanged bool, err error) {
+	return c.get(ctx, p, etag, 256<<20)
+}
+
+// GetLimited downloads a file with a tighter limit for small metadata files.
+func (c *Client) GetLimited(ctx context.Context, p string, limit int64) ([]byte, string, error) {
+	data, tag, _, err := c.get(ctx, p, "", max(0, min(limit, 256<<20)))
+	return data, tag, err
+}
+
+func (c *Client) get(ctx context.Context, p, etag string, limit int64) (data []byte, newETag string, unchanged bool, err error) {
 	var hdr map[string]string
 	if etag != "" {
 		hdr = map[string]string{"If-None-Match": etag}
@@ -353,8 +402,35 @@ func (c *Client) GetIfChanged(ctx context.Context, p, etag string) (data []byte,
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", false, statusError(resp)
 	}
-	data, err = io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	return data, newETag, false, err
+	if resp.ContentLength > limit {
+		return nil, "", false, ErrTooLarge
+	}
+	data, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(data)) > limit {
+		return nil, "", false, ErrTooLarge
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	return data, newETag, false, nil
+}
+
+// CloseIdleConnections releases sockets owned by a short-lived client.
+func (c *Client) CloseIdleConnections() { c.hc.CloseIdleConnections() }
+
+// StrongETag returns a single strong validator suitable for If-Match.
+// Weak validators remain useful for If-None-Match on GET.
+func StrongETag(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return ""
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		if tag[i] <= ' ' || tag[i] == '"' || tag[i] == 127 {
+			return ""
+		}
+	}
+	return tag
 }
 
 // Condition makes a write conditional.
@@ -369,6 +445,9 @@ type Condition struct {
 func (c *Client) Put(ctx context.Context, p string, data []byte, cond Condition) (string, error) {
 	hdr := map[string]string{"Content-Type": "application/octet-stream"}
 	if cond.IfMatch != "" {
+		if StrongETag(cond.IfMatch) == "" {
+			return "", ErrPrecondition
+		}
 		hdr["If-Match"] = cond.IfMatch
 	}
 	if cond.IfNoneMatch {
@@ -392,6 +471,9 @@ func (c *Client) Put(ctx context.Context, p string, data []byte, cond Condition)
 func (c *Client) Delete(ctx context.Context, p string, ifMatch string) error {
 	hdr := map[string]string{}
 	if ifMatch != "" {
+		if StrongETag(ifMatch) == "" {
+			return ErrPrecondition
+		}
 		hdr["If-Match"] = ifMatch
 	}
 	resp, err := c.do(ctx, http.MethodDelete, p, nil, hdr)

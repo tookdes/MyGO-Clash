@@ -53,13 +53,19 @@ func (c ConfigInfo) NeedsTUN() bool {
 	return !c.Flags.NoTUN && (c.wantsIPv4() || c.IPv6 != "" || addressAssignment(c.DHCPv6))
 }
 
-// IsOverlayIPv4 permits private and CGNAT addresses (both are unicast),
-// matching the invariant enforced by enhance.meshSet on masked prefixes.
-func IsOverlayIPv4(ip netip.Addr) bool { return ip.Is4() && ip.IsGlobalUnicast() }
+var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+// Observations from the CLI are not authority to bypass the proxy for
+// public destinations. Explicit transport endpoints are handled separately.
+func IsOverlayIPv4(ip netip.Addr) bool {
+	return ip.Is4() && (ip.IsPrivate() || carrierNAT.Contains(ip))
+}
 
 func MeshRoute(raw string) (netip.Prefix, bool) {
 	p, err := netip.ParsePrefix(strings.TrimSpace(raw))
-	if err != nil || p.Bits() == 0 || !IsOverlayIPv4(p.Addr()) || !IsOverlayIPv4(p.Masked().Addr()) {
+	// /16 is the widest learned subnet; every allowed address pool is
+	// /16 or wider, so a permitted prefix cannot cross a pool boundary.
+	if err != nil || p.Bits() < 16 || !IsOverlayIPv4(p.Addr()) {
 		return netip.Prefix{}, false
 	}
 	return p.Masked(), true

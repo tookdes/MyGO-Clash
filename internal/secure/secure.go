@@ -59,30 +59,34 @@ type Sealer struct {
 // use. service names the app in the keyring; dataDir holds the key's file
 // on systems without a keyring.
 func Open(service, dataDir string) (*Sealer, error) {
-	kr := DefaultKeyring(service, dataDir)
+	return openWithKeyrings(DefaultKeyring(service, dataDir), FileKeyring(dataDir))
+}
+
+func openWithKeyrings(kr, fkr Keyring) (*Sealer, error) {
 	key, err := kr.Get("master-key")
-	if errors.Is(err, ErrNotFound) {
-		key = make([]byte, keySize)
-		if _, err := rand.Read(key); err != nil {
-			return nil, err
+	if err == nil {
+		return NewSealer(key, kr)
+	}
+	// A previous fallback may be the only key that opens the data.
+	fk, ferr := fkr.Get("master-key")
+	if ferr == nil {
+		return NewSealer(fk, fkr)
+	}
+	if !errors.Is(ferr, ErrNotFound) {
+		return nil, fmt.Errorf("read the master key from file: %w", ferr)
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("read the master key from %s: %w", kr.Name(), err)
+	}
+	key = make([]byte, keySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := kr.Set("master-key", key); err != nil {
+		if ferr := fkr.Set("master-key", key); ferr != nil {
+			return nil, fmt.Errorf("store the master key: %w", errors.Join(err, ferr))
 		}
-		if err := kr.Set("master-key", key); err != nil {
-			// The system keyring failed: keep the key in a file instead.
-			fkr := FileKeyring(dataDir)
-			if ferr := fkr.Set("master-key", key); ferr != nil {
-				return nil, fmt.Errorf("store the master key: %v; %v", err, ferr)
-			}
-			kr = fkr
-		}
-	} else if err != nil {
-		// The keyring cannot be read (locked, absent): a file key written
-		// by an earlier fallback may exist.
-		fkr := FileKeyring(dataDir)
-		if fk, ferr := fkr.Get("master-key"); ferr == nil {
-			key, kr = fk, fkr
-		} else {
-			return nil, fmt.Errorf("read the master key from %s: %w", kr.Name(), err)
-		}
+		kr = fkr
 	}
 	return NewSealer(key, kr)
 }

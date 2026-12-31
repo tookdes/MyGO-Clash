@@ -36,7 +36,10 @@ func transport(proxy string, timeout time.Duration, keep bool) *http.Transport {
 		IdleConnTimeout:       30 * time.Second,
 	}
 	if proxy != "" {
-		if u, err := url.Parse(proxy); err == nil {
+		u, err := url.Parse(proxy)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+			tr.Proxy = func(*http.Request) (*url.URL, error) { return nil, errors.New("invalid network test proxy") }
+		} else {
 			tr.Proxy = http.ProxyURL(u)
 		}
 	}

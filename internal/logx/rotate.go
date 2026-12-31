@@ -4,7 +4,9 @@ package logx
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,15 +31,21 @@ func (r *RotatingFile) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.f == nil {
-		if err := r.open(); err != nil {
+		if err := retryLogOp(r.open); err != nil {
 			return 0, err
 		}
 	}
 	if r.MaxSize > 0 && r.size+int64(len(p)) > r.MaxSize {
-		r.rotate()
+		if err := r.rotate(); err != nil {
+			return 0, err
+		}
 	}
 	n, err := r.f.Write(p)
 	r.size += int64(n)
+	if err != nil {
+		_ = r.f.Close()
+		r.f = nil
+	}
 	return n, err
 }
 
@@ -49,24 +57,35 @@ func (r *RotatingFile) open() error {
 	if err != nil {
 		return err
 	}
-	fi, _ := f.Stat()
-	r.f = f
-	if fi != nil {
-		r.size = fi.Size()
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
 	}
+	r.f, r.size = f, fi.Size()
 	return nil
 }
 
-func (r *RotatingFile) rotate() {
-	_ = r.f.Close()
-	keep := max(r.MaxFiles, 1)
-	_ = os.Remove(fmt.Sprintf("%s.%d", r.Path, keep))
-	for i := keep - 1; i >= 1; i-- {
-		_ = os.Rename(fmt.Sprintf("%s.%d", r.Path, i), fmt.Sprintf("%s.%d", r.Path, i+1))
+func (r *RotatingFile) rotate() error {
+	f := r.f
+	r.f, r.size = nil, 0 // Any failure leaves Write free to reopen.
+	if err := f.Close(); err != nil {
+		return err
 	}
-	_ = os.Rename(r.Path, r.Path+".1")
-	r.f, r.size = nil, 0
-	_ = r.open()
+	backup := func(i int) string { return fmt.Sprintf("%s.%d", r.Path, i) }
+	keep := max(r.MaxFiles, 1)
+	if err := retryLogOp(func() error { return os.Remove(backup(keep)) }); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for i := keep - 1; i >= 1; i-- {
+		if err := retryLogOp(func() error { return os.Rename(backup(i), backup(i+1)) }); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := retryLogOp(func() error { return os.Rename(r.Path, backup(1)) }); err != nil {
+		return err
+	}
+	return retryLogOp(r.open)
 }
 
 // Close closes the file.
@@ -114,6 +133,24 @@ func (t *Tail) Write(p []byte) (int, error) {
 	}
 	if len(t.part) > 4096 {
 		t.part = t.part[:0]
+	}
+	return len(p), nil
+}
+
+// ProcessOutput keeps draining os/exec pipes even if the log fails or writes short.
+func (t *Tail) ProcessOutput(log io.Writer) io.Writer {
+	return &processOutput{t, log}
+}
+
+type processOutput struct {
+	tail *Tail
+	log  io.Writer
+}
+
+func (w *processOutput) Write(p []byte) (int, error) {
+	_, _ = w.tail.Write(p)
+	if w.log != nil {
+		_, _ = w.log.Write(p)
 	}
 	return len(p), nil
 }

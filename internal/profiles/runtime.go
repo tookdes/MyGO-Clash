@@ -2,6 +2,7 @@ package profiles
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -27,6 +28,10 @@ type Inputs struct {
 type Runtime struct {
 	ProfileUID  string
 	ProfileName string
+	ContentHash [32]byte `json:"-"` // same UID can receive new proxy groups on refresh
+	// Bare has no selected profile or standalone mesh routing. Its mixed
+	// listener is useful for administration but is not a proxy exit.
+	Bare bool
 	// Chain metadata is not exported into the YAML or copied into settings.
 	SubscriptionFronts map[string]string
 	Chains             enhance.ChainPlan
@@ -41,8 +46,46 @@ type Runtime struct {
 	OwnDNS bool
 }
 
-// emptyProfile is the configuration without a profile: everything direct.
-const emptyProfile = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
+// A standalone mesh routes only its own prefixes through the mesh. With
+// neither a profile nor a mesh, don't silently turn a deleted subscription
+// into a catch-all DIRECT policy. Explicit Direct mode remains available.
+const emptyProfile = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,REJECT\n"
+const meshProfile = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
+
+// Read the profile and its referenced extensions from one index generation.
+// Never hold the store lock while parsing or executing a script.
+func (m *Manager) runtimeSnapshot() (Profile, map[string][]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var cur Profile
+	ids := []string{GlobalMerge, GlobalScript, GlobalRules}
+	if uid := m.index.Current; uid != "" {
+		i := m.find(uid)
+		if i < 0 || !m.index.Items[i].IsProfile() {
+			return cur, nil, ErrNotFound
+		}
+		cur = m.index.Items[i]
+		ids = append(ids, uid, cur.Option.Merge, cur.Option.Script)
+		for _, kind := range []string{TypeRules, TypeProxies, TypeGroups} {
+			ids = append(ids, cur.Option.Extension(kind))
+		}
+	}
+	files := make(map[string][]byte, len(ids))
+	for _, uid := range ids {
+		if uid == "" {
+			continue
+		}
+		if m.find(uid) < 0 {
+			return cur, nil, fmt.Errorf("read %s: %w", uid, ErrNotFound)
+		}
+		data, err := m.readContent(uid)
+		if err != nil {
+			return cur, nil, fmt.Errorf("read %s: %w", uid, err)
+		}
+		files[uid] = data
+	}
+	return cur, files, nil
+}
 
 // Generate builds the runtime configuration of the current profile.
 func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
@@ -53,15 +96,24 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 		}
 	}
 	content := []byte(emptyProfile)
-	cur, ok := m.Current()
+	cur, files, err := m.runtimeSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	ok := cur.UID != ""
+	rt.Bare = !ok && in.Tailnet == nil && in.EasyTier == nil
+	if !ok && !rt.Bare {
+		content = []byte(meshProfile)
+	}
+	if rt.Bare && in.Base.Mode == "global" {
+		// mihomo's synthetic GLOBAL group starts with DIRECT.
+		in.Base.Mode = "rule"
+	}
 	if ok {
-		data, err := m.Content(cur.UID)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", cur.Name, err)
-		}
-		content = data
+		content = files[cur.UID]
 		rt.ProfileUID, rt.ProfileName = cur.UID, cur.Name
 	}
+	rt.ContentHash = sha256.Sum256(content)
 	cfg, err := yamlx.Parse(content)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
@@ -81,14 +133,9 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 			if uid == "" {
 				continue
 			}
-			data, err := m.Content(uid)
+			patch, err := enhance.ParseSeq(files[uid])
 			if err != nil {
-				continue
-			}
-			patch, err := enhance.ParseSeq(data)
-			if err != nil {
-				logf(uid, enhance.LogEntry{Level: "exception", Message: err.Error()})
-				continue
+				return nil, fmt.Errorf("parse extension %s: %w", uid, err)
 			}
 			enhance.ApplySeq(cfg, seq.field, patch)
 		}
@@ -96,18 +143,16 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 
 	// The app's settings, which extensions cannot override.
 	enhance.ApplyBase(cfg, in.Base)
-	enhance.ApplyRuleSets(cfg, in.Base.RuleSets)
 	if in.Builtin {
 		enhance.ApplyBuiltins(cfg)
 	}
 	applied := enhance.ApplyDNSOverride(cfg, in.DNS)
-	owned := enhance.Capture(cfg, applied)
+	owned := in.Base.Capture(cfg, applied)
 
-	// Global extensions, then the profile's. The global rules go first of
-	// all, so the quick rules beat every other rule.
+	// Global extensions, then the profile's. Install app rule sets and
+	// quick rules afterwards so scripts cannot silently replace them.
 	var exts []struct{ uid, kind string }
 	exts = append(exts,
-		struct{ uid, kind string }{GlobalRules, TypeRules},
 		struct{ uid, kind string }{GlobalMerge, TypeMerge},
 		struct{ uid, kind string }{GlobalScript, TypeScript})
 	if ok {
@@ -119,36 +164,24 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 		}
 	}
 	for _, e := range exts {
-		data, err := m.Content(e.uid)
-		if err != nil {
-			continue
-		}
+		data := files[e.uid]
 		switch e.kind {
-		case TypeRules:
-			patch, err := enhance.ParseSeq(data)
-			if err != nil {
-				logf(e.uid, enhance.LogEntry{Level: "exception", Message: err.Error()})
-				continue
-			}
-			if patch.Empty() {
-				continue
-			}
-			enhance.ApplySeq(cfg, "rules", patch)
 		case TypeMerge:
 			patch, err := yamlx.Parse(data)
 			if err != nil {
-				logf(e.uid, enhance.LogEntry{Level: "exception", Message: err.Error()})
-				continue
+				return nil, fmt.Errorf("parse extension %s: %w", e.uid, err)
 			}
 			if patch.Len() == 0 {
 				continue
 			}
-			enhance.Merge(cfg, patch)
+			if err := enhance.Merge(cfg, patch); err != nil {
+				return nil, fmt.Errorf("merge extension %s: %w", e.uid, err)
+			}
 		case TypeScript:
 			out, logs, err := enhance.RunScript(ctx, string(data), cfg, rt.ProfileName)
 			logf(e.uid, logs...)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("run extension %s: %w", e.uid, err)
 			}
 			cfg = out
 		}
@@ -157,9 +190,14 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 			owned.Enforce(cfg)
 		}
 	}
+	enhance.ApplyRuleSets(cfg, in.Base.RuleSets)
+	patch, err := enhance.ParseSeq(files[GlobalRules])
+	if err != nil {
+		return nil, fmt.Errorf("parse extension %s: %w", GlobalRules, err)
+	}
+	enhance.ApplySeq(cfg, "rules", patch)
 	enhance.EnsureLANBind(cfg)
 	enhance.ApplyLANAuth(cfg, in.Base.LANAuth)
-	enhance.DefaultGeoX(cfg, in.Base.GeoMirror)
 
 	// Take extensions into account without matching private mesh adapters
 	// injected below. Rebuild from the profile on every apply, including undo.
@@ -177,6 +215,7 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 		logf("dns", enhance.AvoidSystemDNS(cfg)...)
 	}
 	logf("cleanup", enhance.CleanupGroups(cfg)...)
+	logf("cleanup", enhance.GuardRuntimeWithDNS(cfg, applied)...)
 	rt.Display = enhance.Sort(cfg)
 	rt.Core = rt.Display.Clone()
 	if in.Base.Tun.Enable {

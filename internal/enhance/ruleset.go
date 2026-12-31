@@ -1,6 +1,7 @@
 package enhance
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -30,7 +31,15 @@ func ApplyRuleSets(cfg *yamlx.Map, sets []RuleSet) {
 	providers := cfg.EnsureMap("rule-providers")
 	var prepend []any
 	for _, s := range sets {
-		if !s.Enabled || !validID(s.ID) || !strings.HasPrefix(s.URL, "http") {
+		u, err := url.Parse(s.URL)
+		if !s.Enabled || !validID(s.ID) || err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		policy := s.Policy
+		if policy == "PROXY" {
+			policy = mainGroup(cfg)
+		}
+		if policy == "" || strings.ContainsAny(policy, ",\r\n") {
 			continue
 		}
 		key := "user-" + s.ID
@@ -45,13 +54,6 @@ func ApplyRuleSets(cfg *yamlx.Map, sets []RuleSet) {
 			pm.Set("format", s.Format)
 		}
 		providers.Set(key, pm)
-		policy := s.Policy
-		if policy == "PROXY" {
-			policy = mainGroup(cfg)
-		}
-		if policy == "" {
-			continue
-		}
 		prepend = append(prepend, "RULE-SET,"+key+","+policy)
 	}
 	if len(prepend) > 0 {

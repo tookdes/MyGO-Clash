@@ -59,6 +59,9 @@ func parseOpts(args []string) (opts, error) {
 		}
 		name := strings.TrimLeft(a, "-")
 		if k, v, ok := strings.Cut(name, "="); ok {
+			if (k == "yes" || k == "all" || k == "activate") && v != "true" {
+				return o, usageErr("omit --%s or pass --%s=true", k, k)
+			}
 			o.flags[k] = v
 			continue
 		}
@@ -219,7 +222,7 @@ var commands = []command{
 	{name: "set", args: "<path>=<value>...", summary: "change settings (values are JSON, else text)", method: "settings.patch",
 		build: func(o opts) (any, error) {
 			if len(o.pos) == 0 {
-				return nil, usageErr("give path=value, e.g. clash.allowLan=true")
+				return nil, usageErr("give path=value, e.g. theme=dark")
 			}
 			patch, err := patchOf(o.pos)
 			return map[string]any{"patch": patch}, err

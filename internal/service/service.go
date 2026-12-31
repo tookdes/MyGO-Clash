@@ -21,12 +21,14 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -77,6 +79,7 @@ type Status struct {
 	StartedAt   time.Time `json:"startedAt"`
 	CoreRunning bool      `json:"coreRunning"`
 	CorePID     int       `json:"corePid,omitempty"`
+	CoreID      string    `json:"coreId,omitempty"` // fingerprint of this launch, not the request nonce
 	CoreError   string    `json:"coreError,omitempty"`
 	Home        string    `json:"home"`
 }
@@ -84,6 +87,16 @@ type Status struct {
 // StartRequest starts the core.
 type StartRequest struct {
 	LogLevel string `json:"logLevel,omitempty"`
+	Nonce    string `json:"nonce,omitempty"`
+}
+
+// CoreID lets the caller recognize its launch without publishing a nonce
+// that another start request could copy from Status.
+func (r StartRequest) CoreID() string {
+	if r.Nonce == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(r.Nonce)))
 }
 
 // Client talks to the service.
@@ -158,6 +171,11 @@ func (c *Client) StartCore(ctx context.Context, req StartRequest) (Status, error
 // StopCore addresses the process returned by StartCore, not whichever
 // process happens to occupy the service when a delayed request arrives.
 func (c *Client) StopCore(ctx context.Context, pid int) error {
+	return c.StopCoreInstance(ctx, pid, "")
+}
+
+// StopCoreInstance also guards against PID reuse between Status and Stop.
+func (c *Client) StopCoreInstance(ctx context.Context, pid int, id string) error {
 	if pid <= 0 {
 		return errors.New("missing core PID")
 	}
@@ -166,10 +184,14 @@ func (c *Client) StopCore(ctx context.Context, pid int) error {
 	if err != nil {
 		return err
 	}
-	if !st.CoreRunning || st.CorePID != pid {
+	if !st.CoreRunning || st.CorePID != pid || (id != "" && st.CoreID != id) {
 		return nil
 	}
-	return c.do(ctx, http.MethodPost, fmt.Sprintf("%s?pid=%d", PathCoreStop, pid), nil, nil)
+	path := fmt.Sprintf("%s?pid=%d", PathCoreStop, pid)
+	if id != "" {
+		path += "&coreId=" + url.QueryEscape(id)
+	}
+	return c.do(ctx, http.MethodPost, path, nil, nil)
 }
 
 // ErrNotInstalled means no service was found. An unavailable IPC endpoint

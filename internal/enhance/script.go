@@ -34,6 +34,48 @@ const (
 // returned something other than a configuration.
 var ErrScript = errors.New("script failed")
 
+// Keep credentials and API endpoints outside the JS runtime. Restore from
+// the original map, never from the (potentially entirely new) return value.
+var privateScriptKeys = []string{
+	"secret", "external-controller", "external-controller-cors", "external-controller-pipe",
+	"external-controller-unix", "external-controller-tls", "external-controller-routing-mark",
+	"authentication", "skip-auth-prefixes", "tls",
+}
+
+// Capture intrinsics before running user code. Copy data properties only,
+// bounding depth and expansion before JSON.stringify can recurse or call
+// user-defined toJSON methods. Null prototypes isolate the copy from JS.
+const encodeScriptResult = `(() => {
+  const {keys, getPrototypeOf, getOwnPropertyDescriptor, create, setPrototypeOf} = Object;
+  const plain = Object.prototype, array = Array.isArray, stringify = JSON.stringify;
+  const finite = Number.isFinite;
+  return (value, budget) => {
+    function copy(v, depth) {
+      if (depth > 100 || --budget < 0) throw "configuration too deep or large";
+      if (v === null || typeof v === "boolean" || finite(v)) return v;
+      if (typeof v === "string") {
+        if ((budget -= v.length) < 0) throw "configuration too large";
+        return v;
+      }
+      if (typeof v !== "object") throw "expected JSON data";
+      const list = array(v), proto = getPrototypeOf(v);
+      if (!list && proto !== plain && proto !== null) throw "expected a plain object";
+      const result = list ? setPrototypeOf([], null) : create(null);
+      const names = keys(v);
+      if (list && (v.length > budget || v.length !== names.length)) throw "invalid or oversized array";
+      for (let i = 0; i < names.length; ++i) {
+        const key = names[i], d = getOwnPropertyDescriptor(v, key);
+        if (list && key !== ''+i) throw "invalid array index";
+        if (!d || d.get || d.set) throw "expected a data property";
+        if ((budget -= key.length) < 0) throw "configuration too large";
+        result[key] = copy(d.value, depth+1);
+      }
+      return result;
+    }
+    return stringify(copy(value, 0));
+  };
+})()`
+
 // RunScript calls the script's main(config, profileName) with a copy of the
 // configuration and returns the configuration it returned, along with what
 // it printed. A script that fails leaves the configuration as it was and
@@ -45,7 +87,12 @@ func RunScript(ctx context.Context, script string, cfg *yamlx.Map, profileName s
 	if strings.TrimSpace(script) == strings.TrimSpace(ScriptTemplate) || strings.TrimSpace(script) == "" {
 		return LowercaseKeys(cfg), nil, nil
 	}
-	in, err := json.Marshal(LowercaseKeys(cfg))
+	original := LowercaseKeys(cfg)
+	public := LowercaseKeys(original)
+	for _, key := range privateScriptKeys {
+		public.Delete(key)
+	}
+	in, err := json.Marshal(public)
 	if err != nil {
 		return cfg, nil, err
 	}
@@ -89,21 +136,26 @@ func RunScript(ctx context.Context, script string, cfg *yamlx.Map, profileName s
 		return cfg, logs, err
 	}
 
-	if _, err := vm.RunScript("script.js", script); err != nil {
-		return fail("%s", jsError(err))
-	}
-	mainFn, ok := goja.AssertFunction(vm.Get("main"))
-	if !ok {
-		return fail("the script defines no main function")
-	}
-	parsed, err := vm.RunString("JSON.parse")
+	encoder, err := vm.RunString(encodeScriptResult)
 	if err != nil {
 		return fail("%s", jsError(err))
 	}
-	parse, _ := goja.AssertFunction(parsed)
+	encode, _ := goja.AssertFunction(encoder)
+	parse, _ := goja.AssertFunction(vm.Get("JSON").ToObject(vm).Get("parse"))
 	arg, err := parse(goja.Undefined(), vm.ToValue(string(in)))
 	if err != nil {
 		return fail("%s", jsError(err))
+	}
+	if _, err := vm.RunScript("script.js", script); err != nil {
+		return fail("%s", jsError(err))
+	}
+	entry, err := vm.RunString("typeof main === 'function' ? main : undefined")
+	if err != nil {
+		return fail("%s", jsError(err))
+	}
+	mainFn, ok := goja.AssertFunction(entry)
+	if !ok {
+		return fail("the script defines no main function")
 	}
 	res, err := mainFn(goja.Undefined(), arg, vm.ToValue(profileName))
 	if err != nil {
@@ -112,15 +164,10 @@ func RunScript(ctx context.Context, script string, cfg *yamlx.Map, profileName s
 	if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
 		return fail("main should return the configuration")
 	}
-	if _, isObj := res.(*goja.Object); !isObj {
-		return fail("main should return an object")
+	if obj, ok := res.(*goja.Object); !ok || obj.ExportType() != vm.NewObject().ExportType() {
+		return fail("main should return a plain object")
 	}
-	stringified, err := vm.RunString("(v) => JSON.stringify(v)")
-	if err != nil {
-		return fail("%s", jsError(err))
-	}
-	stringify, _ := goja.AssertFunction(stringified)
-	out, err := stringify(goja.Undefined(), res)
+	out, err := encode(goja.Undefined(), res, vm.ToValue(maxScriptJSON))
 	if err != nil {
 		return fail("%s", jsError(err))
 	}
@@ -136,7 +183,15 @@ func RunScript(ctx context.Context, script string, cfg *yamlx.Map, profileName s
 	if !ok {
 		return fail("main should return an object")
 	}
-	return LowercaseKeys(result), logs, nil
+	result = LowercaseKeys(result)
+	for _, key := range privateScriptKeys {
+		if v, ok := original.Get(key); ok {
+			result.Set(key, yamlx.CloneValue(v))
+		} else {
+			result.Delete(key)
+		}
+	}
+	return result, logs, nil
 }
 
 func jsError(err error) string {
@@ -160,8 +215,8 @@ func formatJS(vm *goja.Runtime, v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) {
 		return "undefined"
 	}
-	if s, ok := v.Export().(string); ok {
-		return s
+	if s, ok := v.(goja.String); ok {
+		return s.String()
 	}
 	stringified, err := vm.RunString("(v) => JSON.stringify(v, null, 2)")
 	if err == nil {

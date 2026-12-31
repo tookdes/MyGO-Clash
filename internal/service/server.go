@@ -42,6 +42,7 @@ type server struct {
 	started time.Time
 
 	updating  sync.Mutex // one update at a time
+	staged    *[32]byte  // only this service's successfully verified executable
 	lifecycle sync.Mutex // serialize whole stop/start pairs, not just assignment of the PID
 
 	mu       sync.Mutex
@@ -49,6 +50,7 @@ type server struct {
 	coreIn   io.WriteCloser
 	coreKill func() error
 	coreDone chan struct{}
+	coreID   string
 	coreErr  string
 	tail     *logx.Tail
 	logFile  *logx.RotatingFile
@@ -57,12 +59,15 @@ type server struct {
 
 // Run serves the service until ctx ends.
 func Run(ctx context.Context, cfg Config) error {
+	if !slugRe.MatchString(cfg.Slug) || !validOwner(cfg.Owner) {
+		return errors.New("invalid service name or owner")
+	}
 	p := Layout(cfg.Slug)
-	for _, dir := range []string{p.Home, p.Logs, filepath.Dir(p.CoreSocket)} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-		_ = os.Chmod(dir, 0o700)
+	if p.Bin == "" {
+		return errors.New("cannot resolve service folders")
+	}
+	if err := prepareDirs(p); err != nil {
+		return err
 	}
 	cleanUpdate(p)
 	s := &server{
@@ -112,6 +117,7 @@ func (s *server) serve(ctx context.Context, ln net.Listener, handler http.Handle
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    32 << 10,
 		IdleTimeout:       60 * time.Second,
 		ConnContext:       connContext,
 	}
@@ -154,6 +160,7 @@ func (s *server) status() Status {
 		default:
 			st.CoreRunning = true
 			st.CorePID = s.core.Process.Pid
+			st.CoreID = s.coreID
 		}
 	}
 	return st
@@ -179,13 +186,14 @@ func (s *server) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 	// A missing parameter is the old client's unconditional stop. When
 	// present the PID check and stop must be atomic with respect to Start.
-	if q := r.URL.Query(); q.Has("pid") {
+	if q := r.URL.Query(); q.Has("pid") || q.Has("coreId") {
 		pid, err := strconv.Atoi(q.Get("pid"))
 		if err != nil || pid <= 0 {
 			writeError(w, http.StatusBadRequest, errors.New("invalid core PID"))
 			return
 		}
-		if s.status().CorePID != pid {
+		st := s.status()
+		if st.CorePID != pid || (q.Has("coreId") && (st.CoreID == "" || st.CoreID != q.Get("coreId"))) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -248,12 +256,20 @@ func (s *server) handleUpdateStage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.updating.Unlock()
+	s.staged = nil
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Minute))
 	q := r.URL.Query()
 	if err := stage(r.Context(), s.paths, q.Get("version"), q.Get("signature"), r.Body); err != nil {
 		log.Printf("update: %v", err)
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	digest, err := stagedDigest(s.paths)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.staged = &digest
 	log.Printf("update: version %s staged", q.Get("version"))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -268,6 +284,11 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
+	if sum, err := stagedDigest(s.paths); err != nil || s.staged == nil || *s.staged != sum {
+		s.updating.Unlock()
+		writeError(w, http.StatusConflict, errors.New("no matching verified update; stage it again"))
+		return
+	}
 	if err := s.stopCoreLocked(); err != nil {
 		s.updating.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
@@ -314,7 +335,7 @@ func (s *server) startCore(req StartRequest) error {
 	if err != nil {
 		return err
 	}
-	out := io.MultiWriter(s.logFile, s.tail)
+	out := s.tail.ProcessOutput(s.logFile)
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
 		return err
@@ -322,6 +343,7 @@ func (s *server) startCore(req StartRequest) error {
 	done := make(chan struct{})
 	s.mu.Lock()
 	s.coreKill = cmd.Process.Kill
+	s.coreID = req.CoreID()
 	s.core, s.coreIn, s.coreDone, s.coreErr = cmd, stdin, done, ""
 	s.mu.Unlock()
 	go func() {
@@ -376,7 +398,7 @@ func (s *server) stopCoreLocked() error {
 		}
 	}
 	s.mu.Lock()
-	s.core, s.coreKill, s.coreDone = nil, nil, nil
+	s.core, s.coreKill, s.coreDone, s.coreID = nil, nil, nil, ""
 	s.mu.Unlock()
 	return nil
 }
@@ -403,12 +425,4 @@ type Peer struct {
 func peerOf(ctx context.Context) Peer {
 	p, _ := ctx.Value(peerKey{}).(Peer)
 	return p
-}
-
-func atoi(s string) int {
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return -2
-	}
-	return n
 }

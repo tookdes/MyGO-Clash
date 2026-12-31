@@ -68,6 +68,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 !insertmacro un.GetParameters
 !insertmacro un.GetOptions
+!insertmacro un.GetParent
 
 Var /GLOBAL OldVer        ; the installed version, "" when unknown
 Var /GLOBAL HasOld        ; 1 when an install was found
@@ -142,6 +143,131 @@ Page custom PageCloseApp
 
 !include "strings.nsh"
 !include "${WORKDIR}\schemes.nsh"
+!include "${WORKDIR}\limits.nsh"
+
+; Check parents before children. Only FILE/PATH_NOT_FOUND means absent;
+; access errors, reparse points (including dangling links), type conflicts
+; and existing files not owned by this install all fail closed.
+!macro CheckEntry path kind owned
+  StrCpy $7 "${path}"
+  System::Call 'kernel32::GetFileAttributesW(w r7) i .r8 ?e'
+  Pop $9
+  ${If} $8 = -1
+    ${If} $9 != 2
+    ${AndIf} $9 != 3
+      Goto unsafe
+    ${EndIf}
+  ${Else}
+    IntOp $8 $8 & 0x410
+    ${If} $8 != ${kind}
+    ${OrIf} ${owned} != 1
+      Goto unsafe
+    ${EndIf}
+    !if ${kind} = 0
+      ; Replacing a hard-linked file in place would also modify its peers.
+      ; FILE_STANDARD_INFO: two LARGE_INTEGERs, then NumberOfLinks.
+      System::Call 'kernel32::CreateFileW(w r7, i 0, i 7, p 0, i 3, i 0x200000, p 0) p .r8'
+      StrCmp $8 -1 unsafe
+      System::Alloc 24
+      Pop $9
+      System::Call 'kernel32::GetFileInformationByHandleEx(p r8, i 1, p r9, i 24) i .r7'
+      System::Call 'kernel32::CloseHandle(p r8)'
+      ${If} $7 != 0
+        System::Call '*$9(l, l, i .r7)'
+      ${EndIf}
+      System::Free $9
+      StrCmp $7 1 0 unsafe
+    !endif
+  ${EndIf}
+!macroend
+
+; The previous packaged layout had no per-file registry keys. Only the
+; literal two entries emitted by that builder qualify; never use text from
+; the old inventory as a file name. $6 contains this file's ownership flag.
+!macro CheckLegacyIcon
+  ${If} $HasOld = 1
+  ${AndIf} $6 != 1
+    ClearErrors
+    FileOpen $4 "$INSTDIR\.mygo-files" r
+    ${IfNot} ${Errors}
+      FileRead $4 $2
+      FileRead $4 $3
+      StrCpy $5 ""
+      FileRead $4 $5
+      FileClose $4
+      ${If} $2 == "${MAIN_EXE}$\n"
+      ${AndIf} $3 == "icon.png$\n"
+      ${AndIf} $5 == ""
+        StrCpy $6 1
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+!macroend
+
+; Leave registration and optional user data intact on removal failure.
+!macro RemoveFile path
+  ClearErrors
+  Delete "${path}"
+  ${If} ${Errors}
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+!macroend
+
+!macro ValidateFunctions un
+Function ${un}ValidateTarget
+  ; No device/UNC paths, relative segments, wildcard deletes or truncated
+  ; destinations. Check every existing ancestor, including the install root.
+  StrLen $0 $INSTDIR
+  IntCmp $0 3 unsafe unsafe 0
+  IntOp $0 $0 + ${PAYLOAD_SUFFIX}
+  IntCmp $0 260 unsafe 0 unsafe
+  StrCpy $0 $INSTDIR 1 -1
+  StrCmp $0 "\" unsafe
+  StrCpy $0 $INSTDIR 2 1
+  StrCmp $0 ":\" 0 unsafe
+  StrCpy $1 $INSTDIR
+  System::Call 'kernel32::GetFullPathNameW(w r1, i 260, w .r2, p 0) i .r3'
+  StrCmp $3 0 unsafe
+  StrCmp $1 $2 0 unsafe
+  StrCpy $0 3
+  next_char:
+    StrCpy $1 $INSTDIR 1 $0
+    StrCmp $1 "" checked_root
+    StrCmp $1 "*" unsafe
+    StrCmp $1 "?" unsafe
+    StrCmp $1 ":" unsafe
+    IntOp $0 $0 + 1
+    StrCpy $2 $INSTDIR 1 $0
+    ${If} $2 == "\"
+    ${OrIf} $2 == ""
+      StrCmp $1 "." unsafe
+      StrCmp $1 " " unsafe
+    ${EndIf}
+    ${If} $2 == "\"
+      StrCpy $1 $INSTDIR $0
+      !insertmacro CheckEntry $1 16 1
+    ${EndIf}
+    Goto next_char
+  checked_root:
+  !insertmacro CheckEntry $INSTDIR 16 1
+  ${If} $HasOld = 1
+    ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
+    StrCmp $0 $INSTDIR 0 unsafe
+    ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"
+    StrCmp $0 '"$INSTDIR\Uninstall.exe"' 0 unsafe
+  ${EndIf}
+  !include "${WORKDIR}\checks.nsh"
+  Return
+  unsafe:
+    MessageBox MB_OK|MB_ICONSTOP "$(^CantWrite)$INSTDIR" /SD IDOK
+    SetErrorLevel 1
+    Quit
+FunctionEnd
+!macroend
+!insertmacro ValidateFunctions ""
+!insertmacro ValidateFunctions "un."
 
 ; ---------------------------------------------------------------------------
 ; Closing the app. The app and its core are the same executable, and nothing
@@ -331,7 +457,7 @@ Function PageReinstallLeave
 
   ${If} $CmpResult = 0
     ${If} $ReinstChoice = 2
-      Call RunExistingUninstaller
+      Call RunBundledUninstaller
     ${EndIf}
   ${ElseIf} $ReinstChoice = 2
     StrCpy $CleanInstall 1
@@ -340,30 +466,32 @@ Function PageReinstallLeave
   ${EndIf}
 FunctionEnd
 
-; Same version, "uninstall" chosen: run the uninstaller of the install,
-; which asks about the data and the service itself, and leave Setup, unless
-; the user cancelled it. _?= keeps it from copying itself, so that this
-; waits for it.
-Function RunExistingUninstaller
-  ${IfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "$(UninstallFailed)"
+; Legacy uninstallers recursively removed the entire installation folder.
+; Run only our embedded copy, with the existing location and normal prompts.
+Function RunBundledUninstaller
+  Call ValidateTarget
+  InitPluginsDir
+  ClearErrors
+  WriteUninstaller "$PLUGINSDIR\Uninstall.exe"
+  IfErrors failed
+  HideWindow
+  ExecWait '"$PLUGINSDIR\Uninstall.exe" _?=$INSTDIR' $0
+  BringToFront
+  IfErrors failed
+  ${If} $0 != 0
+  ${OrIf} ${FileExists} "$INSTDIR\${MAIN_EXE}"
     Abort
   ${EndIf}
-  HideWindow
-  ClearErrors
-  ExecWait '"$INSTDIR\Uninstall.exe" _?=$INSTDIR' $0
-  BringToFront
-  ${If} ${FileExists} "$INSTDIR\${MAIN_EXE}"
-    Abort ; cancelled: back to the page
-  ${EndIf}
-  Delete "$INSTDIR\Uninstall.exe"
-  RMDir "$INSTDIR"
   Quit
+  failed:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(UninstallFailed)"
+    Abort
 FunctionEnd
 
 ; The app must be closed before the files change; a page of no content that
 ; asks it to be, when the user is there to ask.
 Function PageCloseApp
+  Call ValidateTarget
   Call EnsureAppClosed
   Abort
 FunctionEnd
@@ -381,19 +509,23 @@ FunctionEnd
 
 Section "Install"
   ; Silent installs, and anything that got here without the page.
+  Call ValidateTarget
   Call EnsureAppClosed
+  Call ValidateTarget
 
   ${If} $CleanInstall = 1
-  ${AndIf} ${FileExists} "$INSTDIR\${MAIN_EXE}"
-    ; Nothing but the program lives here; the settings are elsewhere. The
-    ; current directory must be elsewhere too, for the folder to go.
+  ${AndIf} $HasOld = 1
     SetOutPath "$TEMP"
-    RMDir /r "$INSTDIR"
+    !include "${WORKDIR}\remove.nsh"
   ${EndIf}
 
-  SetOutPath "$INSTDIR"
+  ClearErrors
   !include "${WORKDIR}\files.nsh"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors 0 +2
+    Abort
+  DeleteRegKey HKCU "${UNINSTKEY}\Payload"
+  !include "${WORKDIR}\record.nsh"
 
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${MAIN_EXE}"
 
@@ -543,7 +675,60 @@ Function un.RemoveService
   rs_done:
 FunctionEnd
 
+; Only the two opt-in data roots may be walked. Never descend into a
+; junction, an inaccessible directory or a custom install nested in them.
+; $0 = current path. Keep the parent's enumeration on the stack.
+Function un.RemoveDataRoot
+  ; An existing file with this name is not a data directory. Check the
+  ; ancestors too, so a redirected parent cannot bypass the tree checks.
+  StrCpy $4 $0
+  parent:
+    System::Call 'kernel32::GetFileAttributesW(w r4) i .r5'
+    IntOp $5 $5 & 0x410
+    StrCmp $5 16 0 done
+    ${un.GetParent} "$4" $4
+    StrLen $5 $4
+    IntCmp $5 3 walk walk parent
+  walk:
+    Call un.RemoveDataTree
+  done:
+FunctionEnd
+
+Function un.RemoveDataTree
+  StrLen $1 $0
+  IntCmp $1 258 done 0 done
+  StrCmp $0 $INSTDIR done
+  StrCmp $0 $R0 done
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  IntOp $1 $1 & 0x410
+  StrCmp $1 0 DeleteFile
+  StrCmp $1 16 0 done
+  FindFirst $2 $3 "$0\*"
+  loop:
+    StrCmp $3 "" close
+    StrCmp $3 "." next
+    StrCmp $3 ".." next
+    Push $0
+    Push $2
+    StrCpy $0 "$0\$3"
+    Call un.RemoveDataTree
+    Pop $2
+    Pop $0
+    next:
+    FindNext $2 $3
+    Goto loop
+  close:
+    FindClose $2
+    RMDir "$0"
+    Return
+  DeleteFile:
+    Delete "$0"
+  done:
+FunctionEnd
+
 Section "Uninstall"
+  StrCpy $HasOld 1
+  Call un.ValidateTarget
   Call un.EnsureAppClosed
   ; Restore only values still owned by this user, even when the GUI had
   ; crashed. Never erase an unresolved recovery record or its DPAPI key.
@@ -559,6 +744,17 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
   Call un.RemoveService
+  Call un.ValidateTarget
+
+  StrCpy $R0 $INSTDIR
+  System::Call 'kernel32::GetLongPathNameW(w R0, w .R0, i 260) i .r1'
+  ${If} $1 = 0
+  ${OrIf} $1 >= 260
+    StrCpy $DeleteData 0
+  ${EndIf}
+  SetOutPath "$TEMP"
+  !include "${WORKDIR}\remove.nsh"
+  RMDir "$INSTDIR"
 
   Push "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
   Call un.DeleteShortcut
@@ -575,24 +771,10 @@ Section "Uninstall"
   DeleteRegKey /ifempty HKCU "${APPKEY}"
 
   ${If} $DeleteData = 1
-    ; Settings, profiles and secrets in the roaming data folder, the cache
-    ; and the web view's files next to it. The program's folder is another.
-    ${If} "$APPDATA\${PRODUCT_NAME}" != $INSTDIR
-      RMDir /r "$APPDATA\${PRODUCT_NAME}"
-    ${EndIf}
-    ${If} "$LOCALAPPDATA\${PRODUCT_NAME}" != $INSTDIR
-      RMDir /r "$LOCALAPPDATA\${PRODUCT_NAME}"
-    ${EndIf}
-  ${EndIf}
-
-  ; Last, so that the app's folder is gone once the uninstall is done: the
-  ; uninstaller runs from a copy of itself that nothing waits for.
-  SetOutPath "$TEMP"
-  ${If} ${FileExists} "$INSTDIR\${MAIN_EXE}"
-    RMDir /r "$INSTDIR"
-  ${Else}
-    ; Not our folder, or half an install: take only what we put there.
-    Delete "$INSTDIR\Uninstall.exe"
-    RMDir "$INSTDIR"
+    ; Unlike RMDir /r, skip links even inside an explicitly selected tree.
+    StrCpy $0 "$APPDATA\${PRODUCT_NAME}"
+    Call un.RemoveDataRoot
+    StrCpy $0 "$LOCALAPPDATA\${PRODUCT_NAME}"
+    Call un.RemoveDataRoot
   ${EndIf}
 SectionEnd

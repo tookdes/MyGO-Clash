@@ -28,19 +28,26 @@ type Proxy struct {
 	// PAC is the URL of a proxy auto-configuration script, used instead of
 	// Host and Port when set.
 	PAC string `json:"pac,omitempty"`
+	// WinINet may also have a per-protocol map or auto-detection active.
+	// Neither can be represented by the single endpoint shown in the UI.
+	competing bool
 }
 
 // Server returns host:port.
 func (p Proxy) Server() string { return net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) }
 
-// Matches reports whether the system's setting is p, as far as the
-// system can tell.
+// Matches compares active endpoints, not bypass lists. A bypass-only edit
+// is not permission for the guard to overwrite independent OS settings;
+// some backends cannot even read back the list.
 func (p Proxy) Matches(sys Proxy) bool {
 	if p.Enabled != sys.Enabled {
 		return false
 	}
 	if !p.Enabled {
 		return true
+	}
+	if sys.competing {
+		return false
 	}
 	if p.PAC != "" {
 		return sys.PAC == p.PAC && sys.Host == "" && sys.Port == 0
@@ -234,10 +241,10 @@ func Get() (Proxy, error) { return get() }
 type Guard struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
-	// OnFix is called after the guard set the proxy again; OnFail when it
-	// gave up after failing repeatedly.
-	OnFix  func()
-	OnFail func(error)
+	// OnFail fires once per streak of five or more failed checks.
+	// OnRepair receives the previous OS setting after a successful repair.
+	OnRepair func(Proxy)
+	OnFail   func(error)
 }
 
 // Watch starts guarding want every interval; it replaces a previous watch.
@@ -247,6 +254,10 @@ func (g *Guard) Watch(want Proxy, interval time.Duration) {
 
 // WatchWith keeps automatic repairs on the same backup path as user actions.
 func (g *Guard) WatchWith(want Proxy, interval time.Duration, write func(Proxy) error) {
+	g.watchWith(want, interval, Get, write, watchProxyChanges)
+}
+
+func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy, error), write func(Proxy) error, listen func(context.Context) <-chan struct{}) {
 	if interval <= 0 {
 		g.Stop()
 		return
@@ -257,52 +268,84 @@ func (g *Guard) WatchWith(want Proxy, interval time.Duration, write func(Proxy) 
 		g.cancel()
 	}
 	g.cancel = cancel
-	onFail, onFix := g.OnFail, g.OnFix
+	onFail, onRepair := g.OnFail, g.OnRepair
 	g.mu.Unlock()
 	go func() {
-		t := time.NewTicker(interval)
+		t := time.NewTimer(interval)
 		defer t.Stop()
+		const warnAfter = 5
+		delay, ceiling := interval, max(interval, time.Minute)
 		failures := 0
+		var changes <-chan struct{}
+		if listen != nil {
+			changes = listen(ctx)
+		}
+		pending := false
+		var notBefore time.Time
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-changes:
+				// Coalesce a multi-value OS edit without letting a flood of
+				// notifications postpone the check or defeat failure backoff.
+				if !pending && failures == 0 {
+					pending = true
+					t.Reset(max(250*time.Millisecond, time.Until(notBefore)))
+				}
+				continue
 			case <-t.C:
+				pending = false
 			}
-			changed, err := g.reconcile(ctx, want, Get, write)
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil {
-				if failures++; failures >= 5 {
-					if onFail != nil {
-						onFail(err)
-					}
-					return
-				}
+			previous, changed, err := g.reconcile(ctx, want, read, write)
+			if ctx.Err() != nil {
+				return
+			}
+			if err == context.Canceled {
+				// The watch is still live, but a concurrent switch or observation
+				// prevented the write. Re-read soon, even with a long poll interval.
+				t.Reset(min(time.Second, interval))
 				continue
 			}
-			failures = 0
-			if changed && onFix != nil {
-				onFix()
+			if err != nil {
+				failures++
+				if failures == warnAfter && onFail != nil {
+					onFail(err)
+				}
+				if failures >= warnAfter && delay < ceiling {
+					delay = min(2*delay, ceiling)
+				}
+			} else {
+				failures, delay = 0, interval
+				if changed {
+					// A competing proxy can respond to our write immediately.
+					notBefore = time.Now().Add(min(time.Second, interval))
+					if onRepair != nil {
+						onRepair(previous)
+					}
+				}
 			}
+			t.Reset(delay)
 		}
 	}()
 }
 
 // Stop can cancel a slow read, but waits for a write already in progress.
-func (g *Guard) reconcile(ctx context.Context, want Proxy, read func() (Proxy, error), write func(Proxy) error) (bool, error) {
+func (g *Guard) reconcile(ctx context.Context, want Proxy, read func() (Proxy, error), write func(Proxy) error) (Proxy, bool, error) {
 	cur, err := read()
 	if err != nil || want.Matches(cur) {
-		return false, err
+		return cur, false, err
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return cur, false, ctx.Err()
 	}
 	err = write(want)
-	return err == nil, err
+	return cur, err == nil, err
 }
 
 // Stop stops guarding.

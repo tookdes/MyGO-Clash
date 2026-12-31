@@ -51,10 +51,7 @@ func (s Sidecar) Start(ctx context.Context, boot coreapi.Bootstrap) (Process, er
 		return nil, err
 	}
 	tail := logx.NewTail(20)
-	out := io.Writer(tail)
-	if s.Log != nil {
-		out = io.MultiWriter(s.Log, tail)
-	}
+	out := tail.ProcessOutput(s.Log)
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start the core: %w", err)

@@ -56,14 +56,18 @@ func TestStopOnlyOwnedCore(t *testing.T) {
 		code  int
 		stops bool
 	}{
+		{"?pid=42&coreId=old", 204, false}, {"?pid=42&coreId=current", 204, true}, {"?coreId=current", 400, false},
 		{"?pid=41", 204, false}, {"?pid=bad", 400, false}, {"?pid=0", 400, false}, {"?pid=42", 204, true}, {"", 204, true},
 	} {
-		s := &server{core: &exec.Cmd{Process: &os.Process{Pid: 42}}, coreDone: make(chan struct{})}
+		s := &server{core: &exec.Cmd{Process: &os.Process{Pid: 42}}, coreDone: make(chan struct{}), coreID: "current"}
+		if s.status().CoreID != "current" {
+			t.Fatal("missing launch identity")
+		}
 		s.coreIn = fakeCorePipe{s.coreDone}
 		r := httptest.NewRequest(http.MethodPost, PathCoreStop+tc.query, nil)
 		w := httptest.NewRecorder()
 		s.handleStop(w, r)
-		if w.Code != tc.code || (s.core == nil) != tc.stops {
+		if w.Code != tc.code || (s.core == nil) != tc.stops || (s.status().CoreID == "") != tc.stops {
 			t.Errorf("%s: status=%d stopped=%t", tc.query, w.Code, s.core == nil)
 		}
 	}

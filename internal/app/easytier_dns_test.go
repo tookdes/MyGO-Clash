@@ -15,6 +15,28 @@ func dnsProfile(raw string) config.EasyTier {
 	return config.EasyTier{Mode: "external", Active: "a", Profiles: []config.EasyTierProfile{{ID: "a", ConfigTOML: raw}}}
 }
 
+func TestMeshPeerBootstrapSkipsPrivateNames(t *testing.T) {
+	e := dnsProfile(`[[peer]]
+uri = 'tcp://secret.ET.NET.:1234'
+[[peer]]
+uri = 'tcp://secret.lab.ts.net:1234'
+[[peer]]
+uri = 'tcp://public.invalid:1234'`)
+	e.MagicDNS = true
+	var calls atomic.Int32
+	m := &easyTierManager{}
+	m.dns.lookup = func(_ context.Context, h string) []netip.Addr {
+		if h != "public.invalid" {
+			t.Errorf("private query: %s", h)
+		}
+		calls.Add(1)
+		return nil
+	}
+	if got := m.routesWithDNS(e, t.Context()); got == nil || len(got.PeerHosts) != 3 || calls.Load() != 1 {
+		t.Fatalf("routes=%v lookups=%d", got, calls.Load())
+	}
+}
+
 func TestPeerDNSIndependentRecoveryAndExpiration(t *testing.T) {
 	e := dnsProfile(`[[peer]]
 uri = 'tcp://A.invalid.:1234'

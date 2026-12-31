@@ -31,12 +31,14 @@ import (
 type controlServer struct {
 	mu     sync.Mutex
 	srv    *http.Server
+	cancel context.CancelFunc
 	sock   string
 	tokenF string
 	token  string
 }
 
 var control controlServer
+var controlSlots = make(chan struct{}, 8)
 
 // applyControl serves the control socket, or stops it, as the settings
 // say.
@@ -48,14 +50,20 @@ func (a *App) applyControl(st config.Settings) {
 	} else {
 		// Apart: the call that turned it off may be one of the socket's,
 		// which the shutdown would wait for.
-		go control.stop()
+		go func() {
+			control.mu.Lock()
+			defer control.mu.Unlock()
+			if !a.settings.Get().Agent.Enabled {
+				control.stopLocked()
+			}
+		}()
 	}
 }
 
 func (cs *controlServer) start(a *App) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if cs.srv != nil {
+	if cs.srv != nil || !a.settings.Get().Agent.Enabled || a.stopping() {
 		return nil
 	}
 	sock, err := paths.ControlSocket(a.dirs.Data, a.slug)
@@ -82,7 +90,14 @@ func (cs *controlServer) start(a *App) error {
 	mux.HandleFunc("POST "+agent.CallPath, func(w http.ResponseWriter, r *http.Request) {
 		a.serveControl(w, r, token)
 	})
-	cs.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	life, cancel := context.WithCancel(a.ctx)
+	cs.cancel = cancel
+	cs.srv = &http.Server{
+		BaseContext: func(net.Listener) context.Context { return life },
+		Handler:     mux, MaxHeaderBytes: 16 << 10,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		IdleTimeout: 30 * time.Second, WriteTimeout: 4 * time.Minute,
+	}
 	cs.sock, cs.tokenF, cs.token = sock, tokenF, token
 	srv := cs.srv
 	go func() {
@@ -97,9 +112,14 @@ func (cs *controlServer) start(a *App) error {
 func (cs *controlServer) stop() {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	cs.stopLocked()
+}
+
+func (cs *controlServer) stopLocked() {
 	if cs.srv == nil {
 		return
 	}
+	cs.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = cs.srv.Shutdown(ctx)
@@ -115,18 +135,35 @@ func (a *App) serveControl(w http.ResponseWriter, r *http.Request, token string)
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(resp)
 	}
+	if a.settings != nil && !a.settings.Get().Agent.Enabled {
+		reply(http.StatusForbidden, agent.Response{Error: "agent control is disabled"})
+		return
+	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get(agent.TokenHeader)), []byte(token)) != 1 {
 		reply(http.StatusUnauthorized, agent.Response{Error: "bad control token"})
 		return
 	}
+	select {
+	case controlSlots <- struct{}{}:
+		defer func() { <-controlSlots }()
+	default:
+		reply(http.StatusTooManyRequests, agent.Response{Error: "too many concurrent calls"})
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, agent.MaxRequestBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		reply(http.StatusRequestEntityTooLarge, agent.Response{Error: "control request too large"})
+		return
+	}
 	var req agent.Request
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		reply(http.StatusBadRequest, agent.Response{Error: "bad request: " + err.Error()})
+	if err != nil || !json.Valid(body) || decodeControl(body, &req) != nil {
+		reply(http.StatusBadRequest, agent.Response{Error: "bad request"})
 		return
 	}
 	h, ok := controlHandlers[req.Method]
 	if !ok {
-		reply(http.StatusNotFound, agent.Response{Error: "no method " + req.Method})
+		reply(http.StatusNotFound, agent.Response{Error: "unknown method"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(from(r.Context(), "agent"), 3*time.Minute)
@@ -145,20 +182,24 @@ func (a *App) serveControl(w http.ResponseWriter, r *http.Request, token string)
 		return
 	}
 	result, err := json.Marshal(v)
-	if err != nil {
-		reply(http.StatusInternalServerError, agent.Response{Error: err.Error()})
+	if err != nil || len(result) > agent.MaxResponseBytes-64 {
+		reply(http.StatusInternalServerError, agent.Response{Error: "invalid or oversized result"})
 		return
 	}
 	log.Printf("agent: %s", req.Method)
 	reply(http.StatusOK, agent.Response{Result: result})
 }
 
+func decodeControl(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
 // decodeArgs decodes the arguments of a call, refusing unknown ones.
 func decodeArgs[T any](raw json.RawMessage) (T, error) {
 	var v T
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&v); err != nil {
+	if err := decodeControl(raw, &v); err != nil {
 		return v, fmt.Errorf("arguments: %w", err)
 	}
 	return v, nil

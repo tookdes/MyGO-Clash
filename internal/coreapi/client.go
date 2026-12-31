@@ -135,7 +135,13 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	// A large providers/proxies response is legitimate, but a broken core
+	// must not be able to stream an unbounded JSON value into the GUI.
+	const maxReply = 64 << 20
+	if resp.ContentLength > maxReply {
+		return errors.New("core response too large")
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxReply)).Decode(out)
 }
 
 func readError(resp *http.Response) error {
@@ -198,11 +204,33 @@ func (c *Client) streamLines(ctx context.Context, path string, query url.Values,
 
 // ---- Routes of the core ----
 
+// ApplyStatus asks for the result of one request, never the previous
+// successful result of an unrelated apply. Legacy cores omit Receipt.
+func (c *Client) ApplyStatus(ctx context.Context, id string) (Health, error) {
+	var h Health
+	err := c.do(ctx, http.MethodGet, PathHealth, url.Values{"apply": {id}}, nil, &h)
+	return h, err
+}
+
 // Health returns the core's health.
 func (c *Client) Health(ctx context.Context) (Health, error) {
 	var h Health
 	err := c.do(ctx, http.MethodGet, PathHealth, nil, nil, &h)
 	return h, err
+}
+
+// ReopenTun refreshes an existing listener without suspending the mixed
+// proxy or reloading providers. A different apply invalidates the request.
+func (c *Client) ReopenTun(ctx context.Context, rev RuleRevision) (ApplyResponse, error) {
+	var res ApplyResponse
+	err := c.do(ctx, http.MethodPost, PathReopenTun, nil, rev, &res)
+	return res, err
+}
+
+// RepairMixed asks the core to check its own existing listener. The app
+// cannot specify a bind address or port through this operation.
+func (c *Client) RepairMixed(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, PathRepairMixed, nil, id, nil)
 }
 
 // Apply replaces the running configuration.

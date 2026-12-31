@@ -80,15 +80,18 @@ type Profile struct {
 
 // Version describes a content of a profile.
 type Version struct {
-	Updated int64 `json:"updated"`
-	Size    int   `json:"size"`
-	Proxies int   `json:"proxies"`
-	Groups  int   `json:"groups"`
+	Updated   int64 `json:"updated"`
+	Size      int   `json:"size"`
+	Proxies   int   `json:"proxies"`
+	Groups    int   `json:"groups"`
+	Converted bool  `json:"converted,omitempty"`
+	Skipped   int   `json:"skipped,omitempty"`
 }
 
 // DefaultInterval is how often a subscription updates when neither its
 // option nor its provider says, in minutes.
 const DefaultInterval = 24 * 60
+const maxInterval = 365 * DefaultInterval
 
 // Interval is how often a remote profile updates, in minutes: its option,
 // else its provider's suggestion, else a day; 0 for never.
@@ -97,8 +100,8 @@ func (p Profile) Interval() int {
 	case p.Option.NoAutoUpdate || p.Option.UpdateInterval < 0:
 		return 0
 	case p.Option.UpdateInterval > 0:
-		return p.Option.UpdateInterval
-	case p.Suggested > 0:
+		return min(p.Option.UpdateInterval, maxInterval)
+	case p.Suggested > 0 && p.Suggested <= maxInterval:
 		return p.Suggested
 	}
 	return DefaultInterval

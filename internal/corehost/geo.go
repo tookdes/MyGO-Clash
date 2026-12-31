@@ -19,6 +19,7 @@ import (
 	geo "github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/mmdb"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/listener/inner"
 	"github.com/metacubex/mihomo/log"
 	"github.com/oschwald/maxminddb-golang"
 
@@ -216,7 +217,7 @@ func (g *geoStore) prepare(ctx context.Context, mode, raw string) (geoPlan, erro
 			return p, fmt.Errorf("geo [%s] %s %s: %w", mode, f.key, path, err)
 		}
 	}
-	return p, nil
+	return p, ctx.Err()
 }
 
 func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string, required bool) error {
@@ -234,7 +235,7 @@ func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string
 	if f.key == "asn" {
 		alias := filepath.Join(filepath.Dir(path), f.name)
 		if r, openErr := os.Open(alias); openErr == nil {
-			placeErr := place(path, r, f.key)
+			placeErr := place(ctx, path, r, f.key)
 			_ = r.Close()
 			if placeErr == nil {
 				log.Infoln("[Geo] %s from %s", path, alias)
@@ -244,7 +245,7 @@ func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string
 		}
 	}
 	if b, ok := geodata.Read(f.name); ok {
-		if e := place(path, bytes.NewReader(b), f.key); e == nil {
+		if e := place(ctx, path, bytes.NewReader(b), f.key); e == nil {
 			log.Infoln("[Geo] %s from the app", path)
 			return nil
 		} else if !errors.Is(e, geocheck.Invalid) {
@@ -257,34 +258,55 @@ func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string
 		}
 		return err
 	}
-	if e := fetchGeo(ctx, f, path, preferred); e != nil {
+	if e := fetchGeo(ctx, f, path, preferred, false); e != nil {
 		return errors.Join(err, e)
 	}
 	return nil
 }
 
-func fetchGeo(ctx context.Context, f geoFile, path, preferred string) error {
+// A local, custom database is not interchangeable with a public mirror.
+func geoSources(f geoFile, preferred string) ([]string, bool) {
 	var sources []string
 	if preferred != "" {
 		sources = append(sources, preferred)
+		if !slices.ContainsFunc(geoMirrors, func(base string) bool { return preferred == base+f.name }) {
+			return sources, true
+		}
 	}
 	for _, mirror := range geoMirrors {
 		if u := mirror + f.name; !slices.Contains(sources, u) {
 			sources = append(sources, u)
 		}
 	}
+	return sources, false
+}
+
+func fetchGeo(ctx context.Context, f geoFile, path, preferred string, running bool) error {
+	sources, custom := geoSources(f, preferred)
 	var errs []error
 	for _, raw := range sources {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
 		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 			errs = append(errs, errors.New("invalid geo source URL"))
 			continue
 		}
 		one, cancel := context.WithTimeout(ctx, 14*time.Second)
-		err = download(one, raw, path, f.key)
+		// Only committed updates can rely on the tunnel. Use its in-memory
+		// inbound, never an unauthenticated loopback port. Limit fallback
+		// to public assets and share one deadline between the two routes.
+		if running && inner.GetTunnel() != nil {
+			via, stop := context.WithTimeout(one, 8*time.Second)
+			err = download(via, raw, path, f.key, true)
+			stop()
+			if err != nil && !custom && one.Err() == nil {
+				err = download(one, raw, path, f.key, false)
+			}
+		} else {
+			err = download(one, raw, path, f.key, false)
+		}
 		cancel()
 		if err == nil {
 			log.Infoln("[Geo] %s from %s", path, u.Hostname())
@@ -300,14 +322,30 @@ func fetchGeo(ctx context.Context, f geoFile, path, preferred string) error {
 	return errors.Join(errs...)
 }
 
-func download(ctx context.Context, raw, path, key string) error {
+func download(ctx context.Context, raw, path, key string, viaCore bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Transport: &http.Transport{
+	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 6 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 8 * time.Second, DisableKeepAlives: true,
+	}
+	if viaCore {
+		tunnel := inner.GetTunnel()
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return inner.HandleTcp(tunnel, addr, "")
+		}
+	}
+	client := &http.Client{Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 8 || req.URL.Scheme != "https" || req.URL.User != nil {
+			return errors.New("unsafe Geo redirect")
+		}
+		return nil
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -317,10 +355,13 @@ func download(ctx context.Context, raw, path, key string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return place(path, resp.Body, key)
+	return place(ctx, path, resp.Body, key)
 }
 
-func place(path string, r io.Reader, key string) error {
+func place(ctx context.Context, path string, r io.Reader, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".geo-*")
 	if err != nil {
 		return err
@@ -329,6 +370,9 @@ func place(path string, r io.Reader, key string) error {
 	n, err := io.Copy(tmp, io.LimitReader(r, geocheck.MaxBytes+1))
 	if err == nil && n > geocheck.MaxBytes {
 		err = fmt.Errorf("%w: too large", geocheck.Invalid)
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err == nil {
 		err = tmp.Sync()
@@ -340,6 +384,9 @@ func place(path string, r io.Reader, key string) error {
 		return err
 	}
 	if err := geocheck.Check(tmp.Name(), key); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err = os.Rename(tmp.Name(), path); err != nil {
@@ -371,6 +418,9 @@ func (g *geoStore) commit(plan geoPlan) {
 func (g *geoStore) update(ctx context.Context) error {
 	var errs []error
 	for _, f := range databases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		active := g.plan.need[f.key]
 		switch f.key {
 		case "asn":
@@ -387,11 +437,14 @@ func (g *geoStore) update(ctx context.Context) error {
 		}
 		path, err := databasePath(f)
 		if err == nil {
-			err = fetchGeo(ctx, f, path, g.plan.sources[f.key])
+			err = fetchGeo(ctx, f, path, g.plan.sources[f.key], true)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s %s: %w", f.key, path, err))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	g.next = time.Now().Add(g.plan.interval)
 	return errors.Join(errs...)
@@ -408,9 +461,11 @@ func (h *host) autoGeo(ctx context.Context) {
 			if !h.applyMu.TryLock() {
 				continue
 			}
-			if h.geo.plan.interval > 0 && !now.Before(h.geo.next) {
+			if ctx.Err() == nil && h.geo.plan.interval > 0 && !now.Before(h.geo.next) {
 				job, cancel := context.WithTimeout(ctx, 110*time.Second)
-				if err := h.geo.update(job); err != nil {
+				if err := h.geo.update(job); err != nil && ctx.Err() == nil {
+					// A job timeout must not turn the minute ticker into a retry loop.
+					h.geo.next = time.Now().Add(h.geo.plan.interval)
 					log.Warnln("[Geo] automatic update: %v", err)
 				}
 				cancel()

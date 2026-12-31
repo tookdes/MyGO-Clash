@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,16 +32,18 @@ func Main(args []string) error {
 		return fmt.Errorf("invalid name %q", *name)
 	}
 	cfg := Config{Slug: *name, Owner: *owner}
+	if args[0] == "run" || args[0] == "install" {
+		if cfg.Owner == "" {
+			return errors.New("--owner is required")
+		}
+		if !validOwner(cfg.Owner) {
+			return fmt.Errorf("invalid owner %q", cfg.Owner)
+		}
+	}
 	switch args[0] {
 	case "run":
-		if cfg.Owner == "" {
-			return errors.New("--owner is required")
-		}
 		return runService(cfg)
 	case "install":
-		if cfg.Owner == "" {
-			return errors.New("--owner is required")
-		}
 		return install(cfg)
 	case "uninstall":
 		return uninstall(cfg.Slug)
@@ -50,30 +53,102 @@ func Main(args []string) error {
 
 // copyExecutable copies the running executable to dst, where only the
 // administrator can write it.
+// Prepare the entire copy before requesting a stop. In particular, lack of
+// disk space must not remove a working service registration.
+func prepareExecutable(src, dst string) (string, error) {
+	name := filepath.Join(filepath.Dir(dst), ".install-"+rand.Text()+filepath.Ext(dst))
+	if err := copyExecutable(src, name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
 func copyExecutable(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	info, err := os.Lstat(src)
+	if err != nil {
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("unsafe executable %q", src)
 	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".new"
-	_ = os.Remove(tmp)
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	opened, err := in.Stat()
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("executable changed: %q", src)
+	}
+	return replaceFile(dst, in, 0o755)
+}
+
+func ensureDir(dir string, mode os.FileMode) error {
+	if err := os.MkdirAll(dir, mode); err != nil {
 		return err
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+	info, err := os.Lstat(dir)
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(dst) // Windows cannot rename over a file
-	return os.Rename(tmp, dst)
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe service directory %q", dir)
+	}
+	return nil
+}
+
+// Stage in the destination directory and never unlink a working installation
+// before its replacement is ready. Rename replaces the entry, not its target.
+func replaceFile(dst string, in io.Reader, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	if err := ensureDir(dir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !current.IsDir() || !os.SameFile(current, opened) {
+		return fmt.Errorf("service directory changed: %q", dir)
+	}
+	name := filepath.Base(dst)
+	if info, err := root.Lstat(name); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unsafe service file %q", dst)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp := ".service-" + rand.Text()
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(mode)
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return root.Rename(tmp, name)
 }

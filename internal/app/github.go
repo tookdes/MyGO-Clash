@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -21,17 +22,25 @@ const githubMirror = "https://gh-proxy.org/"
 // a mirror. Go's default would go directly only, ignoring the system proxy.
 type githubTransport struct {
 	a      *App
-	core   *http.Transport
-	direct *http.Transport
+	core   http.RoundTripper
+	direct http.RoundTripper
+}
+
+type githubEndpoint struct{}
+
+func githubProxy(req *http.Request) (*url.URL, error) {
+	addr, _ := req.Context().Value(githubEndpoint{}).(string)
+	if addr == "" {
+		return nil, errors.New("missing local GitHub proxy endpoint")
+	}
+	return &url.URL{Scheme: "http", Host: addr}, nil
 }
 
 func newGitHubTransport(a *App) *githubTransport {
 	return &githubTransport{
-		a: a,
-		core: quickTransport(func(*http.Request) (*url.URL, error) {
-			return &url.URL{Scheme: "http", Host: a.mixedAddr()}, nil
-		}),
-		direct: quickTransport(http.ProxyFromEnvironment),
+		a:      a,
+		core:   quickTransport(githubProxy),
+		direct: quickTransport(nil),
 	}
 }
 
@@ -55,18 +64,26 @@ func (t *githubTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !isGitHub(req.URL.Hostname()) || (req.Method != http.MethodGet && req.Method != http.MethodHead) {
 		return http.DefaultTransport.RoundTrip(req)
 	}
+	return t.roundTrip(req, t.a.mixedAddr())
+}
+
+func (t *githubTransport) roundTrip(req *http.Request, addr string) (*http.Response, error) {
+	// Bind this attempt to the verified endpoint at request creation. Never
+	// ask the app for a different address in the later Proxy callback.
+	public := req.URL.User == nil && req.Header.Get("Authorization") == "" && req.Header.Get("Cookie") == "" && req.Header.Get("Proxy-Authorization") == ""
 	type route struct {
 		name string
 		rt   http.RoundTripper
 		req  *http.Request
 	}
 	var routes []route
-	if t.a.mixedAddr() != "" {
-		routes = append(routes, route{"core", t.core, req})
+	if addr != "" {
+		via := req.WithContext(context.WithValue(req.Context(), githubEndpoint{}, addr))
+		routes = append(routes, route{"core", t.core, via})
 	}
 	routes = append(routes, route{"direct", t.direct, req})
 	// The mirror fetches downloads, not the API.
-	if req.URL.Hostname() != "api.github.com" {
+	if public && req.URL.RawQuery == "" && req.URL.Hostname() != "api.github.com" {
 		if u, err := url.Parse(githubMirror + req.URL.String()); err == nil {
 			r := req.Clone(req.Context())
 			r.URL, r.Host = u, ""
@@ -80,7 +97,10 @@ func (t *githubTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp, err := r.rt.RoundTrip(r.req)
 		if err == nil && resp.StatusCode < 500 {
-			return resp, nil
+			rateLimited := resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden && (resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""))
+			if !public || !rateLimited || r.name != "core" || req.URL.Hostname() != "api.github.com" {
+				return resp, nil
+			}
 		}
 		if err == nil {
 			resp.Body.Close()

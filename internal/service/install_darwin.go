@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -70,24 +71,29 @@ func install(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	_ = exec.Command("launchctl", "bootout", "system/"+p.Label).Run()
-	_ = os.Remove(legacyBin(p.Label))
-	if err := copyExecutable(exe, p.Bin); err != nil {
+	if err := prepareDirs(p); err != nil {
 		return err
 	}
+	candidate, err := prepareExecutable(exe, p.Bin)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(candidate)
 	// The copy's signature belongs to the app bundle (its Info.plist and
 	// resources): outside the bundle the system kills it on launch, and
 	// launchd would respawn it forever. Signed again, it stands alone.
-	if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", "-", p.Bin).CombinedOutput(); err != nil {
+	if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", "-", candidate).CombinedOutput(); err != nil {
 		return fmt.Errorf("codesign: %v: %s", err, out)
 	}
-	if err := os.MkdirAll(p.Logs, 0o755); err != nil {
+	if err := os.Rename(candidate, p.Bin); err != nil {
 		return err
 	}
 	unit := fmt.Sprintf(plist, xmlEscape(p.Label), xmlEscape(p.Bin), xmlEscape(cfg.Slug), xmlEscape(cfg.Owner), xmlEscape(p.Logs), xmlEscape(p.Logs))
-	if err := os.WriteFile(p.Unit, []byte(unit), 0o644); err != nil {
+	if err := replaceFile(p.Unit, strings.NewReader(unit), 0o644); err != nil {
 		return err
 	}
+	_ = exec.Command("launchctl", "bootout", "system/"+p.Label).Run()
+	_ = os.Remove(legacyBin(p.Label))
 	if out, err := exec.Command("launchctl", "bootstrap", "system", p.Unit).CombinedOutput(); err != nil {
 		return fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
 	}
@@ -102,13 +108,15 @@ func uninstall(slug string) error {
 		return fmt.Errorf("removing the service needs root")
 	}
 	p := Layout(slug)
-	_ = exec.Command("launchctl", "bootout", "system/"+p.Label).Run()
-	for _, path := range []string{p.Unit, p.Bin, legacyBin(p.Label), p.Socket} {
-		_ = os.Remove(path)
+	if out, err := exec.Command("launchctl", "bootout", "system/"+p.Label).CombinedOutput(); err != nil {
+		var exit *exec.ExitError
+		// ESRCH and launchd's service-not-found mean already unloaded.
+		if !errors.As(err, &exit) || (exit.ExitCode() != 3 && exit.ExitCode() != 113) {
+			return fmt.Errorf("launchctl bootout: %w: %s", err, out)
+		}
 	}
-	_ = os.RemoveAll(filepath.Dir(p.CoreSocket))
-	_ = os.RemoveAll(p.Home)
-	return nil
+	return errors.Join(removeFiles(p.Unit, legacyBin(p.Label), p.Socket),
+		os.RemoveAll(filepath.Dir(p.CoreSocket)), os.RemoveAll(p.Home))
 }
 
 // legacyBin is where earlier versions put the program.

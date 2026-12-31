@@ -189,40 +189,9 @@ func build(root string, c *config, dir string) error {
 	}
 	defer os.RemoveAll(work)
 
-	// The files of the app: all of the directory but the installers and
-	// update files, as mygo installs them.
-	entries, err := os.ReadDir(dir)
+	// Use one immutable inventory for extraction, preflight and removal.
+	size, err := writePayload(dir, work, exe)
 	if err != nil {
-		return err
-	}
-	var files strings.Builder
-	var size int64
-	for _, e := range entries {
-		if excluded(e.Name()) {
-			continue
-		}
-		p := filepath.Join(dir, e.Name())
-		if e.IsDir() {
-			fmt.Fprintf(&files, "File /r %s\n", nsisString(p))
-		} else {
-			fmt.Fprintf(&files, "File %s\n", nsisString(p))
-		}
-		err := filepath.WalkDir(p, func(_ string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() {
-				if fi, err := d.Info(); err == nil {
-					size += fi.Size()
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	if err := writeFile(filepath.Join(work, "files.nsh"), files.String()); err != nil {
 		return err
 	}
 

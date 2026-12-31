@@ -29,46 +29,84 @@ type Paths struct {
 
 // Layout returns the paths of the service of the app named slug.
 func Layout(slug string) Paths {
-	pf := os.Getenv("ProgramFiles")
-	if pf == "" {
-		pf = `C:\Program Files`
-	}
-	pd := os.Getenv("ProgramData")
-	if pd == "" {
-		pd = `C:\ProgramData`
-	}
+	p, _ := windowsLayout(slug)
+	return p
+}
+
+// Pipe names remain usable by clients even if a folder lookup fails.
+// Privileged operations must never fall back to environment or relative paths.
+func windowsLayout(slug string) (Paths, error) {
 	name := slug + "-service"
-	return Paths{
+	p := Paths{
 		Label:      name,
-		Bin:        filepath.Join(pf, name, name+".exe"),
-		Home:       filepath.Join(pd, name, "core"),
 		Socket:     `\\.\pipe\` + name,
 		CoreSocket: `\\.\pipe\` + name + "-core",
-		Logs:       filepath.Join(pd, name, "logs"),
 	}
+	pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil {
+		return p, err
+	}
+	pd, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	if err != nil {
+		return p, err
+	}
+	if !filepath.IsAbs(pf) || !filepath.IsAbs(pd) {
+		return p, errors.New("invalid service folders")
+	}
+	p.Bin = filepath.Join(pf, name, name+".exe")
+	p.Home = filepath.Join(pd, name, "core")
+	p.Logs = filepath.Join(pd, name, "logs")
+	return p, nil
+}
+
+func prepareDirs(p Paths) error {
+	// ProgramData permits users to create subdirectories. Never trust a
+	// pre-created service tree or attempt to mkdir the named pipe namespace.
+	for _, dir := range []string{filepath.Dir(p.Home), p.Home, p.Logs} {
+		if err := ensureDir(dir, 0o700); err != nil {
+			return err
+		}
+		sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if err != nil {
+			return err
+		}
+		owner, _, err := sd.Owner()
+		if err != nil || owner == nil || (!owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
+			return fmt.Errorf("untrusted service directory %q", dir)
+		}
+	}
+	return nil
 }
 
 func install(cfg Config) error {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return errors.New("installing the service needs an administrator")
 	}
-	if !sidRe.MatchString(cfg.Owner) {
+	if !validOwner(cfg.Owner) {
 		return fmt.Errorf("invalid owner %q", cfg.Owner)
 	}
-	p := Layout(cfg.Slug)
+	p, err := windowsLayout(cfg.Slug)
+	if err != nil {
+		return err
+	}
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
-	if err := removeService(m, p.Label); err != nil {
-		return err
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	if err := retryWindowsBusy(func() error { return copyExecutable(exe, p.Bin) }); err != nil {
+	candidate, err := prepareExecutable(exe, p.Bin)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(candidate)
+	if err := removeService(m, p.Label); err != nil {
+		return err
+	}
+	if err := retryWindowsBusy(func() error { return os.Rename(candidate, p.Bin) }); err != nil {
 		return err
 	}
 	var s *mgr.Service
@@ -113,7 +151,10 @@ func retryWindowsBusy(fn func() error) error {
 }
 
 func uninstall(slug string) error {
-	p := Layout(slug)
+	p, err := windowsLayout(slug)
+	if err != nil {
+		return err
+	}
 	m, err := mgr.Connect()
 	if err != nil {
 		return err

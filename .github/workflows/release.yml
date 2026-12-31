@@ -1,9 +1,7 @@
 # Builds every platform when a version tag such as v0.2.0 is pushed, and
 # uploads the installers, packages and signed updates to a draft release.
-# Once every platform is built, the release is published as the latest
-# release without waiting for a click: installed apps look for updates at
-# the latest release, which GitHub never takes from a pre-release, so a
-# pre-release would leave every update check with a 404.
+# Only a stable version can advance the latest release. Test and beta builds
+# are pre-releases, never the automatic update feed of stable installations.
 #
 # Running the workflow by hand with a tag, from the commit to release, tags
 # that commit on GitHub instead.
@@ -29,16 +27,20 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write # the release, and the uploads to it
+  contents: read
 
 jobs:
   draft-release:
+    permissions:
+      contents: write
     if: ${{ !inputs.notes_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Check the version
-        run: test "$TAG" = "v$(jq -r .version mygo.json)"
+        run: |
+          test "$TAG" = "v$(jq -r .version mygo.json)"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
       - name: Write the release notes
         # The downloads are added once the files are uploaded, in finish.
         run: .github/release-notes.sh "$TAG" > notes.md
@@ -46,7 +48,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" = true
+          else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
               --draft --target "$GITHUB_SHA" --title "MyGO-Clash $TAG" --notes-file notes.md
           fi
@@ -64,6 +68,8 @@ jobs:
           - { name: Linux, os: ubuntu-latest, platform: "linux/amd64,linux/arm64" }
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -74,10 +80,21 @@ jobs:
       - name: Install squashfs-tools, for the AppImages
         if: matrix.name == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y squashfs-tools
-      - name: Build
+      - name: Prepare databases without signing credentials
+        run: bun run geodata
+      - name: Test and vet before signing
+        if: matrix.name == 'Linux'
+        run: |
+          go test -tags=with_gvisor ./...
+          go vet -tags=with_gvisor ./...
+      - name: Build signed updates
         env:
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-        run: bun run build -platform "${{ matrix.platform }}"
+        run: |
+          test -n "$MYGO_UPDATER_PRIVATE_KEY"
+          bun run build:app -platform "${{ matrix.platform }}"
+      - name: Check both architectures against the embedded public key
+        run: bun run verify:release "${{ matrix.platform }}"
       - name: Give the macOS disk images the MyGO-Clash window
         # Replaces mygo's plain images, under the same names: background, arrow,
         # icon positions and volume icon. dmgbuild writes the Finder layout
@@ -99,37 +116,86 @@ jobs:
       - name: Make the RPM and Arch packages and the AppImages
         if: matrix.name == 'Linux'
         run: go run -C tools/linuxpkg . "$PWD/build/linux-amd64" "$PWD/build/linux-arm64"
-      - name: Upload
-        # What mygo build -upload uploads, update manifests last so that they
-        # never point at a file that is not there yet.
+      - name: Collect release assets
         env:
-          GH_TOKEN: ${{ github.token }}
           MATRIX_NAME: ${{ matrix.name }}
         run: |
           shopt -s nullglob
           files=(build/*/*.dmg build/*/*-setup-*.exe build/*/*.deb build/*/*.tar.gz build/*/*.delta
                  build/*/*.rpm build/*/*.pkg.tar.zst build/*/*.AppImage)
-          scripts=(build/*/install.sh)
-          if [ ${#scripts[@]} -gt 0 ]; then files+=("${scripts[0]}"); fi
+          # mygo generates install.sh on both macOS and Linux. Publish the
+          # Linux copy once, matching the former final overlay order.
+          if [ "$MATRIX_NAME" = "Linux" ]; then
+            scripts=(build/*/install.sh)
+            if [ ${#scripts[@]} -gt 0 ]; then files+=("${scripts[0]}"); fi
+          fi
           if [ "$MATRIX_NAME" = "Windows" ]; then
             powershell=(build/*/install.ps1)
             if [ ${#powershell[@]} -gt 0 ]; then files+=("${powershell[0]}"); fi
-            if [ -f build/SHA256SUMS ]; then files+=(build/SHA256SUMS); fi
           fi
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
-          manifests=(build/*/update-*.json)
-          if [ ${#manifests[@]} -gt 0 ]; then
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${manifests[@]}"
-          fi
+          mkdir release-assets
+          for file in "${files[@]}" build/*/update-*.json; do
+            test -f "$file" && test ! -L "$file" || exit 1
+            target="release-assets/${file##*/}"
+            test ! -e "$target"
+            cp "$file" "$target"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
 
   finish:
-    # Links the uploaded files from the notes, under their names on GitHub,
-    # and publishes the release as the latest.
+    permissions:
+      contents: write
+    # Only this job uploads the verified assets to GitHub.
     needs: build
     if: ${{ !cancelled() && (needs.build.result == 'success' || inputs.notes_only) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        if: needs.build.result == 'success'
+        with:
+          pattern: release-*
+          path: assets
+      - name: Hash final release assets across platforms
+        if: needs.build.result == 'success'
+        shell: bash
+        run: |
+          export LC_ALL=C
+          mkdir upload manifests
+          for platform in macOS Windows Linux; do
+            for file in assets/release-"$platform"/*; do
+              test -f "$file" && test ! -L "$file" || exit 1
+              name=${file##*/}
+              # Use GitHub's download names for packages, never rename
+              # signed update archives, deltas or manifests.
+              case "$name" in
+                *.deb|*.rpm|*.pkg.tar.zst|*.AppImage|*.dmg) name=${name//[ ~]/.} ;;
+              esac
+              [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$name" != SHA256SUMS ]]
+              test ! -e "upload/$name"
+              cp "$file" "upload/$name"
+            done
+          done
+          manifests=(upload/update-*.json)
+          test "${#manifests[@]}" -eq 6
+          mv "${manifests[@]}" manifests/
+          # mygo/install.ps1: lowercase SHA-256, two spaces, basename;
+          # exclude manifests and the checksum file itself.
+          (cd upload && sha256sum -- * > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Upload archives before update manifests
+        if: needs.build.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" = true
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber upload/*
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber manifests/*
       - name: Write the release notes, with the downloads
         env:
           GH_TOKEN: ${{ github.token }}
@@ -141,4 +207,9 @@ jobs:
         if: needs.build.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+        run: |
+          if [[ "$TAG" == *-* ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          fi

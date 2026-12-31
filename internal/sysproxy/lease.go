@@ -1,6 +1,7 @@
 package sysproxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,9 @@ type Lease struct {
 	path   string
 	sealer *secure.Sealer
 	os     backend
+	// Different macOS services share the same preferences store. Serialize
+	// the final ownership read, UUID check and setter, not the read-back.
+	networkWrite sync.Mutex
 }
 
 func NewLease(dir string, s *secure.Sealer) *Lease {
@@ -154,15 +158,58 @@ var errExternalChange = errors.New("system proxy changed externally; leaving it 
 // Set serializes the guard with the ordinary switches. An explicit guard
 // repair captures any new external value as the new restoration point.
 func (l *Lease) Set(p Proxy) error {
+	return l.set(context.Background(), p, nil)
+}
+
+// Restore joins all native work before returning. The quit callbacks can
+// share one deadline rather than starting a fresh macOS budget on retry.
+func (l *Lease) Restore(ctx context.Context) error {
+	return l.set(ctx, Proxy{}, nil)
+}
+
+// UpdateBypass is not a takeover. Compare the full native settings, not
+// just Get's lossy endpoint, before applying a new bypass list.
+func (l *Lease) UpdateBypass(previous Proxy, bypass []string) error {
+	if !previous.Enabled || previous.PAC != "" {
+		return errors.New("bypass requires a manual proxy")
+	}
+	p := previous
+	p.Bypass = bypass
+	return l.set(context.Background(), p, &previous)
+}
+
+func (l *Lease) beginOperation(ctx context.Context) func() {
+	if b, ok := l.os.(*networkBackend); ok && b.begin != nil {
+		return b.begin(ctx)
+	}
+	if b, ok := l.os.(*desktopBackend); ok {
+		return b.beginOperation()
+	}
+	return func() {}
+}
+
+func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if l == nil {
+		if previous != nil {
+			cur, err := Get()
+			if err != nil {
+				return err
+			}
+			if !previous.Matches(cur) {
+				return errExternalChange
+			}
+		}
 		return Set(p)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if b, ok := l.os.(*networkBackend); ok && b.begin != nil {
-		end := b.begin()
-		defer end()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	defer l.beginOperation(ctx)()
 	old, err := l.load()
 	if err != nil {
 		return err
@@ -197,14 +244,30 @@ func (l *Lease) Set(p Proxy) error {
 	}
 	next := append([]change(nil), old...)
 	type step struct {
-		key      target
-		from, to value
+		key       target
+		from, to  value
+		attempted bool
 	}
 	var steps []step
+	network, mac := l.os.(*networkBackend)
+	var snapshot []value
+	if mac {
+		snapshot = make([]value, len(keys))
+		errs := network.forServices(keys, true, func(i int) error {
+			var err error
+			snapshot[i], err = network.read(keys[i])
+			return err
+		})
+		if err := errors.Join(errs...); err != nil {
+			return err
+		}
+	}
 	bindingsChanged := false
-	for _, k := range keys {
-		cur, err := l.os.read(k)
-		if err != nil {
+	for n, k := range keys {
+		var cur value
+		if mac {
+			cur = snapshot[n]
+		} else if cur, err = l.os.read(k); err != nil {
 			return err
 		}
 		want, err := l.os.plan(k, cur, p)
@@ -216,6 +279,28 @@ func (l *Lease) Set(p Proxy) error {
 		if !ok && k.ServiceID != "" {
 			// Upgrade an exact-name legacy entry, never a different UUID.
 			i, ok = index[target{Service: k.Service, Field: k.Field}]
+		}
+		if previous != nil && cur != want {
+			expected, err := l.os.plan(k, cur, *previous)
+			if err != nil {
+				return err
+			}
+			// A matching address alone is not ownership. On macOS the
+			// bypass field may have been unchanged at takeover, so also
+			// accept a leased route on that same service.
+			owned := ok && old[i].owns(cur)
+			if !ok && k.Field == domains {
+				route := k.identity()
+				route.Field = web
+				if b, linux := l.os.(*desktopBackend); linux {
+					owned = b.ownsRoute(k.Service, *previous, old)
+				} else if j, found := index[route]; found {
+					owned = old[j].Written.Server == previous.Host && old[j].Written.Port == previous.Port
+				}
+			}
+			if cur != expected || !owned {
+				return errExternalChange
+			}
 		}
 		if ok {
 			if old[i].Target != k {
@@ -232,7 +317,7 @@ func (l *Lease) Set(p Proxy) error {
 			next = append(next, c)
 		}
 		if cur != want {
-			steps = append(steps, step{k, cur, want})
+			steps = append(steps, step{key: k, from: cur, to: want})
 		}
 	}
 	if len(steps) == 0 && !bindingsChanged {
@@ -241,29 +326,39 @@ func (l *Lease) Set(p Proxy) error {
 	if err = l.save(next); err != nil {
 		return fmt.Errorf("save local proxy backup: %w", err)
 	}
-	for i, s := range steps {
-		attempted, err := l.replace(s.key, s.from, s.to)
-		if err != nil {
-			// A setter can fail after the OS has already changed. Include
-			// that step, but never roll back an intervening external edit.
-			// Give rollback a fresh, bounded command budget. The original
-			// operation may have exhausted its deadline midway through.
-			if b, ok := l.os.(*networkBackend); ok && b.begin != nil {
-				defer b.begin()()
+	apply := func(i int) error {
+		s := &steps[i]
+		var err error
+		s.attempted, err = l.replace(s.key, s.from, s.to)
+		return err
+	}
+	if mac {
+		writes := make([]target, len(steps))
+		for i, s := range steps {
+			writes[i] = s.key
+		}
+		err = errors.Join(network.forServices(writes, true, apply)...)
+	} else {
+		for i := range steps {
+			if err = apply(i); err != nil {
+				break
 			}
-			var rollback error
-			if !attempted {
-				i--
-			}
-			for j := i; j >= 0; j-- {
-				r := steps[j]
+		}
+	}
+	if err != nil {
+		// A failed setter may have taken effect. Join in-flight services
+		// before renewing the budget, then undo only attempted steps.
+		defer l.beginOperation(ctx)()
+		var rollback error
+		for _, r := range slices.Backward(steps) {
+			if r.attempted {
 				rollback = errors.Join(rollback, l.undo(r.key, r.to, r.from))
 			}
-			if rollback == nil {
-				rollback = l.save(old)
-			}
-			return errors.Join(err, rollback)
 		}
+		if rollback == nil {
+			rollback = l.save(old)
+		}
+		return errors.Join(err, rollback)
 	}
 	// Once a switch commits, a later change back to the previous endpoint
 	// is external, not a second endpoint we may silently take down.
@@ -283,20 +378,35 @@ func (l *Lease) Set(p Proxy) error {
 // Recheck immediately before writing; verify the observed result rather
 // than publishing an optimistic success from the OS call alone.
 func (l *Lease) replace(k target, from, to value) (attempted bool, err error) {
+	_, mac := l.os.(*networkBackend)
+	if mac {
+		l.networkWrite.Lock()
+	}
 	cur, err := l.os.read(k)
+	if err == nil && cur != from {
+		err = errExternalChange
+	}
+	if err == nil {
+		attempted = true
+		err = l.os.write(k, to)
+	}
+	if mac {
+		l.networkWrite.Unlock()
+	}
 	if err != nil {
-		return false, err
+		return attempted, err
 	}
-	if cur != from {
-		return false, errExternalChange
-	}
-	return true, l.writeVerified(k, to)
+	return true, l.verify(k, to)
 }
 
 func (l *Lease) writeVerified(k target, to value) error {
 	if err := l.os.write(k, to); err != nil {
 		return err
 	}
+	return l.verify(k, to)
+}
+
+func (l *Lease) verify(k target, to value) error {
 	got, err := l.os.read(k)
 	if err != nil {
 		return err
@@ -320,8 +430,9 @@ func (l *Lease) undo(k target, from, to value) error {
 		return err
 	}
 	c := change{Target: k, Written: from, Original: to}
-	if original, owned := c.restoreValue(cur); owned {
-		return l.writeVerified(k, original)
+	if original, owned := c.restoreValue(cur); owned && original != cur {
+		_, err = l.replace(k, cur, original)
+		return err
 	}
 	return nil
 }
@@ -330,34 +441,45 @@ func (l *Lease) restore(changes []change) error {
 	if len(changes) == 0 {
 		return nil
 	}
-	var pending []change
-	var failures error
-	for _, c := range changes {
-		key := c.Target
-		var err error
-		if b, ok := l.os.(*networkBackend); ok && key.ServiceID != "" {
-			key, err = b.resolve(key)
-		}
-		// A missing name can mean a rename. Keep the original entry for
-		// retry on any resolution or networksetup error.
-		var cur value
-		if err == nil {
-			cur, err = l.os.read(key)
-		}
-		if err == nil {
-			original, owned := c.restoreValue(cur)
-			if cur != c.Original && owned {
-				err = l.writeVerified(key, original)
-			} else if b, ok := l.os.(*networkBackend); ok && key.ServiceID != "" && b.confirm != nil {
-				// Even a no-write retirement needs a current binding: the name
-				// may have changed hands while restoring earlier services.
-				err = b.confirm(key)
-			}
-		}
-		if err != nil {
-			pending = append(pending, c)
-			failures = errors.Join(failures, err)
+	b, mac := l.os.(*networkBackend)
+	keys := make([]target, len(changes))
+	errs := make([]error, len(changes))
+	for i, c := range changes {
+		keys[i] = c.Target
+		if mac && c.Target.ServiceID != "" {
+			keys[i], errs[i] = b.resolve(c.Target)
 		}
 	}
-	return errors.Join(failures, l.save(pending))
+	restoreOne := func(i int) error {
+		if errs[i] != nil {
+			return errs[i]
+		}
+		key := keys[i]
+		cur, err := l.os.read(key)
+		if err != nil {
+			return err
+		}
+		original, owned := changes[i].restoreValue(cur)
+		if owned && cur != original {
+			_, err = l.replace(key, cur, original)
+		} else if mac && key.ServiceID != "" && b.confirm != nil {
+			// A no-write retirement also needs a current binding.
+			err = b.confirm(key)
+		}
+		return err
+	}
+	if mac {
+		errs = b.forServices(keys, false, restoreOne)
+	} else {
+		for i := range changes {
+			errs[i] = restoreOne(i)
+		}
+	}
+	var pending []change
+	for i, err := range errs {
+		if err != nil {
+			pending = append(pending, changes[i])
+		}
+	}
+	return errors.Join(errors.Join(errs...), l.save(pending))
 }

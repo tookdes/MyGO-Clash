@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -39,6 +40,7 @@ const (
 	proxyTypeDirect       = 0x1
 	proxyTypeProxy        = 0x2
 	proxyTypeAutoProxyURL = 0x4
+	proxyTypeAutoDetect   = 0x8
 )
 
 // The four INTERNET_PER_CONN_OPTIONW records are contiguous. Give the
@@ -84,6 +86,13 @@ func encodeLAN(flags uint32, server, bypass, pac string) (*lanOptions, error) {
 	return opts, nil
 }
 
+// Once end-session is committed there are no remaining consumers to
+// notify. Finish the durable LAN write and lease verification first; a
+// synchronous broadcast to other exiting processes can stall shutdown.
+var endingSession atomic.Bool
+
+func SessionEnding() { endingSession.Store(true) }
+
 // apply sets the options of the LAN connection and tells applications.
 func apply(flags uint32, server, bypass, pac string) error {
 	opts, err := encodeLAN(flags, server, bypass, pac)
@@ -97,8 +106,10 @@ func apply(flags uint32, server, bypass, pac string) error {
 	if r == 0 {
 		return fmt.Errorf("setting LAN proxy option %d: %w", list.optionError, err)
 	}
-	internetSetOptionW.Call(0, optionSettingsChanged, 0, 0)
-	internetSetOptionW.Call(0, optionRefresh, 0, 0)
+	if !endingSession.Load() {
+		internetSetOptionW.Call(0, optionSettingsChanged, 0, 0)
+		internetSetOptionW.Call(0, optionRefresh, 0, 0)
+	}
 	return nil
 }
 
@@ -166,7 +177,10 @@ func queryLAN(flagOption uint32) (value, error) {
 }
 
 func lanProxy(flags uint32, server, bypass, pac string) Proxy {
+	// Keep the first web endpoint for display, but never let one matching
+	// protocol hide a changed HTTPS route, WPAD or another active mode.
 	var p Proxy
+	p.competing = flags&proxyTypeAutoDetect != 0 || flags&(proxyTypeProxy|proxyTypeAutoProxyURL) == proxyTypeProxy|proxyTypeAutoProxyURL
 	if flags&proxyTypeAutoProxyURL != 0 && pac != "" {
 		p.Enabled, p.PAC = true, pac
 	}
@@ -175,7 +189,8 @@ func lanProxy(flags uint32, server, bypass, pac string) Proxy {
 	}
 	p.Enabled = true
 	// "host:port", or "http=host:port;https=...;socks=..."
-	if strings.Contains(server, "=") {
+	if strings.Contains(server, "=") || strings.Contains(server, ";") {
+		p.competing = true
 		parts := strings.Split(server, ";")
 		server = ""
 		for _, part := range parts {

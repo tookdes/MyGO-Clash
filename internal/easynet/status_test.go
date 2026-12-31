@@ -33,7 +33,7 @@ func TestCLIPeerAndRouteFallback(t *testing.T) {
 	peer := []byte(`[{"ipv4":"10.235.191.3","hostname":"scan-2","cost":"p2p","lat_ms":"0.24","tunnel_proto":"tcp","id":"3719294238","rx_bytes":"2.67 kB"}]`)
 	route := []byte(`[
 		{"ipv4":"10.235.191.1/24","next_hop_ipv4":"-","path_len":0},
-		{"ipv4":"10.235.191.3/24","next_hop_ipv4":"DIRECT","next_hop_lat":0.245,"path_len":1,"path_latency":500,"proxy_cidrs":"192.0.2.0/24,198.51.100.0/24"},
+		{"ipv4":"10.235.191.3/24","next_hop_ipv4":"DIRECT","next_hop_lat":0.245,"path_len":1,"path_latency":500,"proxy_cidrs":"192.168.2.0/24,192.168.100.0/24"},
 		{"ipv4":"10.235.191.4/24","path_len":2,"path_latency":42},
 		{"ipv4":"10.235.191.5/24","hostname":"incomplete"}
 	]`)
@@ -43,7 +43,7 @@ func TestCLIPeerAndRouteFallback(t *testing.T) {
 			t.Fatalf("status: %+v, %v", st, err)
 		}
 		p := st.Peers[0]
-		if !p.Direct || p.LinkUnknown || !p.LatencySubMS || p.LatencyMS != 0 || !slices.Equal(st.Routes, []string{"192.0.2.0/24", "198.51.100.0/24"}) {
+		if !p.Direct || p.LinkUnknown || !p.LatencySubMS || p.LatencyMS != 0 || !slices.Equal(st.Routes, []string{"192.168.100.0/24", "192.168.2.0/24"}) {
 			t.Fatalf("lost direct route or overrode the RTT: %+v", st)
 		}
 		if len(data) > 1 && (p.ID != 3719294238 || p.RxBytes != 2670) {

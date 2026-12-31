@@ -40,12 +40,28 @@ func (et EasyTier) ActiveProfile() EasyTierProfile {
 	return EasyTierProfile{}
 }
 
+func validChain(c ProxyChain) bool {
+	// Match may be a literal (including a malformed regexp). Global rules
+	// cannot override a profile's existing dialer-proxy.
+	return strings.TrimSpace(c.Match) != "" && strings.TrimSpace(c.Through) != "" &&
+		(!c.Replace || strings.TrimSpace(c.ProfileUID) != "")
+}
+
+func validEasyTierID(id string) bool {
+	return strings.TrimSpace(id) != "" && len(id) <= 128 && !strings.ContainsAny(id, "/\\\x00\r\n")
+}
+
 func (s *Settings) normalizeRouting(previous []coreapi.Sequence) error {
+	for _, c := range s.ProxyChains {
+		if !validChain(c) {
+			return errors.New("invalid proxy chain")
+		}
+	}
 	seen := make(map[[2]string]bool)
 	for i := range s.ProxySequences {
 		r := &s.ProxySequences[i]
 		key := [2]string{r.ProfileUID, r.Group}
-		if seen[key] || r.Group == "" || r.ProfileUID == "" {
+		if seen[key] || strings.TrimSpace(r.Group) == "" || strings.TrimSpace(r.ProfileUID) == "" {
 			return errors.New("invalid or duplicate priority group")
 		}
 		seen[key] = true
@@ -79,7 +95,7 @@ func (s *Settings) normalizeRouting(previous []coreapi.Sequence) error {
 		}
 		names := map[string]bool{}
 		for _, n := range r.Order {
-			if n == "" || names[n] {
+			if strings.TrimSpace(n) == "" || names[n] {
 				return errors.New("invalid or duplicate priority node")
 			}
 			names[n] = true
@@ -106,8 +122,11 @@ func (s *Settings) normalizeRouting(previous []coreapi.Sequence) error {
 	ids := map[string]bool{}
 	for i := range e.Profiles {
 		p := &e.Profiles[i]
-		if p.ID == "" || ids[p.ID] || len(p.ID) > 128 || strings.ContainsAny(p.ID, "/\\\x00\r\n") {
+		if !validEasyTierID(p.ID) || ids[p.ID] {
 			return errors.New("invalid or duplicate EasyTier profile ID")
+		}
+		if _, err := coreapi.EasyTierRPC(p.RPCPortal); err != nil {
+			return err
 		}
 		ids[p.ID] = true
 	}
@@ -118,9 +137,6 @@ func (s *Settings) normalizeRouting(previous []coreapi.Sequence) error {
 		p := e.ActiveProfile()
 		if strings.TrimSpace(p.ConfigTOML) == "" {
 			return errors.New("external EasyTier profile needs a config.toml")
-		}
-		if _, err := coreapi.EasyTierRPC(p.RPCPortal); err != nil {
-			return err
 		}
 	}
 	if e.Mode != "off" && !e.Coexist && (s.Tailscale.Mode == "system" || s.Tailscale.Mode == "embedded") {

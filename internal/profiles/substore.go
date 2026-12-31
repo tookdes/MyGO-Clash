@@ -27,8 +27,18 @@ type SubStoreItem struct {
 // backend at base (its address, with the path prefix it may have).
 func SubStoreList(ctx context.Context, c *http.Client, base string) ([]SubStoreItem, error) {
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
-	if u, err := url.Parse(base); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("%q is not the address of a Sub-Store backend", base)
+	if u, err := url.Parse(base); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid Sub-Store backend address")
+	}
+	client := *c
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := subscriptionRedirect(req, via); err != nil {
+			return err
+		}
+		if c.CheckRedirect != nil {
+			return c.CheckRedirect(req, via)
+		}
+		return nil
 	}
 	out := []SubStoreItem{}
 	for _, kind := range []string{"sub", "collection"} {
@@ -36,7 +46,7 @@ func SubStoreList(ctx context.Context, c *http.Client, base string) ([]SubStoreI
 		if kind == "collection" {
 			path = "/api/collections"
 		}
-		items, err := subStoreGet(ctx, c, base+path)
+		items, err := subStoreGet(ctx, &client, base+path)
 		if err != nil {
 			if kind == "collection" && len(out) > 0 {
 				break // older backends have no collections
@@ -67,7 +77,7 @@ type subStoreEntry struct {
 func subStoreGet(ctx context.Context, c *http.Client, u string) ([]subStoreEntry, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid Sub-Store request")
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.Do(req)
@@ -75,9 +85,12 @@ func subStoreGet(ctx context.Context, c *http.Client, u string) ([]subStoreEntry
 		return nil, describeNetError(err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
-		return nil, err
+		return nil, describeNetError(err)
+	}
+	if len(body) > 8<<20 {
+		return nil, errors.New("Sub-Store response too large")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("the Sub-Store backend answered HTTP %d", resp.StatusCode)

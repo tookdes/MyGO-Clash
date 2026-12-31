@@ -77,7 +77,7 @@ type Manager struct {
 	wantRun   bool
 	gen       int
 	session   uint64
-	lastReq   *coreapi.ApplyRequest
+	replay    *coreapi.ApplyRequest // only for managers without OnReady
 	restarts  int
 	cancel    context.CancelFunc
 }
@@ -298,7 +298,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	if m.client != nil {
 		m.client.Close()
 	}
-	req := m.lastReq
+	req := m.replay
 	m.mu.Unlock()
 
 	m.setState(func(s *State) {
@@ -403,8 +403,8 @@ func waitHealthy(ctx context.Context, c *coreapi.Client, proc Process) (coreapi.
 
 // supervise restarts the core when it dies, with a growing delay.
 func (m *Manager) supervise(ctx context.Context, gen int) {
-	// Only retry cleanup of an instance that passed launch health checks.
-	// A failed Start may instead have returned an unowned process guard.
+	// A failed launch may leave an unowned guard. Retry cleanup only after
+	// health succeeded or the service identified our exact launch.
 	var retryDone <-chan struct{}
 	for {
 		m.mu.Lock()
@@ -427,7 +427,8 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			case <-health.C:
 				c := m.Control()
 				if c == nil {
-					if proc == nil || (retryDone != nil && done == retryDone) {
+					p, service := proc.(*serviceProc)
+					if proc == nil || (retryDone != nil && done == retryDone) || (service && p.verifiedLaunch()) {
 						break watch // never started, or retry one bounded Stop per tick
 					}
 					continue
@@ -570,20 +571,17 @@ func (m *Manager) Apply(ctx context.Context, c *coreapi.Client, req coreapi.Appl
 		m.mu.Unlock()
 		return res, context.Canceled
 	}
-	if m.OnReady != nil {
-		req.EasyTier, req.Tailscale = nil, nil
-	} // app regenerates secrets on restart
-	m.lastReq = &req
+	m.rememberForReplay(req)
 	m.mu.Unlock()
 	return res, nil
 }
 
-// LastConfig returns the configuration last applied, or "".
-func (m *Manager) LastConfig() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.lastReq == nil {
-		return ""
+// Called under mu. The app regenerates the entire request, including the
+// profile YAML and credentials, so it needs no retained copy.
+func (m *Manager) rememberForReplay(req coreapi.ApplyRequest) {
+	if m.OnReady == nil {
+		m.replay = &req
+	} else {
+		m.replay = nil
 	}
-	return m.lastReq.Config
 }

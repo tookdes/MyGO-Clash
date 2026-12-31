@@ -129,12 +129,8 @@ func applyTailnetDNS(cfg *yamlx.Map, t Tailnet) {
 	case t.Interface != "":
 		server = MagicDNSIP + "#" + t.Interface
 	}
-	policy := dns.EnsureMap("nameserver-policy")
 	for _, s := range suffixes(t) {
-		key := "+." + s
-		if !policy.Has(key) {
-			policy.Set(key, server)
-		}
+		meshDNSPolicy(dns, s, server)
 	}
 	// Tailnet names resolve to their real addresses, which the IP rules
 	// route, rather than to fake ones.

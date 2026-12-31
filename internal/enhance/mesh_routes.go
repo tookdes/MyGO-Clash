@@ -3,7 +3,9 @@ package enhance
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -16,6 +18,7 @@ type EasyTier struct {
 	NativePrefix         string
 	Routes               []string
 	PeerHosts            []string
+	MagicHosts           map[string]netip.Addr // peer names learned from this network only
 	// A non-nil list holds stable endpoint exclusions. Learned routes need
 	// an extra exclusion only where the generated TUN would outrank them.
 	TunExclusions []string
@@ -92,7 +95,54 @@ func MeshPrefixes(t *Tailnet, e EasyTier) (ts, et []string, err error) {
 	return ts, et, nil
 }
 
+// ValidMeshHost accepts only DNS labels safe in both rule fields and DNS
+// patterns. In particular, commas and wildcard operators are not data.
+func ValidMeshHost(host string) bool {
+	if len(host) > 253 {
+		return false
+	}
+	host = strings.ToLower(host)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	letter := false
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			switch {
+			case r >= 'a' && r <= 'z':
+				letter = true
+			case r == '-' || r >= '0' && r <= '9':
+			default:
+				return false
+			}
+		}
+	}
+	return letter
+}
+
 func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
+	for _, h := range e.PeerHosts {
+		if !ValidMeshHost(h) {
+			return nil, errors.New("invalid EasyTier peer host")
+		}
+	}
+	if e.Zone == "" {
+		e.Zone = "et.net"
+	}
+	e.Zone = strings.ToLower(e.Zone)
+	if e.MagicDNS && !ValidMeshHost(e.Zone) {
+		return nil, errors.New("invalid EasyTier DNS zone")
+	}
+	if t != nil {
+		for _, s := range suffixes(*t) {
+			if !ValidMeshHost(s) {
+				return nil, errors.New("invalid tailnet DNS suffix")
+			}
+		}
+	}
 	ts, et, err := MeshPrefixes(t, e)
 	if err != nil {
 		return nil, err
@@ -120,9 +170,6 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 			ts = fixedTS
 		}
 	}
-	if e.Zone == "" {
-		e.Zone = "et.net"
-	}
 	if t != nil {
 		if e.MagicDNS {
 			for _, s := range suffixes(*t) {
@@ -142,17 +189,30 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 		rules = append(rules, "DOMAIN,"+h+","+target)
 		meshRealIP(cfg.Map("dns"), h)
 	}
+	var logs []LogEntry
 	if e.MagicDNS {
 		rules = append(rules, "DOMAIN-SUFFIX,"+e.Zone+","+target)
 		if d := cfg.Map("dns"); d != nil {
-			key := "+." + e.Zone
-			ns := "system"
-			pol := d.EnsureMap("nameserver-policy")
-			if pol.Has(key) && pol.String(key) != ns {
-				return nil, fmt.Errorf("%w: DNS policy %s", ErrMeshConflict, key)
+			// Hosts are checked before the policy. Never hand unknown or
+			// ambiguous private names to the default resolver, which may
+			// point back at this TUN or be rewritten to a public upstream.
+			meshDNSPolicy(d, e.Zone, "rcode://name_error")
+			meshRealIP(d, "+."+e.Zone)
+			if enabled, explicit := d.Bool("use-hosts"); !explicit || enabled {
+				allowed, err := meshSet(et)
+				if err != nil {
+					return nil, err
+				}
+				for _, name := range slices.Sorted(maps.Keys(e.MagicHosts)) {
+					ip := e.MagicHosts[name]
+					if !ip.Is4() || !allowed.Contains(ip) || !ValidMeshHost(name) || !strings.HasSuffix(name, "."+e.Zone) {
+						continue
+					}
+					cfg.EnsureMap("hosts").Set(name, ip.String())
+				}
+			} else {
+				logs = append(logs, LogEntry{"warn", "EasyTier peer DNS requires dns.use-hosts; unresolved names stay local"})
 			}
-			pol.Set(key, ns)
-			meshRealIP(d, key)
 		}
 	}
 	active, _ := tun.Bool("enable")
@@ -170,5 +230,39 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 		}
 	}
 	ApplySeq(cfg, "rules", SeqPatch{Prepend: rules})
-	return nil, nil
+	return logs, nil
+}
+
+// mihomo checks consecutive domain policies as a longest-match trie,
+// then tries rule-set/geosite matchers in order. Put mesh zones first and
+// remove more specific overrides, including comma-separated aliases.
+func meshDNSPolicy(d *yamlx.Map, zone, server string) {
+	for _, field := range []string{"nameserver-policy", "proxy-server-nameserver-policy"} {
+		if field == "proxy-server-nameserver-policy" && len(d.Slice("proxy-server-nameserver")) == 0 {
+			continue
+		}
+		policy := yamlx.MapOf("+."+zone, server)
+		d.Map(field).Range(func(k string, v any) bool {
+			lower := strings.ToLower(k)
+			if !strings.HasPrefix(lower, "geosite:") && !strings.HasPrefix(lower, "rule-set:") {
+				var keep []string
+				for part := range strings.SplitSeq(k, ",") {
+					host := strings.TrimSuffix(strings.ToLower(part), ".")
+					if host != zone && !strings.HasSuffix(host, "."+zone) {
+						keep = append(keep, part)
+					}
+				}
+				if len(keep) == 0 {
+					return true
+				}
+				k = strings.Join(keep, ",")
+			}
+			policy.Set(k, v)
+			return true
+		})
+		d.Set(field, policy)
+	}
+	if len(d.Slice("direct-nameserver")) != 0 {
+		d.Set("direct-nameserver-follow-policy", true)
+	}
 }

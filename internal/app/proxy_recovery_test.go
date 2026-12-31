@@ -31,6 +31,9 @@ func proxySwitchApp(t *testing.T, set func(sysproxy.Proxy) error) *App {
 func TestObserveExternalProxyWithoutRetaking(t *testing.T) {
 	calls := 0
 	a := proxySwitchApp(t, func(p sysproxy.Proxy) error { calls++; return nil })
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Guard = false }); err != nil {
+		t.Fatal(err)
+	}
 	a.updateState(func(s *AppState) { s.Ready = true })
 	a.setSystemProxy("quick panel", true)
 	a.observeSystemProxy(func() (sysproxy.Proxy, error) { return sysproxy.Proxy{}, errors.New("busy") })

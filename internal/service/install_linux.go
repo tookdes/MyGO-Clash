@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -49,12 +50,20 @@ func oldBin(slug string) string {
 	return "/usr/local/lib/" + slug + "/" + slug + "-service"
 }
 
-// removeOldBin removes the executable at oldBin and its directory.
-func removeOldBin(slug string) {
-	old := oldBin(slug)
-	_ = os.Remove(old)
-	_ = os.Remove(old + ".new")
-	_ = os.Remove(filepath.Dir(old))
+// removeBin removes a service executable and its private directory.
+func removeBin(bin string) error {
+	dir := filepath.Dir(bin)
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("unsafe service directory %q", dir)
+	}
+	return removeFiles(bin, bin+".new", dir)
 }
 
 const unitTemplate = `[Unit]
@@ -114,7 +123,7 @@ func relocate(cfg Config) {
 		return
 	}
 	if sameFile(exe, p.Bin) {
-		removeOldBin(cfg.Slug)
+		_ = removeBin(oldBin(cfg.Slug))
 		return
 	}
 	if !sameFile(exe, oldBin(cfg.Slug)) {
@@ -125,7 +134,9 @@ func relocate(cfg Config) {
 		return
 	}
 	unit := unitFile(cfg, p.Bin)
+	copied := true
 	if err := copyExecutable(exe, p.Bin); err != nil {
+		copied = false
 		throughEnv := unitFile(cfg, envBin, exe)
 		if string(old) == throughEnv {
 			log.Printf("relocate: copy to %s: %v", p.Bin, err)
@@ -134,15 +145,19 @@ func relocate(cfg Config) {
 		log.Printf("relocate: copy to %s: %v; restarting through %s", p.Bin, err, envBin)
 		unit = throughEnv
 	}
-	if err := os.WriteFile(p.Unit, []byte(unit), 0o644); err != nil {
+	if err := replaceFile(p.Unit, strings.NewReader(unit), 0o644); err != nil {
 		log.Printf("relocate: write the unit: %v", err)
-		_ = os.Remove(p.Bin)
+		if copied {
+			_ = os.Remove(p.Bin)
+		}
 		return
 	}
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
 		log.Printf("relocate: systemctl daemon-reload: %v: %s", err, out)
-		_ = os.WriteFile(p.Unit, old, 0o644)
-		_ = os.Remove(p.Bin)
+		_ = replaceFile(p.Unit, bytes.NewReader(old), 0o644)
+		if copied {
+			_ = os.Remove(p.Bin)
+		}
 		return
 	}
 	log.Printf("relocate: restarting")
@@ -161,15 +176,19 @@ func install(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	_ = exec.Command("systemctl", "stop", p.Label).Run()
+	// The current process keeps its inode. Do not stop it until the new
+	// binary and unit have both been written and systemd can restart it.
+	if err := prepareDirs(p); err != nil {
+		return err
+	}
 	if err := copyExecutable(exe, p.Bin); err != nil {
 		return err
 	}
-	removeOldBin(cfg.Slug)
-	if err := os.WriteFile(p.Unit, []byte(unitFile(cfg, p.Bin)), 0o644); err != nil {
+	_ = removeBin(oldBin(cfg.Slug))
+	if err := replaceFile(p.Unit, strings.NewReader(unitFile(cfg, p.Bin)), 0o644); err != nil {
 		return err
 	}
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", p.Label}, {"restart", p.Label}} {
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", p.Label}, {"restart", p.Label}} {
 		if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, out)
 		}
@@ -182,16 +201,17 @@ func uninstall(slug string) error {
 		return errors.New("removing the service needs root")
 	}
 	p := Layout(slug)
-	_ = exec.Command("systemctl", "disable", "--now", p.Label).Run()
-	_ = os.Remove(p.Unit)
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	_ = os.Remove(p.Bin)
-	_ = os.Remove(filepath.Dir(p.Bin))
-	removeOldBin(slug)
-	_ = os.Remove(p.Socket)
-	_ = os.RemoveAll(filepath.Dir(p.CoreSocket))
-	_ = os.RemoveAll(p.Home)
-	return nil
+	if out, err := exec.Command("systemctl", "disable", "--now", p.Label).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl disable --now: %w: %s", err, out)
+	}
+	if err := removeFiles(p.Unit); err != nil {
+		return err
+	}
+	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl daemon-reload: %w: %s", err, out)
+	}
+	return errors.Join(removeBin(p.Bin), removeBin(oldBin(slug)), removeFiles(p.Socket),
+		os.RemoveAll(filepath.Dir(p.CoreSocket)), os.RemoveAll(p.Home))
 }
 
 // Elevate runs the app's executable as root with args through polkit,

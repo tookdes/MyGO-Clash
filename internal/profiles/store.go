@@ -57,7 +57,12 @@ type Manager struct {
 	// changes. Current profile and selector choices are device-local.
 	OnSyncChange func()
 
-	updating sync.Map // uid → struct{}: updates in flight
+	updating map[string]*updateFlight // guarded by mu
+}
+
+type updateFlight struct {
+	profile Profile
+	stale   bool
 }
 
 const indexLabel = "profiles/index"
@@ -85,7 +90,7 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	m := &Manager{dir: dir, sealer: sealer}
+	m := &Manager{dir: dir, sealer: sealer, updating: make(map[string]*updateFlight)}
 	data, err := sealer.ReadFile(m.indexPath(), indexLabel)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -101,6 +106,20 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 		return nil, fmt.Errorf("read the profiles: %w", err)
 	}
 	changed := false
+	if i := m.find(m.index.Current); m.index.Current != "" && (i < 0 || !m.index.Items[i].IsProfile()) {
+		m.index.Current = ""
+		changed = true
+	}
+	for i := range m.index.Items {
+		p := &m.index.Items[i]
+		p.Home = safeHome(p.Home)
+		if p.Prev != nil {
+			if _, err := os.Stat(m.prevPath(p.UID)); errors.Is(err, os.ErrNotExist) {
+				p.Prev = nil
+				changed = true
+			}
+		}
+	}
 	for _, g := range globalExtensions {
 		if m.find(g.uid) < 0 {
 			m.index.Items = append(m.index.Items, Profile{UID: g.uid, Type: g.kind, Name: g.name, Updated: time.Now().Unix()})
@@ -155,6 +174,10 @@ func (m *Manager) Rollback(uid string) (Profile, error) {
 	return p, err
 }
 
+func (p Profile) version() *Version {
+	return &Version{Updated: p.Updated, Size: p.Size, Proxies: p.Proxies, Groups: p.Groups, Converted: p.Converted, Skipped: p.Skipped}
+}
+
 func (m *Manager) rollbackLocked(uid string) (Profile, bool, error) {
 	i := m.find(uid)
 	if i < 0 {
@@ -174,9 +197,10 @@ func (m *Manager) rollbackLocked(uid string) (Profile, bool, error) {
 	}
 	next := m.draft()
 	it := &next.Items[i]
-	old := Version{Updated: it.Updated, Size: it.Size, Proxies: it.Proxies, Groups: it.Groups}
+	old := it.version()
 	it.Updated, it.Size, it.Proxies, it.Groups = it.Prev.Updated, it.Prev.Size, it.Prev.Proxies, it.Prev.Groups
-	it.Prev = &old
+	it.Converted, it.Skipped = it.Prev.Converted, it.Prev.Skipped
+	it.Prev = old
 	it.LastError = ""
 	delete(next.Retries, uid)
 	err = m.commitLocked(next, itemWrite{uid: uid, data: cur, prev: true}, itemWrite{uid: uid, data: prev})
@@ -315,15 +339,7 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 	var content []byte
 	switch np.Type {
 	case TypeRemote:
-		f, err := Fetch(ctx, np.URL, m.fetchOptions(np.Option))
-		if err != nil && !np.Option.WithProxy && m.proxyAddr() != "" {
-			// Subscriptions are often blocked where the proxy is needed.
-			opt := np.Option
-			opt.WithProxy = true
-			if f2, err2 := Fetch(ctx, np.URL, m.fetchOptions(opt)); err2 == nil {
-				f, err = f2, nil
-			}
-		}
+		f, err := m.fetchSubscription(ctx, np.URL, np.Option)
 		if err != nil {
 			return Profile{}, err
 		}
@@ -403,62 +419,96 @@ func (m *Manager) proxyAddr() string {
 	return m.ProxyAddr()
 }
 
-func (m *Manager) fetchOptions(o Option) FetchOptions {
-	fo := FetchOptions{UserAgent: o.UserAgent, Insecure: o.Insecure, Timeout: time.Duration(o.TimeoutSeconds) * time.Second}
-	if o.WithProxy {
-		if addr := m.proxyAddr(); addr != "" {
-			fo.Proxy = "http://" + addr
-		}
+var ErrProxyUnavailable = errors.New("subscription requires the proxy, but the mixed listener is not ready")
+
+// A forced proxy is a constraint, never a hint. Resolve its address only
+// once per attempt: the core can disappear during a reload.
+func (m *Manager) fetchSubscription(ctx context.Context, url string, o Option) (*Fetched, error) {
+	fo := FetchOptions{UserAgent: o.UserAgent, Insecure: o.Insecure}
+	if o.TimeoutSeconds > 0 {
+		fo.Timeout = time.Duration(min(o.TimeoutSeconds, 3600)) * time.Second
 	}
-	return fo
+	if o.WithProxy {
+		addr := m.proxyAddr()
+		if addr == "" {
+			return nil, ErrProxyUnavailable
+		}
+		fo.Proxy = "http://" + addr
+		return Fetch(ctx, url, fo)
+	}
+	// A 403 does not authorize a second transport. Even a URL without a
+	// query or userinfo may contain the entire subscription token in its path.
+	return Fetch(ctx, url, fo)
 }
 
 // Update downloads a remote profile again. withProxy forces the download
 // through the core's proxy (true), directly (false), or as the profile
 // says (nil).
 func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Profile, error) {
-	if _, busy := m.updating.LoadOrStore(uid, struct{}{}); busy {
+	m.mu.Lock()
+	if m.updating[uid] != nil {
+		m.mu.Unlock()
 		return Profile{}, errors.New("the profile is updating already")
 	}
-	defer m.updating.Delete(uid)
-	p, err := m.Get(uid)
-	if err != nil {
-		return Profile{}, err
+	i := m.find(uid)
+	if i < 0 {
+		m.mu.Unlock()
+		return Profile{}, ErrNotFound
 	}
+	p := m.index.Items[i]
 	if p.Type != TypeRemote {
+		m.mu.Unlock()
 		return Profile{}, errors.New("only remote profiles update")
 	}
+	flight := &updateFlight{profile: p}
+	m.updating[uid] = flight
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.updating, uid)
+		m.mu.Unlock()
+	}()
 	opt := p.Option
 	if withProxy != nil {
 		opt.WithProxy = *withProxy
 	}
-	f, err := Fetch(ctx, p.URL, m.fetchOptions(opt))
-	if err != nil && withProxy == nil && !opt.WithProxy && m.proxyAddr() != "" {
-		opt.WithProxy = true
-		if f2, err2 := Fetch(ctx, p.URL, m.fetchOptions(opt)); err2 == nil {
-			f, err = f2, nil
-		}
+	f, err := m.fetchSubscription(ctx, p.URL, opt)
+	if err == nil {
+		err = f.refreshErr
 	}
 	if err != nil {
-		m.updateFailed(uid, p.URL, err)
+		if ctx.Err() == nil && !errors.Is(err, ErrProxyUnavailable) {
+			m.updateFailed(uid, p.URL, err)
+		}
 		return Profile{}, err
 	}
 	// All fields populated by applyFetched are refresh metadata. Only a
 	// changed normalized body warrants a sync, independently of rollback.
 	m.mu.Lock()
-	i := m.find(uid)
-	if i < 0 || m.index.Items[i].Type != TypeRemote || m.index.Items[i].URL != p.URL {
+	i = m.find(uid)
+	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
-		return Profile{}, ErrNotFound
+		return Profile{}, err
+	}
+	if i < 0 || flight.stale {
+		m.mu.Unlock()
+		if i < 0 {
+			return Profile{}, ErrNotFound
+		}
+		return Profile{}, errors.New("the profile changed during download")
 	}
 	next := m.draft()
 	it := &next.Items[i]
 	old, readErr := m.readContent(uid)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		m.mu.Unlock()
+		return Profile{}, errors.New("cannot read the current profile for rollback")
+	}
 	bodyChanged := readErr != nil || !bytes.Equal(old, f.Content)
 	var writes []itemWrite
 	if readErr == nil && len(old) > 0 && bodyChanged {
 		writes = append(writes, itemWrite{uid: uid, data: old, prev: true})
-		it.Prev = &Version{Updated: it.Updated, Size: it.Size, Proxies: it.Proxies, Groups: it.Groups}
+		it.Prev = it.version()
 	}
 	writes = append(writes, itemWrite{uid: uid, data: f.Content})
 	applyFetched(it, f)
@@ -481,7 +531,7 @@ func (m *Manager) updateFailed(uid, url string, err error) {
 	failedAt := time.Now()
 	m.mu.Lock()
 	i := m.find(uid)
-	if i < 0 || m.index.Items[i].Type != TypeRemote || m.index.Items[i].URL != url {
+	if i < 0 || m.updating[uid].stale || m.index.Items[i].URL != url {
 		m.mu.Unlock()
 		return
 	}
@@ -490,7 +540,7 @@ func (m *Manager) updateFailed(uid, url string, err error) {
 	if next.Retries == nil {
 		next.Retries = make(map[string]retryState)
 	}
-	step := min(next.Retries[uid].Step+1, len(retryMinutes))
+	step := min(max(next.Retries[uid].Step, 0), len(retryMinutes)-1) + 1
 	next.Retries[uid] = retryState{FailedAt: failedAt, Step: step}
 	saved := m.commitLocked(next) == nil
 	m.mu.Unlock()
@@ -533,24 +583,36 @@ func (m *Manager) NextUpdate(uid string) time.Time {
 	return time.Time{}
 }
 
-// RunScheduler updates due profiles every minute until ctx ends. report
-// is told about each update.
-func (m *Manager) RunScheduler(ctx context.Context, report func(uid string, err error)) {
-	t := time.NewTicker(time.Minute)
-	defer t.Stop()
-	for {
-		for _, uid := range m.Due(time.Now()) {
-			uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			_, err := m.Update(uctx, uid, nil)
-			cancel()
-			if report != nil {
-				report(uid, err)
-			}
+// An unavailable mixed listener is a startup dependency, not a failed
+// download. Leave that profile due and continue with independent updates.
+func (m *Manager) updateDue(ctx context.Context, report func(uid string, err error)) time.Duration {
+	delay := time.Minute
+	for _, uid := range m.Due(time.Now()) {
+		if ctx.Err() != nil {
+			break
 		}
+		uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		_, err := m.Update(uctx, uid, nil)
+		cancel()
+		if errors.Is(err, ErrProxyUnavailable) {
+			delay = 5 * time.Second
+			continue
+		}
+		if report != nil {
+			report(uid, err)
+		}
+	}
+	return delay
+}
+
+// RunScheduler reports completed updates until ctx ends.
+func (m *Manager) RunScheduler(ctx context.Context, report func(uid string, err error)) {
+	for {
+		delay := m.updateDue(ctx, report)
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(delay):
 		}
 	}
 }
@@ -583,6 +645,7 @@ func (m *Manager) Patch(uid string, p Patch) (Profile, error) {
 	if p.URL != nil && it.Type == TypeRemote {
 		it.URL = strings.TrimSpace(*p.URL)
 		if it.URL != before.URL {
+			it.Home, it.Usage, it.Suggested = "", nil, 0
 			delete(next.Retries, uid)
 			it.LastError = ""
 		}
@@ -627,6 +690,7 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 	it.Updated = time.Now().Unix()
 	it.Size = len(content)
 	if it.IsProfile() {
+		it.Converted, it.Skipped = false, 0
 		if cfg, err := yamlx.Parse(content); err == nil {
 			it.Proxies, it.Groups = countOf(cfg)
 		}
@@ -872,16 +936,23 @@ func (m *Manager) setCurrent(uid string, schedule bool) error {
 // RecordSelection remembers the selection of a group in the current
 // profile.
 func (m *Manager) RecordSelection(group, now string) {
+	p, _ := m.Current()
+	_ = m.RecordSelectionFor(p.UID, group, now)
+}
+
+// RecordSelectionFor follows the profile that was active in the core,
+// not a different profile selected while the IPC call was in flight.
+func (m *Manager) RecordSelectionFor(uid, group, now string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	i := m.find(m.index.Current)
-	if i < 0 {
-		return
+	i := m.find(uid)
+	if uid == "" || i < 0 {
+		return ErrNotFound
 	}
 	sel := slices.Clone(m.index.Items[i].Selected)
 	if j := slices.IndexFunc(sel, func(s Selected) bool { return s.Name == group }); j >= 0 {
 		if sel[j].Now == now {
-			return
+			return nil
 		}
 		sel[j].Now = now
 	} else {
@@ -889,7 +960,7 @@ func (m *Manager) RecordSelection(group, now string) {
 	}
 	next := m.draft()
 	next.Items[i].Selected = sel
-	_ = m.commitLocked(next)
+	return m.commitLocked(next)
 }
 
 // Bundle is every item with its content, for backups and sync.
@@ -947,6 +1018,9 @@ func (m *Manager) Import(b Bundle) error {
 		if !validUID(p.UID) || keep[p.UID] {
 			return fmt.Errorf("invalid item %q", p.UID)
 		}
+		if _, ok := b.Contents[p.UID]; !ok {
+			return fmt.Errorf("missing content for %q", p.UID)
+		}
 		keep[p.UID] = true
 	}
 	writes := make([]itemWrite, 0, len(b.Contents))
@@ -966,6 +1040,11 @@ func (m *Manager) Import(b Bundle) error {
 			keep[p.UID] = true
 		}
 	}
+	// Bundles contain no previous bodies.
+	for i := range b.Index.Items {
+		p := &b.Index.Items[i]
+		p.Home, p.Prev = safeHome(p.Home), nil
+	}
 	changed := m.OnSyncChange != nil && !m.sameSyncItemsLocked(b)
 	next := diskIndex{Index: b.Index}
 	if err := m.commitLocked(next, writes...); err != nil {
@@ -975,6 +1054,8 @@ func (m *Manager) Import(b Bundle) error {
 	for _, p := range old {
 		if !keep[p.UID] {
 			m.removeFilesLocked(p.UID)
+		} else if p.Prev != nil {
+			_ = os.Remove(m.prevPath(p.UID))
 		}
 	}
 	m.mu.Unlock()
@@ -994,15 +1075,27 @@ func (m *Manager) UpsertItem(p *Profile, uid string, content []byte) error {
 	}
 	m.mu.Lock()
 	next := m.draft()
+	incoming := *p
+	incoming.Home, incoming.Prev = safeHome(p.Home), nil
 	if i := m.find(uid); i >= 0 {
-		if next.Items[i].URL != p.URL || p.Type != TypeRemote {
-			delete(next.Retries, uid)
+		previous := next.Items[i]
+		if previous.IsProfile() != p.IsProfile() {
+			m.mu.Unlock()
+			return errors.New("cannot change profile kind")
 		}
-		next.Items[i] = *p
+		if previous.URL != p.URL || p.Type != TypeRemote {
+			delete(next.Retries, uid)
+		} else {
+			incoming.Prev = previous.Prev
+		}
+		next.Items[i] = incoming
 	} else {
-		next.Items = append(next.Items, *p)
+		next.Items = append(next.Items, incoming)
 	}
 	err := m.commitLocked(next, itemWrite{uid: uid, data: content})
+	if err == nil && incoming.Prev == nil {
+		_ = os.Remove(m.prevPath(uid))
+	}
 	m.mu.Unlock()
 	if err == nil {
 		m.changed(uid, true)
@@ -1010,7 +1103,7 @@ func (m *Manager) UpsertItem(p *Profile, uid string, content []byte) error {
 	return err
 }
 
-// SetCurrentQuiet sets the current profile without checks, as sync does.
+// SetCurrentQuiet sets or clears the current profile without scheduling sync.
 func (m *Manager) SetCurrentQuiet(uid string) error {
 	m.mu.Lock()
 	next := m.index

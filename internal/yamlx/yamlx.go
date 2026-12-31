@@ -353,6 +353,9 @@ func Parse(data []byte) (*Map, error) {
 
 // ParseValue decodes a YAML document of any shape.
 func ParseValue(data []byte) (any, error) {
+	if len(data) > maxInputBytes {
+		return nil, errors.New("YAML input exceeds size limit")
+	}
 	var doc yaml.Node
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&doc); err != nil {
@@ -360,6 +363,13 @@ func ParseValue(data []byte) (any, error) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("multiple YAML documents are not supported")
 	}
 	if doc.Kind == 0 {
 		return nil, nil
@@ -369,17 +379,37 @@ func ParseValue(data []byte) (any, error) {
 }
 
 type converter struct {
-	seen  map[*yaml.Node]bool // aliases being expanded, to stop cycles
-	nodes int
+	seen map[*yaml.Node]bool // aliases being expanded, to stop cycles
+	budget
 }
 
-const maxNodes = 4 << 20 // bounds alias expansion ("billion laughs")
+const (
+	maxInputBytes  = 32 << 20 // subscription download limit
+	maxScalarBytes = 32 << 20
+	maxOutputBytes = 64 << 20
+	maxDepth       = 128
+	maxNodes       = 1 << 20
+)
+
+// Count every occurrence, not just distinct anchors. A single large scalar
+// reused across a short sequence can exhaust memory long before maxNodes.
+type budget struct{ depth, nodes, scalarBytes int }
+
+func (b *budget) enter(size int) error {
+	b.depth++
+	b.nodes++
+	if b.depth > maxDepth || b.nodes > maxNodes || size > maxScalarBytes-b.scalarBytes {
+		return errors.New("YAML depth or expansion limit exceeded")
+	}
+	b.scalarBytes += size
+	return nil
+}
 
 func (c *converter) value(n *yaml.Node) (any, error) {
-	c.nodes++
-	if c.nodes > maxNodes {
-		return nil, errors.New("the document expands to too many nodes")
+	if err := c.enter(len(n.Value)); err != nil {
+		return nil, err
 	}
+	defer func() { c.depth-- }()
 	switch n.Kind {
 	case yaml.DocumentNode:
 		if len(n.Content) == 0 {
@@ -416,7 +446,11 @@ func (c *converter) mapping(n *yaml.Node) (*Map, error) {
 	var merges []*Map
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		kn, vn := n.Content[i], n.Content[i+1]
-		if kn.Kind == yaml.ScalarNode && kn.Value == "<<" && kn.Tag != "!!str" {
+		if kn.Kind == yaml.ScalarNode && kn.Value == "<<" && kn.Tag == "!!merge" {
+			if merges != nil {
+				return nil, fmt.Errorf("line %d: duplicate merge key", kn.Line)
+			}
+			merges = []*Map{}
 			v, err := c.value(vn)
 			if err != nil {
 				return nil, err
@@ -426,20 +460,28 @@ func (c *converter) mapping(n *yaml.Node) (*Map, error) {
 				merges = append(merges, v)
 			case []any:
 				for _, e := range v {
-					if em, ok := e.(*Map); ok {
-						merges = append(merges, em)
+					em, ok := e.(*Map)
+					if !ok {
+						return nil, fmt.Errorf("line %d: a merge sequence needs mappings", kn.Line)
 					}
+					merges = append(merges, em)
 				}
 			default:
 				return nil, fmt.Errorf("line %d: a merge key needs a mapping", kn.Line)
 			}
 			continue
 		}
+		if kn.Kind != yaml.ScalarNode && (kn.Kind != yaml.AliasNode || kn.Alias.Kind != yaml.ScalarNode) {
+			return nil, fmt.Errorf("line %d: expected a scalar key", kn.Line)
+		}
 		kv, err := c.value(kn)
 		if err != nil {
 			return nil, err
 		}
 		key := keyString(kv)
+		if m.Has(key) {
+			return nil, fmt.Errorf("line %d: duplicate mapping key", kn.Line)
+		}
 		v, err := c.value(vn)
 		if err != nil {
 			return nil, err
@@ -450,7 +492,8 @@ func (c *converter) mapping(n *yaml.Node) (*Map, error) {
 	for _, mm := range merges {
 		for _, k := range mm.keys {
 			if !m.Has(k) {
-				m.Set(k, CloneValue(mm.vals[k]))
+				// Alias expansion already built a private tree for this merge.
+				m.Set(k, mm.vals[k])
 			}
 		}
 	}
@@ -516,13 +559,22 @@ func typeName(v any) string {
 	}
 }
 
+type outputBuffer struct{ bytes.Buffer }
+
+func (b *outputBuffer) Write(p []byte) (int, error) {
+	if len(p) > maxOutputBytes-b.Len() {
+		return 0, errors.New("YAML output exceeds size limit")
+	}
+	return b.Buffer.Write(p)
+}
+
 // Marshal encodes a tree value as YAML with two-space indentation.
 func Marshal(v any) ([]byte, error) {
 	n, err := toNode(v)
 	if err != nil {
 		return nil, err
 	}
-	var buf bytes.Buffer
+	var buf outputBuffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
 	if err := enc.Encode(n); err != nil {
@@ -538,6 +590,34 @@ func Marshal(v any) ([]byte, error) {
 func (m *Map) MarshalYAML() (any, error) { return toNode(m) }
 
 func toNode(v any) (*yaml.Node, error) {
+	var b budget
+	return b.node(v)
+}
+
+func (b *budget) node(v any) (*yaml.Node, error) {
+	switch raw := v.(type) {
+	case map[string]any:
+		if len(raw) > (maxNodes-b.nodes)/2 {
+			return nil, errors.New("too many YAML mapping keys")
+		}
+		// Convert only this level so nested maps share the same budget.
+		m := &Map{vals: raw}
+		for k := range raw {
+			m.keys = append(m.keys, k)
+		}
+		slices.Sort(m.keys)
+		v = m
+	case []string:
+		if len(raw) > maxNodes-b.nodes {
+			return nil, errors.New("too many YAML sequence entries")
+		}
+		v = FromStd(raw)
+	}
+	s, _ := v.(string)
+	if err := b.enter(len(s)); err != nil {
+		return nil, err
+	}
+	defer func() { b.depth-- }()
 	switch v := v.(type) {
 	case *Map:
 		n := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
@@ -545,11 +625,11 @@ func toNode(v any) (*yaml.Node, error) {
 			return n, nil
 		}
 		for _, k := range v.keys {
-			kn := &yaml.Node{}
-			if err := kn.Encode(k); err != nil {
+			kn, err := b.node(k)
+			if err != nil {
 				return nil, err
 			}
-			vn, err := toNode(v.vals[k])
+			vn, err := b.node(v.vals[k])
 			if err != nil {
 				return nil, err
 			}
@@ -559,22 +639,31 @@ func toNode(v any) (*yaml.Node, error) {
 	case []any:
 		n := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 		for _, e := range v {
-			en, err := toNode(e)
+			en, err := b.node(e)
 			if err != nil {
 				return nil, err
 			}
 			n.Content = append(n.Content, en)
 		}
 		return n, nil
-	case map[string]any, []string:
-		return toNode(FromStd(v))
-	default:
-		n := &yaml.Node{}
-		if err := n.Encode(v); err != nil {
-			return nil, err
+	case string:
+		// Node.Encode marshals and reparses its input, which can both turn
+		// a literal << into !!merge and allocate an unbounded escaped copy
+		// before the output writer gets a chance to enforce its limit.
+		if v == "<<" {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: v}, nil
 		}
-		return n, nil
+		if len(v) > 4096 {
+			n := &yaml.Node{}
+			n.SetString(v)
+			return n, nil
+		}
 	}
+	n := &yaml.Node{}
+	if err := n.Encode(v); err != nil {
+		return nil, err
+	}
+	return n, nil
 }
 
 // MarshalJSON writes the map with its keys in order.

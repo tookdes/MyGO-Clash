@@ -2,7 +2,27 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.7
+
+- 混合端口检查失败时撤销未就绪的 TUN，拒绝不支持本机回环访问的绑定地址。调整外部控制器不再重启内部控制连接。使用特权服务的用户请手动更新服务。/ Roll back TUN when the mixed listener fails verification, reject incompatible binds and keep private IPC open across controller changes. Manually update an installed helper to use the new core.
+- Windows 安装器按随包清单清理文件；修复日志写入失败导致内核输出中断，改进服务更新、注销和 macOS 多网卡代理恢复。/ Remove only packaged files on Windows, keep child output flowing after log errors and improve helper updates, sign-out and multi-service proxy recovery on macOS.
+- 修复 Wi-Fi 规则联动、服务晚启动、TUN 恢复时的 WebRTC 策略和延迟加载节点的优先级探测。后台降低连接采样频率，打开窗口立即恢复。/ Fix Wi-Fi switches, late helper startup, WebRTC policy during TUN recovery and priority checks for late providers. Slow background polling and refresh on foreground use.
+- 使用代理更新的订阅会等待内核就绪；兼容数字节点名和有效的跳跃端口，禁止订阅注入全局根证书。损坏的历史设置在修复前保留备份。/ Wait for the core before proxy-only refreshes, support numeric node names and valid port hopping, block profile-supplied global trust anchors and back up legacy settings before repair.
+- EasyTier 通过当前组网节点解析名称，无法确认的内网名称不再转发到公共 DNS。修复内嵌 Tailscale 改名和 TCP 半关闭时的响应截断。/ Resolve known EasyTier peers locally without sending unknown mesh names to public DNS. Fix embedded Tailscale renames and truncated responses after TCP half-close.
+- WebDAV 支持弱 ETag、离线删除和保留双方的冲突副本；轮换密钥时可从提交中断恢复。建议所有同步设备升级后再执行轮换。/ Handle weak ETags, offline deletions and keep-both copies. Recover interrupted key rotation; update all syncing clients before rotating keys.
+
 ## 1.2.5-test.6
+
+- Windows 默认开启系统代理守卫，使用系统变更通知和定时检查恢复被关闭或替换的代理。旧版使用「守卫关闭、间隔 30 秒」的配置将改为开启、间隔 5 秒；系统代理开关本身不变。守卫开关和间隔不再跨设备同步。/ Enable the Windows proxy guard by default and repair disabled or replaced proxies on system notifications and periodic checks. Upgrade the old off/30s guard setting to on/5s without changing whether the proxy is enabled. Keep guard preferences on this device.
+- 修复切换配置时启用系统代理不生效、首次写入失败后不再尝试和自动恢复后开关状态滞后。/ Honor proxy changes made during a configuration switch, retry failed enables when guarded and refresh the displayed state after repair.
+
+- 内核下发配置前检查新端口；回执丢失时核对本次提交，临时失败自动退避重试。运行中检查本机混合代理握手，连续失败后尝试单独恢复监听。/ Check new ports before applying, reconcile interrupted replies and retry transient failures with backoff. Check the local mixed proxy handshake and repair its listener after repeated failures.
+- 订阅下载只使用选定的连接方式。更新时拒绝空节点或明显异常的替换，深链改为打开导入确认。限制覆写脚本、YAML 展开和 EasyTier 自动学习的网段。/ Respect the chosen download route, reject empty or malformed refreshes and review deep links before import. Limit script access, YAML expansion and learned EasyTier routes.
+- 本机控制器和局域网凭据加密保存，不再随设置同步。修复密钥环回退与 Linux 系统代理恢复，收紧服务身份、同步对象与更新包校验。新安装默认关闭 Agent 控制。/ Seal local controller and LAN credentials and exclude them from settings sync. Fix keyring fallback and Linux proxy restoration. Strengthen service, sync and update verification. Agent control is opt-in on new installations.
+
+- 唤醒后和运行中核对 TUN 网卡、地址与自动路由；新服务可单独重建 TUN，无须重启普通代理或重载节点提供器。已安装早期 test.6 服务的用户需手动更新服务才能使用这项恢复。/ Check the TUN interface, addresses and automatic routes after wake and during use. The new service can reopen TUN without restarting the mixed proxy or reloading providers. Manually refresh earlier test.6 services to use this recovery path.
+- 强制代理下载订阅时不再回退直连。动态代理组为空时默认拒绝连接，保留明确指定的后备策略；空规则集会提示。无订阅且未配置独立组网时，规则模式不再默认直连。/ Proxy-only subscription downloads never fall back to direct. Empty dynamic groups reject by default unless a fallback was specified, and empty rule providers are reported. Rule mode no longer defaults to direct without a profile or standalone mesh.
+- 系统代理保护在连续失败后仍会重试，退出时重试恢复。修复服务启动回执丢失后的身份确认、下载阻塞内核退出及 Linux 自动防火墙配置导致的退出。/ Proxy protection keeps retrying after repeated failures and retries restoration on exit. Fix launch ownership after lost replies, shutdown blocked by downloads, and Linux exits caused by automatic iptables configuration.
 
 - 合入 macOS 唤醒修复（`e691fa4`）：服务短暂失联时保留原有特权内核，恢复后重新接管；网卡暂未就绪时限次重试。手动关闭 TUN 或切换内核模式会取消旧请求。/ Integrates the macOS wake fix (`e691fa4`): retain the privileged core during a temporary service outage, restore takeover when it returns, and retry a failed TUN listener a limited number of times. Disabling TUN or changing the core mode supersedes pending recovery.
 - 更新源和验签密钥改为本 Fork 独立管理。旧版特权服务需要手动更新到协议 9，更新前 TUN 不可用。/ This fork now uses its own release feed and verification key. Manually update older privileged services to revision 9 before using TUN.

@@ -22,6 +22,9 @@ const TokenHeader = "X-MyGO-Clash-Token"
 // CallPath is where the socket takes calls: POST {"method", "args"}.
 const CallPath = "/v1/call"
 
+const MaxRequestBytes = 1 << 20
+const MaxResponseBytes = 32 << 20
+
 // Request is a call of a method.
 type Request struct {
 	Method string          `json:"method"`
@@ -93,6 +96,7 @@ func Dial(ctx context.Context, targets []Target) (*Client, error) {
 		}
 		sock := t.Socket
 		return &Client{Target: t, token: strings.TrimSpace(string(token)), hc: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{IdleConnTimeout: 30 * time.Second, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return d.DialContext(ctx, "unix", sock)
 			}},
@@ -124,11 +128,15 @@ func (c *Client) CallRaw(ctx context.Context, method string, args any) (json.Raw
 		}
 		req.Args = b
 	}
-	body, _ := json.Marshal(req)
+	body, err := json.Marshal(req)
+	if err != nil || len(body) > MaxRequestBytes {
+		return nil, errors.New("invalid or oversized control request")
+	}
 	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://mygo-clash"+CallPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
+	hr.GetBody = nil // never replay this POST
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set(TokenHeader, c.token)
 	resp, err := c.hc.Do(hr)
@@ -136,16 +144,16 @@ func (c *Client) CallRaw(ctx context.Context, method string, args any) (json.Raw
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	var r Response
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(data)))
+	if len(data) > MaxResponseBytes || json.Unmarshal(data, &r) != nil {
+		return nil, fmt.Errorf("invalid control response (HTTP %d)", resp.StatusCode)
 	}
 	if r.Error != "" {
-		return nil, errors.New(r.Error)
+		return nil, errors.New(ScrubURLs(r.Error))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New(resp.Status)

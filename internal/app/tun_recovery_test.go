@@ -249,7 +249,10 @@ func TestWakeTimeoutThenLateInterface(t *testing.T) {
 	}
 	await(probeLost)
 	a.startMu.Lock() // the wake probe must finish without a replacement
-	preserved := a.core.Client() == before && a.snapshot().Tun && a.stopCoreRetry != nil && l.starts.Load() == 1
+	// This legacy helper reported only tunEnabled at apply time, not the
+	// actual OS device. Keep the mixed proxy but don't promise takeover.
+	s := a.snapshot()
+	preserved := a.core.Client() == before && s.Ready && !s.Tun && s.ConfigError == errTunProbe.Error() && a.stopCoreRetry != nil && l.starts.Load() == 1
 	a.startMu.Unlock()
 	if !preserved {
 		t.Fatal("wake retired the active service on a transient timeout")

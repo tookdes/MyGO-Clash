@@ -8,6 +8,57 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
+func TestMeshDNSDoesNotUsePublicFallback(t *testing.T) {
+	for _, mode := range []string{"native", "stub", "stub-empty"} {
+		cfg, err := yamlx.Parse([]byte(`dns:
+  enable: true
+  nameserver: [system]
+  direct-nameserver: [192.0.2.5]
+  proxy-server-nameserver: [system]
+  nameserver-policy:
+    '+.et.net': system
+    'PRIVATE.ET.NET,public.invalid': 192.0.2.1
+    '*.ts.net': 192.0.2.1
+  proxy-server-nameserver-policy:
+    '+.et.net': 192.0.2.1
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ApplyMesh(cfg, &Tailnet{Mode: "system", MagicDNS: true}, EasyTier{Mode: "external", MagicDNS: true}); err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case "native":
+			AvoidSystemDNS(cfg)
+		case "stub":
+			AvoidStubDNS(cfg, []string{"192.0.2.2"})
+		case "stub-empty":
+			AvoidStubDNS(cfg, nil)
+		}
+		d := cfg.Map("dns")
+		if d.Value("direct-nameserver-follow-policy") != true || d.Map("nameserver-policy").String("public.invalid") != "192.0.2.1" {
+			t.Fatal(d.ToStd())
+		}
+		for _, key := range []string{"nameserver-policy", "proxy-server-nameserver-policy"} {
+			if key == "proxy-server-nameserver-policy" && !d.Has("proxy-server-nameserver") {
+				continue
+			}
+			p := d.Map(key)
+			if p.String("+.et.net") != "rcode://name_error" || p.String("+.ts.net") != MagicDNSIP || p.Has("PRIVATE.ET.NET,public.invalid") || p.Has("*.ts.net") {
+				t.Fatal(p.ToStd())
+			}
+		}
+		b, err := yamlx.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mihomo.Parse(b); err != nil {
+			t.Fatalf("%s: %v\n%s", mode, err, b)
+		}
+	}
+}
+
 // Parsing YAML alone does not check filter actions, and inspecting the
 // resulting strings alone does not check whitelist inversion or rule order.
 func TestMeshRealIPWithMihomo(t *testing.T) {

@@ -14,9 +14,18 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"golang.org/x/mod/semver"
 
 	"github.com/mygo-clash/mygo-clash/internal/service"
 )
+
+// An unknown version, a newer helper or a build metadata change is not
+// evidence that an automatic upgrade can succeed.
+func serviceBehind(installed, app string) bool {
+	v := "v" + strings.TrimPrefix(installed, "v")
+	target := "v" + strings.TrimPrefix(app, "v")
+	return semver.IsValid(v) && semver.IsValid(target) && semver.Compare(v, target) < 0
+}
 
 // updateServiceQuietly brings a service of an older version up to the
 // app's, without asking for an administrator, once a launch: it downloads
@@ -26,19 +35,21 @@ import (
 // When it fails, the service stays as it is, and the settings still offer
 // to update it with an administrator.
 func (a *App) updateServiceQuietly(svc ServiceState) {
-	if mygo.IsDev() || strings.Contains(Version, "-test.") || !svc.Installed || svc.Error != "" || !(svc.Behind || svc.Outdated) {
+	if mygo.IsDev() || strings.Contains(Version, "-test.") || !svc.Installed || svc.Error != "" || !serviceBehind(svc.Version, Version) {
 		return
 	}
 	if !a.serviceUpdate.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
 		defer cancel()
 		a.svcUpdating.Store(true)
 		defer func() {
 			a.svcUpdating.Store(false)
-			a.checkService(context.Background())
+			if a.ctx.Err() == nil {
+				a.checkService(a.ctx)
+			}
 		}()
 		a.checkService(ctx)
 		if err := a.updateService(ctx); err != nil {

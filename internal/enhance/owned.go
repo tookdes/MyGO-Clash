@@ -68,14 +68,26 @@ type Tun struct {
 var controlKeys = []string{
 	"external-controller", "external-controller-cors", "secret",
 	"mixed-port", "socks-port", "port", "redir-port", "tproxy-port",
-	"mode", "allow-lan", "log-level", "ipv6", "unified-delay",
+	"mode", "allow-lan", "log-level", "ipv6", "unified-delay", "tcp-concurrent",
+	"geo-auto-update", "geo-update-interval", "geox-url",
 }
 
-// tunKeys are the keys of the tun section the app owns.
-var tunKeys = []string{
-	"enable", "stack", "device", "dns-mode", "auto-route", "strict-route", "auto-detect-interface",
-	"auto-redirect", "dns-hijack", "mtu", "route-exclude-address",
+// The embedded core accepts both current and legacy route keys. None may
+// supplement the app's exclusions (including an explicitly empty list).
+var tunRouteKeys = []string{
+	"route-address", "route-address-set", "route-exclude-address", "route-exclude-address-set",
+	"inet4-route-address", "inet6-route-address", "inet4-route-exclude-address", "inet6-route-exclude-address",
+	"include-interface", "exclude-interface", "include-uid", "exclude-uid", "include-uid-range", "exclude-uid-range",
+	"exclude-src-port", "exclude-src-port-range", "exclude-dst-port", "exclude-dst-port-range",
+	"include-package", "exclude-package", "include-android-user", "include-mac-address", "exclude-mac-address",
+	"iproute2-table-index", "iproute2-rule-index", "auto-redirect-input-mark", "auto-redirect-output-mark",
+	"auto-redirect-iproute2-fallback-rule-index", "loopback-address", "file-descriptor",
 }
+
+var tunKeys = slices.Concat(tunRouteKeys, []string{
+	"enable", "stack", "device", "dns-mode", "auto-route", "strict-route", "auto-detect-interface",
+	"auto-redirect", "dns-hijack", "mtu",
+})
 
 func strList(s []string) []any {
 	out := make([]any, len(s))
@@ -121,6 +133,8 @@ func ApplyBase(cfg *yamlx.Map, b Base) {
 	cfg.Set("log-level", b.LogLevel)
 	cfg.Set("unified-delay", b.UnifiedDelay)
 	cfg.Set("tcp-concurrent", b.TCPConcurrent)
+	cfg.Delete("geox-url")
+	DefaultGeoX(cfg, b.GeoMirror)
 	cfg.Set("geo-auto-update", b.GeoAutoUpdate)
 	if b.GeoAutoUpdate {
 		interval := b.GeoUpdateInterval
@@ -150,13 +164,15 @@ func ApplyBase(cfg *yamlx.Map, b Base) {
 	}
 	// The core serves its API on a private socket it is given at start;
 	// the profile's own sockets are of no use.
-	cfg.Delete("external-controller-unix")
-	cfg.Delete("external-controller-pipe")
-	cfg.Delete("external-controller-tls")
-	cfg.Delete("external-ui")
-	cfg.Delete("external-ui-url")
+	for _, key := range blockedRuntimeKeys {
+		cfg.Delete(key)
+	}
+	cfg.Map("dns").Delete("listen")
 
 	tun := cfg.EnsureMap("tun")
+	for _, key := range tunRouteKeys {
+		tun.Delete(key)
+	}
 	t := b.Tun
 	tun.Set("enable", t.Enable)
 	tun.Set("stack", t.Stack)
@@ -267,7 +283,7 @@ func isSet(v any) bool {
 	case nil:
 		return false
 	case bool:
-		return v
+		return true // false is an explicit DNS setting, not an empty value
 	case string:
 		return v != ""
 	case []any:
@@ -283,17 +299,30 @@ func isSet(v any) bool {
 // them and before extensions run, so that it can tell which fields an
 // extension tried to change and write them back.
 type Owned struct {
-	control *yamlx.Map
-	tun     *yamlx.Map
-	dns     *yamlx.Map
-	hosts   any
+	controls []string
+	control  *yamlx.Map
+	tun      *yamlx.Map
+	dns      *yamlx.Map
+	hosts    any
 }
 
 // Capture snapshots the owned fields of cfg. dnsApplied is what
 // ApplyDNSOverride returned.
 func Capture(cfg *yamlx.Map, dnsApplied *yamlx.Map) Owned {
+	return Base{Interface: cfg.String("interface-name"), FindProcessMode: cfg.String("find-process-mode")}.Capture(cfg, dnsApplied)
+}
+
+// Capture distinguishes explicit app settings from optional profile defaults.
+func (b Base) Capture(cfg, dnsApplied *yamlx.Map) Owned {
 	o := Owned{control: yamlx.NewMap(), tun: yamlx.NewMap(), dns: yamlx.NewMap()}
-	for _, k := range controlKeys {
+	o.controls = slices.Clone(controlKeys)
+	if b.Interface != "" {
+		o.controls = append(o.controls, "interface-name")
+	}
+	if b.FindProcessMode != "" {
+		o.controls = append(o.controls, "find-process-mode")
+	}
+	for _, k := range o.controls {
 		if v, ok := cfg.Get(k); ok {
 			o.control.Set(k, yamlx.CloneValue(v))
 		}
@@ -308,6 +337,13 @@ func Capture(cfg *yamlx.Map, dnsApplied *yamlx.Map) Owned {
 	if d := dnsApplied.Map("dns"); d != nil {
 		o.dns = d.Clone()
 	}
+	if enabled, _ := o.tun.Bool("enable"); enabled {
+		for _, k := range []string{"enable", "ipv6", "enhanced-mode", "fake-ip-range", "fake-ip-range6"} {
+			if v, ok := cfg.Map("dns").Get(k); ok {
+				o.dns.Set(k, yamlx.CloneValue(v))
+			}
+		}
+	}
 	if h, ok := dnsApplied.Get("hosts"); ok {
 		o.hosts = yamlx.CloneValue(h)
 	}
@@ -318,7 +354,7 @@ func Capture(cfg *yamlx.Map, dnsApplied *yamlx.Map) Owned {
 // snapshot: the writes Enforce will discard.
 func (o Owned) Changed(cfg *yamlx.Map) []string {
 	var keys []string
-	for _, k := range controlKeys {
+	for _, k := range o.controls {
 		want, had := o.control.Get(k)
 		got, has := cfg.Get(k)
 		if had != has || (had && !yamlx.Equal(want, got)) {
@@ -326,8 +362,9 @@ func (o Owned) Changed(cfg *yamlx.Map) []string {
 		}
 	}
 	tun := cfg.Map("tun")
-	for _, k := range o.tun.Keys() {
-		if got, ok := tun.Get(k); !ok || !yamlx.Equal(o.tun.Value(k), got) {
+	for _, k := range tunKeys {
+		want, had := o.tun.Get(k)
+		if got, ok := tun.Get(k); ok != had || (had && !yamlx.Equal(want, got)) {
 			keys = append(keys, "tun."+k)
 		}
 	}
@@ -345,7 +382,7 @@ func (o Owned) Changed(cfg *yamlx.Map) []string {
 
 // Enforce writes the snapshot back over cfg.
 func (o Owned) Enforce(cfg *yamlx.Map) {
-	for _, k := range controlKeys {
+	for _, k := range o.controls {
 		if v, ok := o.control.Get(k); ok {
 			cfg.Set(k, yamlx.CloneValue(v))
 		} else {
@@ -354,10 +391,13 @@ func (o Owned) Enforce(cfg *yamlx.Map) {
 	}
 	if o.tun.Len() > 0 {
 		tun := cfg.EnsureMap("tun")
-		o.tun.Range(func(k string, v any) bool {
-			tun.Set(k, yamlx.CloneValue(v))
-			return true
-		})
+		for _, k := range tunKeys {
+			if v, ok := o.tun.Get(k); ok {
+				tun.Set(k, yamlx.CloneValue(v))
+			} else {
+				tun.Delete(k)
+			}
+		}
 	}
 	if o.dns.Len() > 0 {
 		dns := cfg.EnsureMap("dns")

@@ -9,15 +9,22 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 )
 
 // coreSDDL is the security descriptor of the core's pipe (Windows only).
 const coreSDDL = ""
 
+// Accept only canonical decimal UIDs, excluding the uid_t -1 sentinel.
+func validOwner(owner string) bool {
+	n, err := strconv.ParseUint(owner, 10, 32)
+	return err == nil && n < 1<<32-1 && strconv.Itoa(int(n)) == owner
+}
+
 // listen listens on the service's socket. Everyone may connect; authorize
 // lets only the owner and root through.
 func listen(path, owner string) (net.Listener, error) {
-	if atoi(owner) < 0 {
+	if !validOwner(owner) {
 		return nil, fmt.Errorf("invalid owner %q", owner)
 	}
 	_ = os.Remove(path) // root's own path, in a directory only root writes
@@ -56,7 +63,7 @@ func allowed(ctx context.Context, owner string) error {
 	if !p.Known {
 		return errors.New("the service cannot tell who is connecting")
 	}
-	if p.UID == 0 || p.UID == atoi(owner) {
+	if p.UID == 0 || (p.UID >= 0 && strconv.Itoa(p.UID) == owner) {
 		return nil
 	}
 	return fmt.Errorf("user %d may not use this service, which belongs to user %s", p.UID, owner)

@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -85,7 +84,12 @@ type host struct {
 	started time.Time
 	node    *tailnet.Node
 
-	applyMu   sync.Mutex
+	applyMu sync.Mutex
+
+	// Shutdown only needs to exclude live listener changes, not downloads,
+	// parsing, mesh startup, sequence workers or HTTP response writes.
+	executorMu sync.Mutex
+
 	geo       geoStore
 	etExt     *easynet.External
 	sequences atomic.Pointer[sequenceManager]
@@ -93,13 +97,17 @@ type host struct {
 	stage     string
 	hash      string
 	appliedAt time.Time
+	receipt   *coreapi.ApplyResponse // immutable, guarded by stateMu; never retain request credentials
+	dnsListen string                 // guarded by applyMu
 	tsName    string
 	unregDNS  func()
 	ctrl      controller
+	public    []chi.Route // mihomo routes captured before registering /mygo
+	stopTCP   func()
 	trust     tunTrust
 
-	stop     chan struct{}
-	stopOnce sync.Once
+	life     context.Context
+	shutdown context.CancelFunc
 }
 
 // Run reads the bootstrap from r and runs the core until it is told to
@@ -143,29 +151,30 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		_ = os.Setenv("LISTEN_NAMEDPIPE_SDDL", boot.PipeSDDL)
 	}
 
+	life, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
 	h := &host{
-		boot:    boot,
-		started: time.Now(),
-		node:    tailnet.NewNode(boot.Home),
-		etExt:   easynet.NewExternal(boot.Home),
-		stop:    make(chan struct{}),
+		boot:     boot,
+		started:  time.Now(),
+		node:     tailnet.NewNode(boot.Home),
+		etExt:    easynet.NewExternal(boot.Home),
+		life:     life,
+		shutdown: shutdown,
 	}
-	maintenance, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go h.autoGeo(maintenance)
+	go h.autoGeo(life)
 	log.Infoln("[Core] mode=%s home=%s privileged=%t %s", boot.Mode, boot.Home, isPrivileged(), processIdentity())
 	// Embed mode keeps the API from replacing the configuration, the
 	// binary (upgrade) or the process (restart) behind the app's back.
 	route.SetEmbedMode(true)
 	route.Register(h.routes)
-	h.startController(controller{})
+	h.startIPC()
 	log.Infoln("MyGO-Clash core %s (mihomo %s) serving %s", AppVersion, C.Version, boot.Socket)
 
 	if boot.ExitWithStdin && stdin != nil {
 		go func() {
 			_, _ = io.Copy(io.Discard, stdin)
-			log.Warnln("the app went away; stopping")
 			h.shutdown()
+			log.Warnln("the app went away; stopping")
 		}()
 	}
 	if boot.OwnerUID >= 0 && os.Geteuid() == 0 {
@@ -175,62 +184,95 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	select {
 	case s := <-sig:
+		shutdown()
 		log.Warnln("received %v; stopping", s)
-	case <-h.stop:
+	case <-life.Done():
 	}
-	cancel()
 	signal.Stop(sig)
-	h.cleanup()
+	h.cleanup(executor.Shutdown, h.drain)
 	return nil
 }
 
-func (h *host) shutdown() { h.stopOnce.Do(func() { close(h.stop) }) }
+// Keep request deadlines and cancel in-flight downloads on every stop path.
+func (h *host) operation(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(h.life, cancel)
+	if h.life.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
 
-func (h *host) cleanup() {
+func (h *host) commitListeners(ctx context.Context, commit func()) error {
+	h.executorMu.Lock()
+	defer h.executorMu.Unlock()
+	// AfterFunc is asynchronous; check the host directly at the commit point.
+	if err := h.life.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	commit()
+	return nil
+}
+
+// The service kills the process after five seconds. Give independent cleanup
+// tasks the same deadline, even when a non-cancellable ApplyConfig stalls.
+func (h *host) cleanup(shutdown, drain func()) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Go(func() { h.trust.release(ctx) })
+		wg.Go(func() {
+			if runtime.GOOS != "windows" {
+				_ = os.Remove(h.boot.Socket)
+			}
+		})
+		h.executorMu.Lock()
+		shutdown()
+		h.executorMu.Unlock()
 		h.applyMu.Lock()
-		defer h.applyMu.Unlock()
-		if sm := h.sequences.Swap(nil); sm != nil {
-			sm.close()
-		}
-		if h.unregDNS != nil {
-			h.unregDNS()
-		}
-		h.trust.release()
-		executor.Shutdown() // removes TUN routes and firewall rules
-		h.etExt.Close()
-		h.node.Close()
-		close(done)
+		drain()
+		h.applyMu.Unlock()
+		wg.Wait()
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
 	}
-	if runtime.GOOS != "windows" {
-		_ = os.Remove(h.boot.Socket)
+}
+
+func (h *host) drain() {
+	if h.stopTCP != nil {
+		h.stopTCP()
 	}
+	if sm := h.sequences.Swap(nil); sm != nil {
+		sm.close()
+	}
+	if h.unregDNS != nil {
+		h.unregDNS()
+	}
+	h.etExt.Close()
+	h.node.Close()
 	h.chown()
 }
 
-func (h *host) startController(c controller) {
-	cfg := &route.Config{
-		Addr:   c.Addr,
-		Secret: c.Secret,
-		Cors:   route.Cors{AllowOrigins: c.Origins, AllowPrivateNetwork: c.Private},
-	}
+func (h *host) startIPC() {
+	cfg := &route.Config{}
 	if runtime.GOOS == "windows" {
 		cfg.PipeAddr = h.boot.Socket
 	} else {
 		cfg.UnixAddr = h.boot.Socket
 	}
 	route.ReCreateServer(cfg)
-	h.ctrl = c
 }
 
-// Mihomo also registers extension routes on its optional dashboard TCP
-// listener. The dashboard token must not authorize privileged MyGO actions,
-// including exporting node state or replacing the running configuration.
+// Defense in depth: never authorize privileged MyGO actions from TCP,
+// even if a future dashboard route accidentally includes a private handler.
 func privateControl(next mhttp.Handler) mhttp.Handler {
 	return mhttp.HandlerFunc(func(w mhttp.ResponseWriter, r *mhttp.Request) {
 		addr, _ := r.Context().Value(mhttp.LocalAddrContextKey).(net.Addr)
@@ -243,9 +285,12 @@ func privateControl(next mhttp.Handler) mhttp.Handler {
 }
 
 func (h *host) routes(r chi.Router) {
+	h.public = r.Routes()
 	r = r.With(privateControl)
 	r.Get(coreapi.PathHealth, h.health)
 	r.Post(coreapi.PathApply, h.apply)
+	r.Post(coreapi.PathReopenTun, h.reopenTun)
+	r.Post(coreapi.PathRepairMixed, h.repairMixed)
 	r.Post(coreapi.PathValidate, h.validate)
 	r.Patch(coreapi.PathGeneral, h.general)
 	r.Post(coreapi.PathGeoUpdate, h.geoUpdate)
@@ -295,10 +340,10 @@ func (h *host) routes(r chi.Router) {
 	r.Post(coreapi.PathRulesMatch, h.rulesMatch)
 	r.Post(coreapi.PathShutdown, func(w mhttp.ResponseWriter, r *mhttp.Request) {
 		w.WriteHeader(http.StatusNoContent)
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			h.shutdown()
-		}()
+		if f, ok := w.(mhttp.Flusher); ok {
+			f.Flush()
+		}
+		h.shutdown()
 	})
 	r.Get(coreapi.PathTSStatus, func(w mhttp.ResponseWriter, r *mhttp.Request) {
 		writeJSON(w, http.StatusOK, h.node.Status())
@@ -364,10 +409,16 @@ func (h *host) setStage(stage string) {
 }
 
 func (h *host) health(w mhttp.ResponseWriter, r *mhttp.Request) {
+	id := r.URL.Query().Get("apply")
 	h.stateMu.RLock()
 	hash, at, stage := h.hash, h.appliedAt, h.stage
+	var receipt *coreapi.ApplyResponse
+	if id != "" && h.receipt != nil && h.receipt.ID == id && stage == "" {
+		receipt = h.receipt
+	}
 	h.stateMu.RUnlock()
 	writeJSON(w, http.StatusOK, coreapi.Health{
+		Receipt:     receipt,
 		Features:    coreapi.FeatureLevel,
 		Stage:       stage,
 		Version:     AppVersion,
@@ -387,12 +438,18 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
+	if len(req.ID) > 64 {
+		writeError(w, http.StatusBadRequest, errors.New("invalid apply ID"))
+		return
+	}
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
 
+	ctx, cancel := h.operation(r.Context())
+	defer cancel()
 	defer h.setStage("")
 	h.setStage("geo")
-	plan, err := h.geo.prepare(r.Context(), h.boot.Mode, req.Config)
+	plan, err := h.geo.prepare(ctx, h.boot.Mode, req.Config)
 	if err != nil {
 		log.Errorln("[Core] apply: %v", err)
 		writeError(w, http.StatusFailedDependency, err)
@@ -410,7 +467,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
-	if err := r.Context().Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		closeCandidate(cfg)
 		writeError(w, http.StatusRequestTimeout, err)
 		return
@@ -421,43 +478,73 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
-	var warnings []string
-	if err := h.node.Configure(req.Tailscale); err != nil {
-		warnings = append(warnings, "tailscale: "+err.Error())
+	// A port conflict must not first tear down the current mixed proxy or
+	// disturb the embedded network. A later retry can use the same process.
+	if err := preflightListeners(ctx, cfg, listener.GetPorts(), h.ctrl.Addr, h.dnsListen); err != nil {
+		closeCandidate(cfg)
+		writeError(w, http.StatusConflict, err)
+		return
 	}
-	h.bindTailscale(cfg, req.Tailscale)
 	next.inherit(h.sequences.Load(), req.Config)
-	h.setStage("listeners")
-	// force makes mihomo (re)create the listeners of ports; it leaves those
-	// whose address did not change alone.
-	executor.ApplyConfig(cfg, true)
-	mixed := listener.GetPorts().MixedPort
-	tunEnabled := listener.GetTunConf().Enable
+	if err := ctx.Err(); err != nil {
+		closeCandidate(cfg)
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
+	var warnings []string
+	// Automatic iptables management belongs to the host administrator.
+	// The embedded executor calls os.Exit on any error, even without TUN.
+	if runtime.GOOS == "linux" && cfg.IPTables != nil && cfg.IPTables.Enable {
+		cfg.IPTables.Enable = false
+		warnings = append(warnings, "Ignoring automatic iptables changes from the profile; manage the firewall separately")
+	}
+	var res coreapi.ApplyResponse
+	err = h.commitListeners(ctx, func() {
+		h.bindTailscale(cfg, req.Tailscale)
+		h.setStage("listeners")
+		executor.ApplyConfig(cfg, true)
+		h.dnsListen = ""
+		if cfg.DNS.Enable {
+			h.dnsListen = cfg.DNS.Listen
+		}
+		ports := listener.GetPorts()
+		warnings = append(warnings, secondaryWarnings(cfg.General, ports)...)
+		// Once committed, a lost caller must not cancel verification or rollback.
+		res = h.verifyLive(cfg.General.MixedPort)
+	})
+	if err != nil {
+		closeCandidate(cfg)
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
+	if h.life.Err() != nil {
+		// ApplyConfig took ownership; shutdown is already underway.
+		writeError(w, http.StatusRequestTimeout, h.life.Err())
+		return
+	}
+	warnings = append(warnings, providerWarnings(cfg)...)
 	if old := h.sequences.Swap(next); old != nil {
 		old.close()
 	}
 	// A working mixed proxy still needs its sequence workers when TUN
 	// failed. Keep the secondary TUN gated separately.
-	if mixedReady(cfg.General, mixed) {
+	ready := res.MixedError == "" && mixedReady(cfg.General, res.MixedPort)
+	if ready {
 		next.start()
 	}
-	mesh := req.EasyTier
-	if listenersReady(cfg.General, mixed, tunEnabled) {
-		h.etExt.SetMixedPort(mixed)
+	ts, mesh := req.Tailscale, req.EasyTier
+	if ready && listenersReady(cfg.General, res.MixedPort, *res.TunEnabled) {
+		h.etExt.SetMixedPort(res.MixedPort)
 	} else {
-		mesh = nil
+		ts, mesh = nil, nil
+	}
+	if err := h.node.Configure(ts); err != nil {
+		warnings = append(warnings, "tailscale: "+err.Error())
 	}
 	if err := h.bindEasyTier(mesh); err != nil {
 		warnings = append(warnings, "EasyTier: "+err.Error())
 	}
 	h.geo.commit(plan)
-	go h.trust.sync()
-
-	sum := sha256.Sum256([]byte(req.Config))
-	h.stateMu.Lock()
-	h.hash = hex.EncodeToString(sum[:])
-	h.appliedAt = time.Now()
-	h.stateMu.Unlock()
 
 	var c controller // without a TCP address, secret and CORS do not matter
 	if cfg.Controller.ExternalController != "" {
@@ -468,19 +555,26 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 			Private: cfg.Controller.Cors.AllowPrivateNetwork,
 		}
 	}
-	if c.Addr != h.ctrl.Addr || c.Secret != h.ctrl.Secret || !slices.Equal(c.Origins, h.ctrl.Origins) || c.Private != h.ctrl.Private {
-		h.ctrl = c
-		// Restarting the servers closes this request's connection: answer first.
-		go func() {
-			time.Sleep(200 * time.Millisecond)
-			h.applyMu.Lock()
-			defer h.applyMu.Unlock()
-			if h.ctrl.Addr == c.Addr && h.ctrl.Secret == c.Secret && h.ctrl.Private == c.Private && slices.Equal(h.ctrl.Origins, c.Origins) {
-				h.startController(c)
-			}
-		}()
+	if err := h.updateTCP(c); err != nil {
+		warnings = append(warnings, "controller: "+err.Error())
 	}
-	writeJSON(w, http.StatusOK, coreapi.ApplyResponse{ConfigHash: h.hash, Warnings: warnings, MixedPort: mixed, TunEnabled: &tunEnabled, Mode: tunnel.Mode().String()})
+	res.ID, res.Warnings, res.Mode = req.ID, warnings, tunnel.Mode().String()
+	h.recordApply(req.Config, &res)
+	writeJSON(w, http.StatusOK, res)
+}
+
+// Publish the final result before writing to the pipe. The caller may have
+// timed out while mihomo was already inside its non-cancellable commit.
+func (h *host) recordApply(raw string, res *coreapi.ApplyResponse) {
+	sum := sha256.Sum256([]byte(raw))
+	res.ConfigHash = hex.EncodeToString(sum[:])
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	h.hash, h.appliedAt = res.ConfigHash, time.Now()
+	if res.TunState != nil {
+		res.TunState.Revision = coreapi.RuleRevision{ConfigHash: h.hash, AppliedAt: h.appliedAt}
+	}
+	h.receipt, h.stage = res, ""
 }
 
 // bindTailscale swaps the placeholder outbound of the tailnet, a reject
@@ -569,7 +663,9 @@ func (h *host) validate(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
-	if _, err := h.geo.prepare(r.Context(), h.boot.Mode, req.Config); err != nil {
+	ctx, cancel := h.operation(r.Context())
+	defer cancel()
+	if _, err := h.geo.prepare(ctx, h.boot.Mode, req.Config); err != nil {
 		writeError(w, http.StatusFailedDependency, err)
 		return
 	}
@@ -589,21 +685,29 @@ func (h *host) general(w mhttp.ResponseWriter, r *mhttp.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
+	var m tunnel.TunnelMode
 	if req.Mode != "" {
-		var m tunnel.TunnelMode
 		if err := m.UnmarshalText([]byte(req.Mode)); err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+	}
+	lvl, ok := log.LogLevelMapping[req.LogLevel]
+	if req.LogLevel != "" && !ok {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown log level %q", req.LogLevel))
+		return
+	}
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
+	if req.Mode != "" {
 		tunnel.SetMode(m)
 		log.Infoln("mode is now %s", m)
 	}
 	if req.LogLevel != "" {
-		lvl, ok := log.LogLevelMapping[req.LogLevel]
-		if !ok {
-			writeError(w, http.StatusBadRequest, fmt.Errorf("unknown log level %q", req.LogLevel))
-			return
-		}
 		log.SetLevel(lvl)
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -615,7 +719,9 @@ func (h *host) geoUpdate(w mhttp.ResponseWriter, r *mhttp.Request) {
 		return
 	}
 	defer h.applyMu.Unlock()
-	if err := h.geo.update(r.Context()); err != nil {
+	ctx, cancel := h.operation(r.Context())
+	defer cancel()
+	if err := h.geo.update(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -692,7 +798,7 @@ func (h *host) chownLoop() {
 	defer t.Stop()
 	for {
 		select {
-		case <-h.stop:
+		case <-h.life.Done():
 			return
 		case <-t.C:
 			h.chown()

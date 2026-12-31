@@ -15,7 +15,7 @@ func TestGuardReconcile(t *testing.T) {
 			defer cancel()
 			g := Guard{cancel: cancel}
 			writes := 0
-			changed, err := g.reconcile(ctx, want, func() (Proxy, error) {
+			_, changed, err := g.reconcile(ctx, want, func() (Proxy, error) {
 				switch tc {
 				case "stopped":
 					g.Stop()

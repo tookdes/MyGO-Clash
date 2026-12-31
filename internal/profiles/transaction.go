@@ -7,13 +7,26 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"golang.org/x/text/unicode/norm"
 )
 
 func validUID(uid string) bool {
-	return uid != "" && !strings.ContainsAny(uid, `/\.:`) && uidKey(uid) != "INDEX"
+	if uid == "" || !utf8.ValidString(uid) || strings.TrimSpace(uid) != uid || strings.ContainsAny(uid, `/\.:*?"<>|`) || strings.IndexFunc(uid, unicode.IsControl) >= 0 {
+		return false
+	}
+	key := uidKey(uid)
+	switch key {
+	case "INDEX", "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$":
+		return false
+	}
+	if strings.HasPrefix(key, "COM") || strings.HasPrefix(key, "LPT") {
+		return utf8.RuneCountInString(key) != 4 || !strings.ContainsAny(key[3:], "0123456789\u00b9\u00b2\u00b3")
+	}
+	return true
 }
 
 // UIDs and sealing labels are case-sensitive, but their filenames may not
@@ -50,10 +63,20 @@ func (m *Manager) ValidateSync(items []Profile, remove []string) error {
 	if err := validateUIDs(m.index.Items, items); err != nil {
 		return err
 	}
+	owners := make(map[string]string)
+	for _, p := range m.index.Items {
+		owners[uidKey(p.UID)] = p.UID
+	}
+	// A UID cannot be both written and removed in the same batch.
+	for _, p := range items {
+		owners[uidKey(p.UID)] = ""
+	}
 	for _, uid := range remove {
-		if !validUID(uid) || globalItem(uid) {
+		owner, seen := owners[uidKey(uid)]
+		if !validUID(uid) || globalItem(uid) || (seen && owner != uid) {
 			return fmt.Errorf("invalid deletion of %q", uid)
 		}
+		owners[uidKey(uid)] = ""
 	}
 	for _, p := range items {
 		if i := m.find(p.UID); i >= 0 && m.index.Items[i].IsProfile() != p.IsProfile() {
@@ -86,6 +109,9 @@ type itemWrite struct {
 func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) {
 	if err := validateUIDs(m.index.Items, next.Items); err != nil {
 		return err
+	}
+	if next.Current != "" && !slices.ContainsFunc(next.Items, func(p Profile) bool { return p.UID == next.Current && p.IsProfile() }) {
+		return errors.New("invalid current profile UID")
 	}
 	var undo []func() error
 	defer func() {
@@ -124,6 +150,19 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 	if err := m.saveIndex(); err != nil {
 		m.index = before
 		return err
+	}
+	// Invalidate only after publication. Comparing timestamps or content
+	// alone misses same-second edits and a rollback followed by its undo.
+	for uid, flight := range m.updating {
+		i := m.find(uid)
+		if i < 0 || !m.index.Items[i].SameSyncProperties(flight.profile) {
+			flight.stale = true
+		}
+	}
+	for _, w := range writes {
+		if flight := m.updating[w.uid]; flight != nil {
+			flight.stale = true
+		}
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package easynet
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -74,14 +75,63 @@ func (a easyTierAsset) files() []string {
 	return append([]string{a.core, a.cli}, a.dlls...)
 }
 
-func (a easyTierAsset) installed(dir string) bool {
-	for _, name := range a.files() {
-		fi, err := os.Stat(filepath.Join(dir, name))
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || (runtime.GOOS != "windows" && (name == a.core || name == a.cli) && fi.Mode()&0111 == 0) {
-			return false
-		}
+func (a easyTierAsset) archiveName() string { return a.zip + "-" + easyTierVersion + ".zip" }
+
+// Only the upstream archive digest is pinned. Retain that archive as the
+// offline trust source, never a locally writable manifest of file hashes.
+// Parse the very bytes we hashed, not a second open of the cache path.
+func (a easyTierAsset) verifiedArchive(path string) (*zip.Reader, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
 	}
-	return true
+	if !fi.Mode().IsRegular() || fi.Size() > maxArchiveBytes {
+		return nil, errors.New("invalid EasyTier archive")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data := make([]byte, fi.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != a.digest {
+		return nil, errors.New("EasyTier archive SHA-256 mismatch")
+	}
+	return zip.NewReader(bytes.NewReader(data), int64(len(data)))
+}
+
+func (a easyTierAsset) verifyInstalled(dir string, r *zip.Reader) error {
+	return walkBinaries(r, a, func(z *zip.File, name string) error {
+		path := filepath.Join(dir, name)
+		fi, err := os.Lstat(path)
+		if err != nil || !fi.Mode().IsRegular() || uint64(fi.Size()) != z.UncompressedSize64 || (runtime.GOOS != "windows" && (name == a.core || name == a.cli) && fi.Mode()&0111 == 0) {
+			return fmt.Errorf("invalid EasyTier file %s", name)
+		}
+		ref, err := z.Open()
+		if err != nil {
+			return err
+		}
+		defer ref.Close()
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		want, got := sha256.New(), sha256.New()
+		if _, err = io.Copy(want, ref); err != nil {
+			return err
+		}
+		if _, err = io.Copy(got, io.LimitReader(file, maxBinaryBytes+1)); err != nil {
+			return err
+		}
+		if !bytes.Equal(want.Sum(nil), got.Sum(nil)) {
+			return fmt.Errorf("EasyTier %s SHA-256 mismatch", name)
+		}
+		return nil
+	})
 }
 
 func (e *External) ensureBinaries(ctx context.Context) (core, cli string, err error) {
@@ -90,10 +140,26 @@ func (e *External) ensureBinaries(ctx context.Context) (core, cli string, err er
 		return "", "", fmt.Errorf("EasyTier core: no official build for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	dir := filepath.Join(e.home, "bin")
-	if !asset.installed(dir) {
+	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
+		return "", "", errors.New("invalid EasyTier binary directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", "", err
+	}
+	archive := filepath.Join(dir, asset.archiveName())
+	r, err := asset.verifiedArchive(archive)
+	if errors.Is(err, os.ErrNotExist) {
+		// Legacy installs contain only loose binaries: fetch the pinned
+		// archive once instead of trusting those files on first use.
 		if err := asset.install(ctx, dir, int(e.mixedPort.Load())); err != nil {
 			return "", "", err
 		}
+		r, err = asset.verifiedArchive(archive)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := asset.verifyInstalled(dir, r); err != nil {
+		return "", "", err
 	}
 	return filepath.Join(dir, asset.core), filepath.Join(dir, asset.cli), nil
 }
@@ -107,7 +173,7 @@ func (a easyTierAsset) install(ctx context.Context, dir string, mixed int) error
 		return err
 	}
 	defer os.RemoveAll(stage)
-	file := a.zip + "-" + easyTierVersion + ".zip"
+	file := a.archiveName()
 	archive := filepath.Join(stage, file)
 	if err := downloadRelease(ctx, file, archive, a.digest, mixed); err != nil {
 		return fmt.Errorf("download %s: %w", file, err)
@@ -121,7 +187,7 @@ func (a easyTierAsset) install(ctx context.Context, dir string, mixed int) error
 			return err
 		}
 	}
-	return nil
+	return os.Rename(archive, filepath.Join(dir, file))
 }
 
 func downloadRelease(ctx context.Context, name, dst, digest string, mixed int) error {
@@ -201,11 +267,16 @@ func fetchRelease(ctx context.Context, raw, dst, digest string, proxy *url.URL) 
 // Extract exactly the pinned package's expected files. Neither paths nor
 // executables outside the release directory are taken from the archive.
 func extractBinaries(archive, dir string, asset easyTierAsset) error {
-	r, err := zip.OpenReader(archive)
+	r, err := asset.verifiedArchive(archive)
 	if err != nil {
 		return err
 	}
-	defer r.Close()
+	return walkBinaries(r, asset, func(f *zip.File, name string) error {
+		return copyZipFile(f, filepath.Join(dir, name))
+	})
+}
+
+func walkBinaries(r *zip.Reader, asset easyTierAsset, visit func(*zip.File, string) error) error {
 	for _, name := range asset.files() {
 		var match *zip.File
 		for _, f := range r.File {
@@ -219,7 +290,7 @@ func extractBinaries(archive, dir string, asset easyTierAsset) error {
 		if match == nil || !match.Mode().IsRegular() || match.UncompressedSize64 == 0 || match.UncompressedSize64 > maxBinaryBytes {
 			return fmt.Errorf("missing or invalid %s in EasyTier archive", name)
 		}
-		if err := copyZipFile(match, filepath.Join(dir, name)); err != nil {
+		if err := visit(match, name); err != nil {
 			return err
 		}
 	}

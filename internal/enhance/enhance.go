@@ -40,6 +40,13 @@ func ParseSeq(data []byte) (SeqPatch, error) {
 	if err != nil {
 		return SeqPatch{}, err
 	}
+	for _, key := range []string{"prepend", "append", "delete"} {
+		if v := m.Value(key); v != nil {
+			if _, ok := v.([]any); !ok {
+				return SeqPatch{}, fmt.Errorf("%s must be a list", key)
+			}
+		}
+	}
 	var p SeqPatch
 	p.Prepend = m.Slice("prepend")
 	p.Append = m.Slice("append")
@@ -48,6 +55,8 @@ func ParseSeq(data []byte) (SeqPatch, error) {
 			p.Delete = append(p.Delete, s)
 		} else if dm, ok := d.(*yamlx.Map); ok && dm.String("name") != "" {
 			p.Delete = append(p.Delete, dm.String("name"))
+		} else {
+			return SeqPatch{}, fmt.Errorf("delete must contain names or rules")
 		}
 	}
 	return p, nil
@@ -160,7 +169,14 @@ var mergeSeqKeys = map[string]struct {
 // Merge applies a merge extension: its keys (lowercased) replace or deeply
 // merge into the configuration. "dns" extends the existing mapping one level
 // deep, "hosts" replaces it, and the prepend-*/append-* keys add to lists.
-func Merge(cfg, patch *yamlx.Map) {
+func Merge(cfg, patch *yamlx.Map) error {
+	for _, key := range patch.Keys() {
+		if _, ok := mergeSeqKeys[strings.ToLower(key)]; ok && patch.Value(key) != nil {
+			if _, ok := patch.Value(key).([]any); !ok {
+				return fmt.Errorf("%s must be a list", key)
+			}
+		}
+	}
 	patch.Range(func(rawKey string, v any) bool {
 		key := strings.ToLower(rawKey)
 		if sk, ok := mergeSeqKeys[key]; ok {
@@ -195,6 +211,7 @@ func Merge(cfg, patch *yamlx.Map) {
 		}
 		return true
 	})
+	return nil
 }
 
 func deepMerge(a, b any) any {

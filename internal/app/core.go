@@ -79,7 +79,7 @@ func (a *App) recordService(ctx context.Context, st service.Status, err error) S
 	case err == nil:
 		s.Installed, s.Version = true, st.Version
 		s.Outdated = !compatibleService(st, service.UpdateKey)
-		s.Behind = !s.Outdated && st.Version != Version
+		s.Behind = !s.Outdated && serviceBehind(st.Version, Version)
 	case !errors.Is(err, service.ErrNotInstalled):
 		s.Installed, s.Error = true, err.Error()
 	}
@@ -311,7 +311,8 @@ func (a *App) startWithRecoveryLocked(ctx context.Context, intent func() restart
 					// A failed launch belongs to the service supervisor. Don't
 					// tear down a working sidecar over and over on each tick.
 					next.fallback = nil
-					done = !errors.Is(launch(retry, next), coremgr.ErrServiceStopPending)
+					err := launch(retry, next)
+					done = !errors.Is(err, coremgr.ErrServiceStopPending) && !errors.Is(err, errServiceRestartDeferred)
 				}
 			}
 			if done {
@@ -372,14 +373,21 @@ func (a *App) launchCorePlan(ctx context.Context, plan coreLaunchPlan) error {
 }
 
 func (a *App) onCoreState(s coremgr.State) {
+	lostTun := false
 	a.updateState(func(st *AppState) {
 		st.Core = s
 		st.TunAvailable = s.Privileged || st.Service.Usable()
 		st.Ready = s.Status == coremgr.StatusRunning
 		if !st.Ready {
+			lostTun = st.Tun
 			st.Tun = false
 		}
 	})
+	if lostTun && a.settings != nil {
+		// Never block the manager event lock on OS policy writes. applyWebRTC
+		// rereads live state under the same lock as final policy restoration.
+		go a.applyWebRTC(a.settings.Get())
+	}
 	if s.Status == coremgr.StatusError || s.Status == coremgr.StatusStopped {
 		// Never wait for OS commands under the manager's event lock. A
 		// switch with a rejected candidate resumes Running, not Error.
@@ -411,6 +419,11 @@ func (a *App) onCoreReady(ctx context.Context, c *coreapi.Client) {
 
 // inputs gathers what the runtime configuration depends on.
 func (a *App) inputs(st config.Settings) profiles.Inputs {
+	cur, _ := a.profiles.Current()
+	return a.inputsFor(st, cur.UID)
+}
+
+func (a *App) inputsFor(st config.Settings, uid string) profiles.Inputs {
 	c := st.Clash
 	port := func(p int, on bool) int {
 		if on {
@@ -458,8 +471,7 @@ func (a *App) inputs(st config.Settings) profiles.Inputs {
 	et, _ := a.effectiveEasyTier(st)
 	mesh := a.et.cachedRoutes(et)
 	in := profiles.Inputs{Base: base, Builtin: st.BuiltinEnhanced, Tailnet: a.ts.tailnet(st), EasyTier: mesh}
-	cur, _ := a.profiles.Current()
-	if a.dnsOverride(st, cur.UID) {
+	if a.dnsOverride(st, uid) {
 		if m, err := yamlx.Parse([]byte(st.DNS.Config)); err == nil {
 			in.DNS = m
 		}
@@ -499,11 +511,15 @@ func (a *App) applyTo(ctx context.Context, initial *coreapi.Client, routesOnly b
 	return a.applyAttempt(ctx, initial, routesOnly, nil, 0)
 }
 
-func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int) (result error) {
+func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int) error {
+	return a.runApply(ctx, initial, routesOnly, retrySession, attempt, nil)
+}
+
+func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int, retry *applyRecovery) (result error) {
 	// Resolve new peer names before serializing configuration changes. The
 	// watcher refreshes route-only updates. Re-read settings under the lock:
 	// a slow lookup must never apply a superseded network or profile.
-	if !routesOnly && ctx.Err() == nil && (initial == nil || a.core.Control() == initial) {
+	if retry == nil && !routesOnly && ctx.Err() == nil && (initial == nil || a.core.Control() == initial) {
 		if et, _ := a.effectiveEasyTier(a.settings.Get()); et.Mode == "external" {
 			a.et.routesWithDNS(et, ctx)
 		}
@@ -514,6 +530,9 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 		return ctx.Err()
 	}
 	c := a.core.Control()
+	if retry != nil && (retry != a.applyRetry || c != retry.client || retry.epoch != a.tunEpoch.Load() || a.stopping()) {
+		return nil
+	}
 	if initial != nil && (initial != c || a.core.Client() == c) {
 		return nil // superseded, or another apply already configured it
 	}
@@ -527,14 +546,27 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 			return nil
 		}
 	}
-	switching, committed := false, false
+	if a.applyRetry != nil {
+		// A route refresh must not silently consume a pending profile retry.
+		if routesOnly {
+			return nil
+		}
+		a.applyRetry.timer.Stop()
+		a.applyRetry = nil
+	}
+	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load()}
+	if retry != nil {
+		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
+	}
+	st := a.settings.Get()
+	switching, committed, sent := false, false, false
 	defer func() {
 		if result == nil || c == nil || a.core.Control() != c {
 			return
 		}
 		// A parse failure on reload leaves the previous configuration alive.
 		// A failed listener check after a commit does not.
-		if first || committed {
+		if first || committed || pending.id != "" {
 			a.core.Configured(c, result)
 		} else if switching {
 			// Only a definite pre-commit rejection can resume the old
@@ -545,19 +577,27 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 				a.state.Tun = previous.Tun
 				a.mu.Unlock()
 				if a.core.Configured(c, nil) {
-					a.watchEasyTier(c)
+					a.watchReadySession(c)
+					a.applyWebRTC(st)
+					a.applyReadyProxy(st)
 				}
 			} else {
 				a.core.Configured(c, result)
 			}
 		}
 		a.updateState(func(s *AppState) { s.ConfigError = result.Error() })
+		if sent && transientApplyError(result) {
+			a.scheduleApplyRecovery(pending)
+		}
 	}()
-	st := a.settings.Get()
 	if retrySession != nil && (!st.Tun.Enabled || st.CoreMode == "sidecar") {
 		return nil
 	}
-	in := a.inputs(st)
+	cur, _ := a.profiles.Current()
+	in := a.inputsFor(st, cur.UID)
+	if a.dnsOverride(st, cur.UID) && in.DNS == nil {
+		return errors.New("invalid DNS override; check the DNS configuration")
+	}
 	routes := appliedRoutes{in.Tailnet, in.EasyTier}
 	if routesOnly && (first || reflect.DeepEqual(a.lastRoutes, routes) || (in.Base.Tun.Enable && !previous.Tun)) {
 		return nil
@@ -579,6 +619,14 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 		}
 		return err
 	}
+	if latest, _ := a.profiles.Current(); latest.UID != rt.ProfileUID || cur.UID != rt.ProfileUID {
+		// In particular, do not submit the preceding profile's DNS override.
+		a.scheduleApply()
+		return context.Canceled
+	}
+	if err := applyLocalGeoSources(a.dirs.Data, rt.Core); err != nil {
+		return err
+	}
 	data, err := yamlx.Marshal(rt.Core)
 	if err != nil {
 		return err
@@ -598,18 +646,21 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 	if c == nil {
 		return nil
 	}
-	profileChanged := previous.ProfileUID != rt.ProfileUID
+	prevRuntime := a.runtimeConfig()
+	profileChanged := previous.ProfileUID != rt.ProfileUID || (prevRuntime != nil && prevRuntime.ContentHash != rt.ContentHash)
 	if !first && (profileChanged || previous.MixedPort != st.Clash.MixedPort || previous.Tun != in.Base.Tun.Enable) {
 		if !a.core.BeginSwitch(c) {
 			return context.Canceled
 		}
 		switching = true
 	}
-	res, err := a.core.Apply(ctx, c, req)
+	sent = true
+	res, err := a.sendApply(ctx, req, pending)
 	if err != nil {
 		return err
 	}
 	committed = true
+	pending.id = ""
 	// A confirmed mixed listener is usable independently of TUN. Never
 	// pretend takeover succeeded, but don't revoke the whole proxy API or
 	// silently enable system proxy as a substitute for a missing utun.
@@ -617,9 +668,20 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 	if listenerErr != nil && !errors.Is(listenerErr, errTunUnavailable) {
 		return listenerErr
 	}
+	a.mixedID = ""
+	if res.MixedChecked {
+		a.mixedID = res.ID
+	}
+	a.tunOwner, a.tunState = c, nil
+	if in.Base.Tun.Enable && listenerErr == nil && res.TunState != nil {
+		a.tunState = res.TunState
+		listenerErr = a.checkLiveTun(res.TunState)
+	}
+	var selectionErr error
 	if first || profileChanged {
-		if err := a.restoreSelections(ctx, c, rt.ProfileUID); err != nil {
-			return err
+		selectionErr = a.restoreSelections(ctx, c, rt.ProfileUID)
+		if errors.Is(selectionErr, context.Canceled) {
+			return selectionErr
 		}
 	}
 	if ctx.Err() != nil {
@@ -645,6 +707,10 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 		return context.Canceled
 	}
 	a.lastRoutes = routes
+	if selectionErr != nil {
+		a.notify(Notice{Level: "warning", Message: selectionErr.Error(), Page: "profiles"})
+		go a.retrySelections(c, rt.ProfileUID, now)
+	}
 	if listenerErr != nil {
 		if retrySession == nil {
 			a.notify(Notice{Level: "warning", Message: listenerErr.Error(), Page: "settings/network"})
@@ -657,15 +723,16 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 		a.ts.coreReady()
 	}
 	if first || switching {
-		a.watchEasyTier(c)
+		a.watchReadySession(c)
 	}
-	if first || st.SystemProxy.Enabled {
-		if proxyErr := a.applySystemProxy(st); proxyErr != nil {
-			a.notify(Notice{Level: "warning", Message: proxyErr.Error(), Page: "settings/network"})
-		}
+	if rt.Bare && (first || profileChanged) && (st.Tun.Enabled || st.SystemProxy.Enabled) {
+		a.notify(Notice{Level: "warning", Message: locales.ChainNoProfile(), Page: "profiles"})
 	}
-	if first {
+	if first || switching || previous.Tun != a.snapshot().Tun {
 		a.applyWebRTC(st)
+	}
+	if first || switching || st.SystemProxy.Enabled {
+		a.applyReadyProxy(st)
 	}
 	notes := map[string]int{}
 	for uid, l := range rt.Logs {
@@ -703,15 +770,29 @@ func (a *App) retryTunListener(c *coreapi.Client, attempt int) {
 		if session.Err() != nil || a.stopping() {
 			return
 		}
+		if a.retryLiveTunLocked(c, session, attempt+1) {
+			return
+		}
 		if err := a.applyAttempt(a.ctx, nil, false, session, attempt+1); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("TUN: retry failed: %v", err)
 		}
 	}()
 }
 
-func (a *App) watchEasyTier(c *coreapi.Client) {
+// During BeginSwitch the client is hidden and proxy changes are deferred.
+// On either commit or definite rejection, applySystemProxy re-reads the latest
+// preference under sysproxyMu and uses only the confirmed mixed port.
+func (a *App) applyReadyProxy(st config.Settings) {
+	if err := a.applySystemProxy(st); err != nil {
+		a.notify(Notice{Level: "warning", Message: err.Error(), Page: "settings/network"})
+	}
+}
+
+func (a *App) watchReadySession(c *coreapi.Client) {
 	if session, owner := a.core.Checks(); session != nil && owner == c {
 		go a.et.watch(session, owner)
+		go a.watchTun(session, owner)
+		go a.watchMixed(session, owner)
 	}
 }
 
@@ -720,6 +801,9 @@ var errTunUnavailable = errors.New("TUN failed to start; the mixed proxy is stil
 // Ask the listener, not the input YAML: mihomo logs a failed TUN creation
 // without returning an error from ApplyConfig. Revision 6 already has /configs.
 func verifyListeners(ctx context.Context, c *coreapi.Client, res coreapi.ApplyResponse, port int, tun bool) error {
+	if res.MixedError != "" {
+		return errors.New(res.MixedError)
+	}
 	if res.MixedPort != port || port <= 0 {
 		return fmt.Errorf("core mixed port %d is not listening (actual: %d)", port, res.MixedPort)
 	}
@@ -818,15 +902,14 @@ func (a *App) runtimeConfig() *profiles.Runtime {
 	return a.runtime
 }
 
-// pollConnections streams the connections every second, with their speeds.
+// Per-second snapshots only while a consumer needs live speeds. The core's
+// aggregate byte counters include connections that ended between polls.
 func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections)) error {
 	c, err := a.core.Must()
 	if err != nil {
 		return err
 	}
 	var speeds speedSampler
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
 	for {
 		snap, err := c.Connections(ctx)
 		if err != nil {
@@ -835,10 +918,12 @@ func (a *App) pollConnections(ctx context.Context, emit func(coreapi.Connections
 		// Accounting uses absolute counters, not UI speed samples.
 		speeds.sample(snap.Connections, time.Now(), a.conns.hasForeground())
 		emit(snap)
+		interval, wake := a.conns.nextPoll()
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-t.C:
+		case <-wake:
+		case <-time.After(interval):
 		}
 	}
 }

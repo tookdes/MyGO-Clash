@@ -1,11 +1,12 @@
 package cloudsync
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 
 	"github.com/mygo-clash/mygo-clash/internal/webdav"
@@ -21,8 +22,8 @@ import (
 // A device that never published its identity (an older version) needs
 // the new passphrase to follow.
 //
-// It writes vault.json first, then the manifest; when the manifest lost a
-// race with another device, vault.json is put back and nothing changed.
+// Stage the new envelope, commit manifest.bin, then promote the envelope.
+// ReadVault can finish an interrupted promotion from any device.
 // Backups are encrypted again last: a failure there is returned with the
 // new keys, which are in place by then.
 func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string, paths []string) (*Keys, error) {
@@ -39,15 +40,15 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	if rm.m.KeyID != e.Keys.ID {
 		return nil, errors.New("sync first: the vault's key changed")
 	}
-	vaultPath := path.Join(e.Dir, "vault.json")
-	oldVault, vEtag, err := e.Client.Get(ctx, vaultPath)
+	oldVault, _, err := e.Client.GetLimited(ctx, e.p("vault.json"), maxVaultBytes)
 	if err != nil {
 		return nil, err
 	}
-	var meta VaultMeta
-	if err := json.Unmarshal(oldVault, &meta); err != nil {
-		return nil, fmt.Errorf("vault.json is damaged: %w", err)
+	var original vaultRecord
+	if err := json.Unmarshal(oldVault, &original); err != nil {
+		return nil, err
 	}
+	meta := original.VaultMeta
 	if meta.KeyID != e.Keys.ID {
 		return nil, errors.New("the vault on the server has another key")
 	}
@@ -112,21 +113,7 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 			meta2.Members[e.State.DeviceID] = sealed
 		}
 	}
-	newVault, _ := json.MarshalIndent(meta2, "", "  ")
-	if _, err := e.Client.Put(ctx, vaultPath, newVault, webdav.Condition{IfMatch: vEtag}); err != nil {
-		if errors.Is(err, webdav.ErrPrecondition) {
-			return nil, errors.New("another device changed the vault meanwhile; try again")
-		}
-		return nil, err
-	}
-	restore := func() { _, _ = e.Client.Put(context.WithoutCancel(ctx), vaultPath, oldVault, webdav.Condition{}) }
-
-	ok, err := e.writeRotated(ctx, rm, next, keys2)
-	if err != nil || !ok {
-		restore()
-		if err == nil {
-			err = errors.New("another device synced meanwhile; try again")
-		}
+	if err := e.writeRotated(ctx, rm, next, keys2, oldVault, meta, meta2); err != nil {
 		return nil, err
 	}
 
@@ -158,7 +145,7 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	}
 	var errs []error
 	for _, b := range list {
-		data, _, err := e.Client.Get(ctx, e.p("backups", b.Name))
+		data, tag, err := e.Client.Get(ctx, e.p("backups", b.Name))
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -168,8 +155,15 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 			continue // not of the old key: an older one, already unreadable
 		}
 		sealed, err := keys2.Seal(plain, "backup/"+b.Name)
+		if err == nil && webdav.StrongETag(tag) == "" {
+			var current []byte
+			current, _, err = e.Client.Get(ctx, e.p("backups", b.Name))
+			if err == nil && !bytes.Equal(data, current) {
+				err = webdav.ErrPrecondition
+			}
+		}
 		if err == nil {
-			_, err = e.Client.Put(ctx, e.p("backups", b.Name), sealed, webdav.Condition{})
+			_, err = e.Client.Put(ctx, e.p("backups", b.Name), sealed, webdav.Condition{IfMatch: webdav.StrongETag(tag)})
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -183,39 +177,51 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 
 // writeRotated writes the manifest sealed under the new keys if the server
 // still has the one that was read.
-func (e *Engine) writeRotated(ctx context.Context, rm remoteManifest, next Manifest, keys *Keys) (bool, error) {
+func (e *Engine) writeRotated(ctx context.Context, rm remoteManifest, next Manifest, keys *Keys, oldVault []byte, meta, meta2 VaultMeta) error {
 	sealed, err := keys.SealJSON(next, "manifest")
 	if err != nil {
-		return false, err
+		return err
 	}
-	if rm.etag == "" {
-		unlock, err := e.lock(ctx)
-		if err != nil {
-			return false, err
-		}
-		defer unlock()
-		cur, err := e.fetchManifest(ctx)
-		if err != nil {
-			return false, err
-		}
-		if cur.m.Seq != rm.m.Seq || cur.m.Writer != rm.m.Writer {
-			return false, nil
-		}
-	}
-	if _, err := e.Client.Put(ctx, e.p(manifestFile), sealed, webdav.Condition{IfMatch: rm.etag}); errors.Is(err, webdav.ErrPrecondition) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	data, _, err := e.Client.Get(ctx, e.p(manifestFile))
+	unlock, err := e.lock(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
-	var check Manifest
-	if err := keys.OpenJSON(data, "manifest", &check); err != nil {
-		return false, nil
+	defer unlock()
+	cur, err := e.fetchManifest(ctx)
+	if err != nil {
+		return err
 	}
-	return check.Seq == next.Seq && check.Writer == next.Writer && check.Updated.Equal(next.Updated), nil
+	if !cur.exists || cur.digest != rm.digest {
+		return webdav.ErrPrecondition
+	}
+	stage, _ := json.MarshalIndent(vaultRecord{meta, &rotation{meta2, sha256.Sum256(sealed)}}, "", "  ")
+	if err := e.replaceVault(ctx, oldVault, stage); err != nil {
+		return err
+	}
+	if webdav.StrongETag(cur.etag) == "" {
+		// Staging may have taken multiple round trips. Check immediately
+		// before the unconditional PUT, including against legacy writers.
+		cur, err = e.fetchManifest(ctx)
+		if err != nil {
+			return err
+		}
+		if !cur.exists || cur.digest != rm.digest {
+			return webdav.ErrPrecondition
+		}
+	}
+	_, putErr := e.Client.Put(ctx, e.p(manifestFile), sealed, webdav.Condition{IfMatch: webdav.StrongETag(cur.etag)})
+	body, _, err := e.Client.Get(ctx, e.p(manifestFile))
+	if err != nil && ctx.Err() == nil && e.Client.RetryAt().IsZero() {
+		body, _, err = e.Client.Get(ctx, e.p(manifestFile))
+	}
+	if err != nil {
+		return errors.Join(putErr, err)
+	}
+	if !bytes.Equal(body, sealed) {
+		return errors.Join(putErr, webdav.ErrPrecondition)
+	}
+	out, _ := json.MarshalIndent(meta2, "", "  ")
+	return e.replaceVault(ctx, stage, out)
 }
 
 // Rejoin opens the vault with its passphrase after another device replaced

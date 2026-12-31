@@ -2,8 +2,10 @@
 
 package corehost
 
+import "context"
+
 // tunTrust is for firewalld, on Linux.
 type tunTrust struct{}
 
-func (*tunTrust) sync()    {}
-func (*tunTrust) release() {}
+func (*tunTrust) sync(context.Context, string) {}
+func (*tunTrust) release(context.Context)      {}

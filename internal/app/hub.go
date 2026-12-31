@@ -15,6 +15,7 @@ type hub[T any] struct {
 	mu         sync.Mutex
 	subs       map[int]chan T
 	next       int
+	foreground chan struct{} // closed on transition from background to visible
 	background int
 	cancel     context.CancelFunc
 	last       T
@@ -44,6 +45,20 @@ func (h *hub[T]) hasForeground() bool {
 	return len(h.subs) > h.background
 }
 
+// A slow accounting interval must not delay the first snapshot when a
+// window opens. Observe the state and arm the wakeup under the same lock.
+func (h *hub[T]) nextPoll() (time.Duration, <-chan struct{}) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.subs) > h.background {
+		return time.Second, nil
+	}
+	if h.foreground == nil {
+		h.foreground = make(chan struct{})
+	}
+	return 5 * time.Second, h.foreground
+}
+
 func (h *hub[T]) listen(size int, background bool) (<-chan T, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -53,6 +68,9 @@ func (h *hub[T]) listen(size int, background bool) (<-chan T, func()) {
 	h.subs[id] = ch
 	if background {
 		h.background++
+	} else if h.foreground != nil {
+		close(h.foreground)
+		h.foreground = nil
 	}
 	if h.hasLast {
 		ch <- h.last

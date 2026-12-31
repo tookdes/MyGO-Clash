@@ -6,6 +6,7 @@ package coreapi
 
 import (
 	"encoding/json"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -14,6 +15,8 @@ import (
 const (
 	PathHealth         = "/mygo/health"
 	PathApply          = "/mygo/apply"
+	PathReopenTun      = "/mygo/tun/reopen"
+	PathRepairMixed    = "/mygo/mixed/repair"
 	PathValidate       = "/mygo/validate"
 	PathGeneral        = "/mygo/general"
 	PathGeoUpdate      = "/mygo/geo/update"
@@ -75,17 +78,21 @@ type GeoFile struct {
 
 // Health describes a running core.
 type Health struct {
-	Features    int       `json:"features"`
-	Stage       string    `json:"stage,omitempty"`
-	Version     string    `json:"version"`     // the app version of the core binary
-	CoreVersion string    `json:"coreVersion"` // mihomo's version
-	PID         int       `json:"pid"`
-	StartedAt   time.Time `json:"startedAt"`
-	Mode        string    `json:"mode"`
-	Privileged  bool      `json:"privileged"`
-	ConfigHash  string    `json:"configHash"`
-	AppliedAt   time.Time `json:"appliedAt"`
-	Home        string    `json:"home"`
+	Features int    `json:"features"`
+	Stage    string `json:"stage,omitempty"`
+	// Receipt is returned only for an explicitly requested, committed ID.
+	// ConfigHash alone cannot distinguish identical YAML, including reloads
+	// that change an embedded network or the set of priority groups.
+	Receipt     *ApplyResponse `json:"receipt,omitempty"`
+	Version     string         `json:"version"`     // the app version of the core binary
+	CoreVersion string         `json:"coreVersion"` // mihomo's version
+	PID         int            `json:"pid"`
+	StartedAt   time.Time      `json:"startedAt"`
+	Mode        string         `json:"mode"`
+	Privileged  bool           `json:"privileged"`
+	ConfigHash  string         `json:"configHash"`
+	AppliedAt   time.Time      `json:"appliedAt"`
+	Home        string         `json:"home"`
 }
 
 // RuleRevision identifies one specific application, even if an identical
@@ -102,19 +109,34 @@ type RuleChange struct {
 
 // ApplyRequest replaces the running configuration.
 type ApplyRequest struct {
+	ID        string           `json:"id,omitempty"`
 	Config    string           `json:"config"` // YAML
 	Tailscale *TailscaleConfig `json:"tailscale,omitempty"`
 	EasyTier  *EasyTierConfig  `json:"easyTier,omitempty"`
 	Sequences []Sequence       `json:"sequences,omitempty"`
 }
 
+// TunState identifies the listener created by this particular apply. Device
+// is the actual OS name (e.g. utun7), not the requested device prefix.
+type TunState struct {
+	Revision  RuleRevision   `json:"revision"`
+	Device    string         `json:"device"`
+	Addresses []netip.Addr   `json:"addresses"`
+	Routes    []netip.Prefix `json:"routes,omitempty"`
+	Table     int            `json:"table,omitempty"`
+}
+
 // ApplyResponse reports how applying went.
 type ApplyResponse struct {
-	Mode       string   `json:"mode,omitempty"` // observed tunnel mode; absent on older cores
-	MixedPort  int      `json:"mixedPort"`
-	TunEnabled *bool    `json:"tunEnabled,omitempty"` // nil on older services; read /configs instead
-	ConfigHash string   `json:"configHash"`
-	Warnings   []string `json:"warnings,omitempty"`
+	ID           string    `json:"id,omitempty"`
+	TunState     *TunState `json:"tunState,omitempty"`
+	Mode         string    `json:"mode,omitempty"` // observed tunnel mode; absent on older cores
+	MixedPort    int       `json:"mixedPort"`
+	MixedChecked bool      `json:"mixedChecked,omitempty"`
+	MixedError   string    `json:"mixedError,omitempty"`
+	TunEnabled   *bool     `json:"tunEnabled,omitempty"` // nil on older services; read /configs instead
+	ConfigHash   string    `json:"configHash"`
+	Warnings     []string  `json:"warnings,omitempty"`
 }
 
 // ValidateRequest checks a configuration without applying it.
