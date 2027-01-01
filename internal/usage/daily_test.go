@@ -2,7 +2,9 @@ package usage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -84,5 +86,30 @@ func TestCompactStableFlowTies(t *testing.T) {
 		if !bytes.Equal(want, s.Compact(60)) {
 			t.Fatal("compact bytes changed across restart or map traversal")
 		}
+	}
+}
+
+func TestDailyCannotPublishOldGenerationAfterClear(t *testing.T) {
+	s := Open(filepath.Join(t.TempDir(), "usage.json"))
+	gen := s.snapshotGen
+	if err := s.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.publishDailySnapshot(gen, []byte("old history")); !errors.Is(err, errDailyInvalidated) {
+		t.Fatalf("publish after clear: %v", err)
+	}
+	if _, err := os.Stat(s.snapshotPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleared snapshot restored: %v", err)
+	}
+	temps, err := filepath.Glob(filepath.Join(filepath.Dir(s.snapshotPath()), ".usage-*"))
+	if err != nil || len(temps) != 0 {
+		t.Fatalf("staged data left after invalidation: %v, %v", temps, err)
+	}
+	if err := s.publishDailySnapshot(s.snapshotGen, []byte("new history")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.snapshotPath())
+	if err != nil || string(data) != "new history" {
+		t.Fatalf("current generation was not published: %q, %v", data, err)
 	}
 }

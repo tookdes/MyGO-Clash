@@ -1,13 +1,16 @@
 package usage
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // flowKey is one combination of the dimensions, in one hour.
@@ -80,7 +83,148 @@ func encodeFlows(m map[flowKey]Entry) []byte {
 	return data
 }
 
+// decodeFlows optimizes the compact shape produced by encodeFlows. Imported
+// or older files can use any of encoding/json's accepted representations;
+// defer to the original decoder whenever the fast path does not match.
 func decodeFlows(data []byte) (map[flowKey]Entry, error) {
+	if m, ok := decodeCompactFlows(data); ok {
+		return m, nil
+	}
+	return decodeFlowsCompat(data)
+}
+
+type compactFlowReader struct {
+	data   []byte
+	pos    int
+	intern map[string]string // indexed by the raw JSON string body, for this file only
+}
+
+func (d *compactFlowReader) take(c byte) bool {
+	if d.pos < len(d.data) && d.data[d.pos] == c {
+		d.pos++
+		return true
+	}
+	return false
+}
+
+func (d *compactFlowReader) readString() (string, bool) {
+	if !d.take('"') {
+		return "", false
+	}
+	start := d.pos
+	escaped := false
+	for d.pos < len(d.data) {
+		c := d.data[d.pos]
+		d.pos++
+		switch {
+		case c == '"':
+			raw := d.data[start : d.pos-1]
+			if s, ok := d.intern[string(raw)]; ok {
+				return s, true
+			}
+			if !escaped && utf8.Valid(raw) {
+				s := string(raw)
+				d.intern[s] = s
+				return s, true
+			}
+			var s string
+			// Let encoding/json handle escapes, invalid UTF-8 and surrogate pairs.
+			if err := json.Unmarshal(d.data[start-1:d.pos], &s); err != nil {
+				return "", false
+			}
+			d.intern[string(raw)] = s
+			return s, true
+		case c == '\\':
+			escaped = true
+			if d.pos == len(d.data) {
+				return "", false
+			}
+			d.pos++ // skip the escaped byte; encoding/json validates the full token
+		case c < 0x20:
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func (d *compactFlowReader) readInt(bits int) (int64, bool) {
+	start := d.pos
+	d.take('-')
+	digits := d.pos
+	for d.pos < len(d.data) && d.data[d.pos] >= '0' && d.data[d.pos] <= '9' {
+		d.pos++
+	}
+	if digits == d.pos || (d.pos-digits > 1 && d.data[digits] == '0') {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(string(d.data[start:d.pos]), 10, bits)
+	return n, err == nil
+}
+
+func decodeCompactFlows(data []byte) (map[flowKey]Entry, bool) {
+	const prefix = `{"rows":[`
+	if !bytes.HasPrefix(data, []byte(prefix)) {
+		return nil, false
+	}
+	d := compactFlowReader{data: data, pos: len(prefix), intern: make(map[string]string)}
+	// Do not reserve a large map from an unvalidated byte count: on a
+	// non-canonical file this map may be discarded immediately.
+	m := make(map[flowKey]Entry)
+	if !d.take(']') {
+		for {
+			if !d.take('[') {
+				return nil, false
+			}
+			var k flowKey
+			for _, dst := range [...]*string{&k.App, &k.Site, &k.Node, &k.Rule, &k.Policy, &k.Country} {
+				s, ok := d.readString()
+				if !ok || !d.take(',') {
+					return nil, false
+				}
+				*dst = s
+			}
+			h, hOK := d.readInt(strconv.IntSize)
+			if !hOK || !d.take(',') {
+				return nil, false
+			}
+			up, upOK := d.readInt(64)
+			if !upOK || !d.take(',') {
+				return nil, false
+			}
+			down, downOK := d.readInt(64)
+			if !downOK {
+				return nil, false
+			}
+			var conns int64
+			if d.take(',') {
+				var cOK bool
+				conns, cOK = d.readInt(64)
+				if !cOK {
+					return nil, false
+				}
+			}
+			if !d.take(']') {
+				return nil, false
+			}
+			k.Hour = int8(h)
+			e := m[k]
+			e.addEntry(Entry{Up: up, Down: down, Conns: conns})
+			m[k] = e
+			if d.take(']') {
+				break
+			}
+			if !d.take(',') {
+				return nil, false
+			}
+		}
+	}
+	if !d.take('}') || d.pos != len(data) {
+		return nil, false
+	}
+	return m, true
+}
+
+func decodeFlowsCompat(data []byte) (map[flowKey]Entry, error) {
 	var raw struct {
 		Rows [][]json.RawMessage `json:"rows"`
 	}
@@ -143,12 +287,9 @@ func (s *Store) flowsFor(date string) *dayFlows {
 	return f
 }
 
-// flowsOf returns the combinations of a day for a query, nil when the day
-// has none recorded (days from before they were).
-func (s *Store) flowsOf(date string) map[flowKey]Entry {
-	if f, ok := s.flows[date]; ok {
-		return f.m
-	}
+// readFlows reads and decodes the combinations of a day from disk without
+// holding s.mu, returning nil when the day has none recorded or was removed.
+func (s *Store) readFlows(date string) map[flowKey]Entry {
 	data, err := os.ReadFile(s.flowPath(date))
 	if err != nil {
 		return nil

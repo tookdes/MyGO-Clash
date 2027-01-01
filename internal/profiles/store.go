@@ -771,22 +771,76 @@ func (m *Manager) NextUpdate(uid string) time.Time {
 // download. Leave that profile due and continue with independent updates.
 func (m *Manager) updateDue(ctx context.Context, report func(uid string, err error)) time.Duration {
 	delay := time.Minute
-	for _, uid := range m.Due(time.Now()) {
-		if ctx.Err() != nil {
-			break
-		}
-		uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		_, err := m.Update(uctx, uid, nil)
-		cancel()
+	m.UpdateBatch(ctx, m.Due(time.Now()), 0, 2*time.Minute, func(uid string, err error) {
 		if errors.Is(err, ErrProxyUnavailable) {
 			delay = 5 * time.Second
-			continue
+			return
 		}
 		if report != nil {
 			report(uid, err)
 		}
-	}
+	})
 	return delay
+}
+
+// DefaultUpdateConcurrency bounds parallel remote profile downloads because
+// each Fetch allocates its own http.Transport and may buffer up to 32 MiB.
+const DefaultUpdateConcurrency = 4
+
+// UpdateBatch updates uids concurrently, running at most limit downloads at a
+// time (DefaultUpdateConcurrency when limit <= 0). When perItemTimeout > 0,
+// each update runs under a child context with that timeout. If report is
+// non-nil, calls to it are serialized within this batch, once per attempted UID.
+// The result is the number of entries dispatched from the front of uids.
+// When ctx is canceled, no new updates are started and in-flight downloads
+// receive cancellation.
+func (m *Manager) UpdateBatch(ctx context.Context, uids []string, limit int, perItemTimeout time.Duration, report func(uid string, err error)) int {
+	if len(uids) == 0 {
+		return 0
+	}
+	if limit <= 0 {
+		limit = DefaultUpdateConcurrency
+	}
+	sem := make(chan struct{}, min(limit, len(uids)))
+	started := 0
+	var wg sync.WaitGroup
+	var reportMu sync.Mutex
+
+loop:
+	for _, uid := range uids {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		started++
+		wg.Add(1)
+		go func(uid string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			uctx := ctx
+			var cancel context.CancelFunc
+			if perItemTimeout > 0 {
+				uctx, cancel = context.WithTimeout(ctx, perItemTimeout)
+				defer cancel()
+			}
+			_, err := m.Update(uctx, uid, nil)
+			if report != nil {
+				reportMu.Lock()
+				report(uid, err)
+				reportMu.Unlock()
+			}
+		}(uid)
+	}
+	wg.Wait()
+	return started
 }
 
 // RunScheduler reports completed updates until ctx ends.

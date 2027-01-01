@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -39,8 +40,10 @@ type statsPage struct {
 	expVer   *ui.Signal[uint64]
 	report   *ui.Signal[*usage.StatsReport]
 	key      string // what the report was asked for
+	request  uint64
 	loading  bool
 	started  bool
+	queryFn  func(context.Context, usage.StatsQuery) (usage.StatsReport, error)
 
 	settings *ui.Signal[bool]
 	exclude  *ui.Signal[string]
@@ -177,9 +180,9 @@ func (m *mainUI) statsView() {
 			Range:   statsRanges[rng],
 			Top:     top,
 			Filter:  s.applied.Get(),
-			Where:   s.where,
+			Where:   maps.Clone(s.where),
 			SortBy:  sortBy,
-			Devices: s.picked.Get(),
+			Devices: slices.Clone(s.picked.Get()),
 		}
 		if rng == 4 {
 			q.From, q.To = s.from.Get().Format("2006-01-02"), s.to.Get().Format("2006-01-02")
@@ -187,16 +190,25 @@ func (m *mainUI) statsView() {
 		return q
 	}, nil)
 
+	query := s.queryFn
+	if query == nil {
+		query = (Stats{a}).Query
+	}
+
 	fetch := func(q usage.StatsQuery) {
+		if c.WindowHidden().Peek() {
+			return
+		}
+		s.request++
+		req := s.request
 		s.loading = true
 		s.key = fmt.Sprint(q)
-		win := m.window()
 		go func() {
-			r, err := (Stats{a}).Query(context.Background(), q)
-			if win == nil {
-				return
-			}
-			win.Update(func() {
+			r, err := query(context.Background(), q)
+			m.postUI(c, func() {
+				if s.request != req {
+					return
+				}
 				s.loading = false
 				if err == nil {
 					s.report.Set(&r)
@@ -205,26 +217,39 @@ func (m *mainUI) statsView() {
 		}()
 	}
 
-	ui.Watch(func() string {
-		_ = s.tickVer.Get()
-		return fmt.Sprint(queryMemo.Get())
-	}, func(_, _ string) {
-		fetch(ui.Untrack(queryMemo.Get))
+	ui.OnCleanup(func() {
+		s.request++
+		s.loading = false
 	})
 
-	var cancel func()
-	var tick func()
-	tick = func() {
-		cancel = c.After(10*time.Second, func() {
-			s.tickVer.Update(func(v uint64) uint64 { return v + 1 })
-			tick()
-		})
-	}
-	tick()
-	ui.OnCleanup(func() {
-		if cancel != nil {
-			cancel()
+	ui.Effect(func() {
+		if c.WindowHidden().Get() {
+			return // pause queries while hidden; reload fresh when shown
 		}
+		_ = s.tickVer.Get()
+		fetch(queryMemo.Get())
+	})
+
+	ui.Effect(func() {
+		if c.WindowHidden().Get() {
+			return // pause background polling while hidden in tray
+		}
+		var cancel func()
+		var tick func()
+		tick = func() {
+			cancel = c.After(10*time.Second, func() {
+				if !c.WindowHidden().Peek() && !s.loading {
+					s.tickVer.Update(func(v uint64) uint64 { return v + 1 })
+				}
+				tick()
+			})
+		}
+		tick()
+		ui.OnCleanup(func() {
+			if cancel != nil {
+				cancel()
+			}
+		})
 	})
 
 	meFn := func() string {

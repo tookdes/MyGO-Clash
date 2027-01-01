@@ -133,6 +133,7 @@ type Store struct {
 	dir  string
 	now  func() time.Time
 
+	dailyMu    sync.Mutex // serialize daily cache readers/builders, not live observers
 	flushMu    sync.Mutex // serialize disk commits and destructive clears
 	mu         sync.Mutex
 	opts       Options
@@ -149,6 +150,8 @@ type Store struct {
 	dirty      bool
 	// closedDirty is set when the closed connections changed.
 	closedDirty bool
+	// snapshotGen tracks destructive snapshot invalidations (Clear/pruneAt).
+	snapshotGen uint64
 }
 
 type file struct {
@@ -490,6 +493,7 @@ func (s *Store) pruneAt(t time.Time) {
 	}
 	if pruned {
 		// A disabled sync must not keep a second copy past retention.
+		s.snapshotGen++
 		_ = os.Remove(s.snapshotPath())
 	}
 	for k := range s.flows {
@@ -540,6 +544,11 @@ func (s *Store) flush() error {
 }
 
 func writeAtomic(path string, data []byte) error {
+	return writeAtomicWithRename(path, data, secure.RenameAtomic)
+}
+
+// writeAtomicWithRename stages data before calling rename to publish it.
+func writeAtomicWithRename(path string, data []byte, rename func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -553,7 +562,7 @@ func writeAtomic(path string, data []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = secure.RenameAtomic(tmp, path)
+		err = rename(tmp, path)
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -570,6 +579,7 @@ func (s *Store) Clear() error {
 	s.flows = map[string]*dayFlows{}
 	s.closed, s.closedHead = nil, 0
 	s.dirty, s.closedDirty = true, true
+	s.snapshotGen++
 	_ = os.Remove(s.snapshotPath())
 	_ = os.RemoveAll(filepath.Join(s.dir, "flows"))
 	s.mu.Unlock()

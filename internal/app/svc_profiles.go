@@ -251,15 +251,24 @@ func (s Profiles) UpdateAll(ctx context.Context) (map[string]string, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return nil, err
 	}
-	failed := map[string]string{}
+	var uids []string
 	for _, p := range s.a.profiles.List().Items {
-		if p.Type != profiles.TypeRemote {
-			continue
+		if p.Type == profiles.TypeRemote {
+			uids = append(uids, p.UID)
 		}
-		if _, err := s.a.profiles.Update(ctx, p.UID, nil); err != nil {
-			failed[p.UID] = err.Error()
+	}
+	failed := map[string]string{}
+	started := s.a.profiles.UpdateBatch(ctx, uids, 0, 0, func(uid string, err error) {
+		if err != nil {
+			failed[uid] = err.Error()
 		} else {
-			s.queueManualProfile(ctx, p.UID, true)
+			s.queueManualProfile(ctx, uid, true)
+		}
+	})
+	// Report undispatched UIDs without changing their persisted retry state.
+	if err := ctx.Err(); err != nil {
+		for _, uid := range uids[started:] {
+			failed[uid] = err.Error()
 		}
 	}
 	return failed, ctx.Err()

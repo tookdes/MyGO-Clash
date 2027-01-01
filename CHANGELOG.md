@@ -2,6 +2,12 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.13
+
+- 合入 Neon #3、#5：加快流量统计解析，按需解码远端明细，限制设备缓存大小。修复 Windows 上远端设备可能不显示，以及替换同名文件后读到旧数据的问题。/ Merge Neon #3 and #5: speed up traffic parsing, decode remote details on demand and bound the device cache. Fix missing remote devices on Windows and stale reads after file replacement.
+- 合入 Neon #4：手动和定时订阅更新每批最多并发下载 4 个订阅。单个慢源不再阻塞整队；取消时报告未完成项，不改动未尝试订阅的重试状态。/ Merge Neon #4: refresh up to four subscriptions at a time per manual or scheduled batch. A slow feed no longer blocks the queue; cancellation reports unfinished items without altering retry state for undispatched feeds.
+- 合并主线的 WebDAV 并发传输与统计查询优化。保留订阅去重、冲突选择和原子写入保护；单个上传失败不再中断同批已开始的其他写入。/ Integrate bounded WebDAV transfers and statistics query improvements. Preserve subscription deduplication, conflict decisions and atomic file replacement, and let in-flight writes finish when a sibling fails.
+
 ## 1.2.5-test.12
 
 - 修复多台设备各自添加同一订阅后，后台刷新时间不同导致两份订阅互相删除的问题。同一份云端清单统一保留一份，未确认的本机手工编辑不会被自动去重删除。/ Fix duplicate subscriptions deleting each other after devices refresh at different times. Choose one survivor in the same cloud manifest and protect unconfirmed local edits.

@@ -420,6 +420,9 @@ type Engine struct {
 	// replaced the data key.
 	OnKeys func(*Keys) error
 
+	// MaxConcurrency bounds WebDAV transfers; non-positive uses the default.
+	MaxConcurrency int
+
 	// Cache may be carried over between runs on the same server and account.
 	Cache ManifestCache
 	cur   Manifest // the manifest of the sync in progress, for names
@@ -1009,7 +1012,7 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			s.act = actConflict
 			conflicts = append(conflicts, c)
 		}
-		if s.act == actPull {
+		if s.act == actPull || s.act == actMerge {
 			s.data = inspected
 		} else if s.act == actCopy {
 			s.copyData = inspected
@@ -1020,32 +1023,6 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			}
 			remaining -= r.Size
 		}
-		if s.act == actMerge {
-			// Merge needs both versions and the base.
-			data := inspected
-			if data == nil {
-				var err error
-				data, err = e.download(ctx, r)
-				if err != nil {
-					return nil, err
-				}
-			}
-			preferRemote := r.Modified.After(lp.Modified)
-			if e.Policy == KeepRemote {
-				preferRemote = true
-			} else if e.Policy == KeepLocal {
-				preferRemote = false
-			}
-			merged, ok := e.Source.Merge(p, e.State.BaseData[p], lp.Data, data, preferRemote)
-			if !ok {
-				// The versions do not merge after all (profile contents that
-				// differ): a conflict, rather than merging again in a loop.
-				s.act = e.conflict(p, lp, r, &conflicts)
-			} else {
-				s.data = merged
-				hashes[p] = e.Keys.Hash(merged)
-			}
-		}
 		// A path that merges is kept even when it is converged, so that its
 		// base data is recorded for the next merge: a path that was in sync
 		// before it became mergeable has none otherwise.
@@ -1053,6 +1030,35 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			steps = append(steps, s)
 		}
 	}
+	// Parallelize the transfers, not source callbacks or state changes.
+	// Inspected profile bytes are already verified and must not be fetched twice.
+	if err := e.prefetch(ctx, steps, actMerge); err != nil {
+		return nil, err
+	}
+	for i := range steps {
+		s := &steps[i]
+		if s.act != actMerge {
+			continue
+		}
+		p, lp, r := s.path, s.local, *s.remote
+		preferRemote := r.Modified.After(lp.Modified)
+		if e.Policy == KeepRemote {
+			preferRemote = true
+		} else if e.Policy == KeepLocal {
+			preferRemote = false
+		}
+		merged, ok := e.Source.Merge(p, e.State.BaseData[p], lp.Data, s.data, preferRemote)
+		if !ok {
+			s.act = e.conflict(p, lp, r, &conflicts)
+			s.data = nil
+		} else {
+			s.data = merged
+			hashes[p] = e.Keys.Hash(merged)
+		}
+	}
+	// Merge failures were discovered in a second pass. Keep notification
+	// order stable across retries, including cached conflicts.
+	slices.SortFunc(conflicts, func(a, b Conflict) int { return strings.Compare(a.Path, b.Path) })
 	rep.Conflicts = conflicts
 	return steps, nil
 }
@@ -1213,10 +1219,10 @@ func (e *Engine) download(ctx context.Context, en Entry) ([]byte, error) {
 
 // upload stores an object, unless the server has it.
 func (e *Engine) upload(ctx context.Context, hash string, plain []byte) error {
-	return e.putObject(ctx, hash, plain, nil)
+	return e.putObject(ctx, hash, plain, nil, new(dirRecovery))
 }
 
-func (e *Engine) putObject(ctx context.Context, hash string, plain []byte, reused *bool) error {
+func (e *Engine) putObject(ctx context.Context, hash string, plain []byte, reused *bool, recovery *dirRecovery) error {
 	sealed, err := e.Keys.Seal(plain, hash)
 	if err != nil {
 		return err
@@ -1224,8 +1230,10 @@ func (e *Engine) putObject(ctx context.Context, hash string, plain []byte, reuse
 	name := e.p("objects", hash+".bin")
 	_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
 	if errors.Is(err, webdav.ErrNotFound) {
-		// Recover a deleted objects directory on demand, not on every poll.
-		if err := e.Client.MkdirAll(ctx, e.p("objects")); err != nil {
+		// Recover a deleted objects directory only once per upload batch.
+		if err := recovery.ensure(ctx, func(ctx context.Context) error {
+			return e.Client.MkdirAll(ctx, e.p("objects"))
+		}); err != nil {
 			return err
 		}
 		_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
@@ -1245,6 +1253,13 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 	next := remote.clone()
 	now := e.now().UTC()
 	var changes []Change
+	type uploadJob struct {
+		hash   string
+		data   []byte
+		reused *bool
+	}
+	var jobs []uploadJob
+	seen := map[string]bool{}
 	for i := range steps {
 		s := &steps[i]
 		switch s.act {
@@ -1271,13 +1286,29 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 				if s.local != nil && !s.local.Modified.IsZero() && s.act == actPush {
 					en.Modified = s.local.Modified.UTC()
 				}
-				if err := e.putObject(ctx, en.Hash, data, &s.reused); err != nil {
-					return Manifest{}, err
+				if !seen[en.Hash] {
+					seen[en.Hash] = true
+					// One representative per hash is enough for the locked
+					// reuse check before publication, even across duplicate paths.
+					jobs = append(jobs, uploadJob{en.Hash, data, &s.reused})
 				}
 			}
 			next.Entries[s.path] = en
 			changes = append(changes, Change{Path: s.path, Label: en.Label, Deleted: en.Deleted})
 		}
+	}
+	var recovery dirRecovery
+	if err := runParallel(ctx, e.concurrency(), len(jobs), func(batch context.Context, i int) error {
+		// Stop dispatch on the first error, but do not abort a sibling PUT
+		// mid-body: some DAV servers then retain a truncated object under
+		// the final hash. The original caller can still cancel the request.
+		if err := batch.Err(); err != nil {
+			return err
+		}
+		j := jobs[i]
+		return e.putObject(ctx, j.hash, j.data, j.reused, &recovery)
+	}); err != nil {
+		return Manifest{}, err
 	}
 	if len(changes) > 0 {
 		next.addActivity(Activity{At: now, Device: e.State.DeviceID, Kind: "sync", Changes: changes})
@@ -1583,6 +1614,9 @@ func (e *Engine) writeManifest(ctx context.Context, rm remoteManifest, next Mani
 
 // applyLocal writes what was pulled or merged.
 func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) error {
+	if err := e.prefetch(ctx, steps, actPull); err != nil {
+		return err
+	}
 	changes := map[string][]byte{}
 	for i := range steps {
 		s := &steps[i]
@@ -1591,13 +1625,6 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 			if s.remote == nil || s.remote.Deleted {
 				changes[s.path] = nil
 			} else {
-				if s.data == nil {
-					data, err := e.download(ctx, *s.remote)
-					if err != nil {
-						return err
-					}
-					s.data = data
-				}
 				changes[s.path] = s.data
 			}
 			rep.Pulled = append(rep.Pulled, s.path)
@@ -1684,7 +1711,7 @@ func (e *Engine) maybeGC(ctx context.Context, m Manifest) {
 		return
 	}
 	// Bound maintenance requests even on very large or hostile listings.
-	budget := 32
+	var targets []webdav.Info
 	var l *heldLease
 	for _, info := range infos {
 		if used[info.Name] || !gcCandidate(info, e.now()) || webdav.StrongETag(info.ETag) == "" {
@@ -1696,7 +1723,6 @@ func (e *Engine) maybeGC(ctx context.Context, m Manifest) {
 				return
 			}
 			defer l.release()
-			ctx = l.ctx
 			if !e.Keys.Plain() {
 				meta, _, err := e.lockedVault(l)
 				if err != nil || meta.KeyID != e.Keys.ID || meta.Plain() {
@@ -1709,27 +1735,13 @@ func (e *Engine) maybeGC(ctx context.Context, m Manifest) {
 		if !gcCandidate(info, l.serverTime) {
 			continue
 		}
-		// Another writer can reuse even an old object. Never rely on a
-		// cached ETag or a listing taken before its manifest was published.
-		fresh, err := e.fetchManifest(ctx)
-		if err != nil || !fresh.exists || webdav.StrongETag(fresh.etag) == "" || e.checkRevision(fresh) != nil || fresh.m.KeyID != e.Keys.ID || fresh.m.Seq != m.Seq ||
-			fresh.m.Writer != m.Writer || !fresh.m.Updated.Equal(m.Updated) {
-			return
+		targets = append(targets, info)
+		if len(targets) == 32 {
+			break
 		}
-		for _, en := range fresh.m.Entries {
-			if en.Hash+".bin" == info.Name {
-				return
-			}
-		}
-		if l.check() != nil {
-			return
-		}
-		if err := e.Client.Delete(ctx, e.p("objects", info.Name), info.ETag); err != nil {
-			return
-		}
-		if budget--; budget == 0 {
-			return
-		}
+	}
+	if len(targets) != 0 {
+		e.collectObjects(l, m, targets)
 	}
 }
 

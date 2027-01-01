@@ -1,11 +1,13 @@
 package usage
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,6 +83,47 @@ type StatsReport struct {
 type Source struct {
 	Days  map[string]*Day
 	Flows map[string]map[flowKey]Entry
+	lazy  *lazyFlows
+}
+
+// lazyFlows holds raw per-day flow JSON for a Source and decodes each day
+// at most once when first requested.
+type lazyFlows struct {
+	mu      sync.Mutex
+	raw     map[string]json.RawMessage
+	decoded map[string]map[flowKey]Entry
+}
+
+func (l *lazyFlows) get(date string) map[flowKey]Entry {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if m, ok := l.decoded[date]; ok {
+		return m
+	}
+	raw, ok := l.raw[date]
+	if !ok {
+		return nil
+	}
+	m, err := decodeFlows(raw)
+	if err != nil {
+		m = nil
+	}
+	if l.decoded == nil {
+		l.decoded = map[string]map[flowKey]Entry{}
+	}
+	l.decoded[date] = m
+	delete(l.raw, date)
+	return m
+}
+
+func (src Source) flows(date string) map[flowKey]Entry {
+	if m, ok := src.Flows[date]; ok {
+		return m
+	}
+	return src.lazy.get(date)
 }
 
 // source is a source as a query reads it.
@@ -95,20 +138,27 @@ func (s *Store) Query(q StatsQuery) StatsReport { return s.QueryWith(q, true) }
 // QueryWith totals a range of days: the store's own when local is set, and
 // those of the sources (other devices).
 func (s *Store) QueryWith(q StatsQuery, local bool, sources ...Source) StatsReport {
+	where := map[string]string{}
+	for k, v := range q.Where {
+		if v != "" {
+			where[k] = v
+		}
+	}
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now()
 	loc := now.Location()
-	all := []source{}
+	cut := s.cut(now)
+	oldest := ""
 	if local {
-		all = append(all, source{s.days, s.flowsOf})
+		for k, d := range s.days {
+			if d != nil && d.Up+d.Down > 0 && (oldest == "" || k < oldest) {
+				oldest = k
+			}
+		}
 	}
 	for _, src := range sources {
-		all = append(all, source{src.Days, func(d string) map[flowKey]Entry { return src.Flows[d] }})
-	}
-	oldest := ""
-	for _, src := range all {
-		for k, d := range src.days {
+		for k, d := range src.Days {
 			if d != nil && d.Up+d.Down > 0 && (oldest == "" || k < oldest) {
 				oldest = k
 			}
@@ -137,7 +187,7 @@ func (s *Store) QueryWith(q StatsQuery, local bool, sources ...Source) StatsRepo
 	if from.After(to) {
 		from, to = to, from
 	}
-	if cut := s.cut(now); cut != "" {
+	if cut != "" {
 		if min, err := time.ParseInLocation(dateFormat, cut, loc); err == nil && from.Before(min) {
 			from = min
 		}
@@ -145,15 +195,58 @@ func (s *Store) QueryWith(q StatsQuery, local bool, sources ...Source) StatsRepo
 			to = from
 		}
 	}
+	n := int(to.Sub(from).Hours()/24+0.5) + 1
+	pFrom, pTo := from.AddDate(0, 0, -n), from.AddDate(0, 0, -1)
+	includePrev := cut == "" || pTo.Format(dateFormat) >= cut
+
+	var localDays map[string]*Day
+	var residentFlows map[string]map[flowKey]Entry
+	if local {
+		fromStr, toStr := from.Format(dateFormat), to.Format(dateFormat)
+		pFromStr, pToStr := pFrom.Format(dateFormat), pTo.Format(dateFormat)
+		localDays = map[string]*Day{}
+		if len(where) > 0 {
+			residentFlows = map[string]map[flowKey]Entry{}
+		}
+		for k, sum := range s.days {
+			if sum == nil {
+				continue
+			}
+			inMain := k >= fromStr && k <= toStr
+			inPrev := includePrev && k >= pFromStr && k <= pToStr
+			if !inMain && !inPrev {
+				continue
+			}
+			if inMain && len(where) == 0 {
+				localDays[k] = cloneDay(sum)
+			} else {
+				localDays[k] = &Day{Entry: sum.Entry}
+			}
+			if len(where) > 0 {
+				if f, ok := s.flows[k]; ok {
+					residentFlows[k] = maps.Clone(f.m)
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	all := make([]source, 0, len(sources)+1)
+	if local {
+		localFlows := func(date string) map[flowKey]Entry {
+			if m, ok := residentFlows[date]; ok {
+				return m
+			}
+			return s.readFlows(date)
+		}
+		all = append(all, source{localDays, localFlows})
+	}
+	for _, src := range sources {
+		all = append(all, source{src.Days, src.flows})
+	}
 	top := q.Top
 	if top <= 0 {
 		top = 10
-	}
-	where := map[string]string{}
-	for k, v := range q.Where {
-		if v != "" {
-			where[k] = v
-		}
 	}
 	r := StatsReport{From: from.Format(dateFormat), To: to.Format(dateFormat), Days: []StatsPoint{}, Hours: []StatsPoint{}, Oldest: oldest}
 	dims := map[string]map[string]Entry{}
@@ -222,9 +315,7 @@ func (s *Store) QueryWith(q StatsQuery, local bool, sources ...Source) StatsRepo
 	r.Rules, r.Policies, r.Countries = rank(dims[DimRule], top, byConns), rank(dims[DimPolicy], top, byConns), rank(dims[DimCountry], top, byConns)
 
 	// The period before, as long.
-	n := int(to.Sub(from).Hours()/24+0.5) + 1
-	pFrom, pTo := from.AddDate(0, 0, -n), from.AddDate(0, 0, -1)
-	if cut := s.cut(now); cut == "" || pTo.Format(dateFormat) >= cut {
+	if includePrev {
 		var prev Entry
 		for d := pFrom; !d.After(pTo); d = d.AddDate(0, 0, 1) {
 			k := d.Format(dateFormat)
@@ -337,16 +428,23 @@ func rank(m map[string]Entry, top int, byConns bool) []StatsItem {
 	return items
 }
 
+func cloneDay(d *Day) *Day {
+	if d == nil {
+		return nil
+	}
+	c := *d
+	c.Apps, c.Sites, c.Nodes = maps.Clone(d.Apps), maps.Clone(d.Sites), maps.Clone(d.Nodes)
+	c.Rules, c.Policies, c.Countries = maps.Clone(d.Rules), maps.Clone(d.Policies), maps.Clone(d.Countries)
+	return &c
+}
+
 // Days returns a copy of the store's days.
 func (s *Store) Days() map[string]*Day {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make(map[string]*Day, len(s.days))
 	for k, d := range s.days {
-		c := *d
-		c.Apps, c.Sites, c.Nodes = maps.Clone(d.Apps), maps.Clone(d.Sites), maps.Clone(d.Nodes)
-		c.Rules, c.Policies, c.Countries = maps.Clone(d.Rules), maps.Clone(d.Policies), maps.Clone(d.Countries)
-		out[k] = &c
+		out[k] = cloneDay(d)
 	}
 	return out
 }
