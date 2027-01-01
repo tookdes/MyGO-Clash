@@ -395,16 +395,14 @@ func ParseCompact(data []byte) (Source, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return Source{}, err
 	}
-	out := Source{Days: map[string]*Day{}, Flows: map[string]map[flowKey]Entry{}}
+	out := Source{Days: map[string]*Day{}}
 	for k, d := range f.Days {
 		if d != nil {
 			out.Days[k] = d.fixed()
 		}
 	}
-	for k, raw := range f.Flows {
-		if m, err := decodeFlows(raw); err == nil {
-			out.Flows[k] = m
-		}
+	if len(f.Flows) > 0 {
+		out.lazy = &lazyFlows{raw: f.Flows}
 	}
 	return out, nil
 }
@@ -419,6 +417,6 @@ func (src Source) csvRows(w *csv.Writer, device, from, to string) {
 	}
 	sort.Strings(dates)
 	for _, k := range dates {
-		writeDayCSV(w, device, k, src.Days[k], src.Flows[k])
+		writeDayCSV(w, device, k, src.Days[k], src.flows(k))
 	}
 }

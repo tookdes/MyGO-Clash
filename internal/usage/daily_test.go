@@ -73,7 +73,7 @@ func TestCompactStableFlowTies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := src.Flows[date]
+	m := src.flows(date)
 	if m[flowKey{App: "399"}].Up != 1 || m[flowKey{App: "400"}].Up != 0 || m[otherFlow(0)].Up != 10 || src.Days[date].Apps[otherKey].Up != 350 {
 		t.Fatal("incorrect tie break or dropped totals")
 	}

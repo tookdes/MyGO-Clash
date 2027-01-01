@@ -1,11 +1,13 @@
 package usage
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,6 +83,47 @@ type StatsReport struct {
 type Source struct {
 	Days  map[string]*Day
 	Flows map[string]map[flowKey]Entry
+	lazy  *lazyFlows
+}
+
+// lazyFlows holds raw per-day flow JSON for a Source and decodes each day
+// at most once when first requested.
+type lazyFlows struct {
+	mu      sync.Mutex
+	raw     map[string]json.RawMessage
+	decoded map[string]map[flowKey]Entry
+}
+
+func (l *lazyFlows) get(date string) map[flowKey]Entry {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if m, ok := l.decoded[date]; ok {
+		return m
+	}
+	raw, ok := l.raw[date]
+	if !ok {
+		return nil
+	}
+	m, err := decodeFlowsFn(raw)
+	if err != nil {
+		m = nil
+	}
+	if l.decoded == nil {
+		l.decoded = map[string]map[flowKey]Entry{}
+	}
+	l.decoded[date] = m
+	delete(l.raw, date)
+	return m
+}
+
+func (src Source) flows(date string) map[flowKey]Entry {
+	if m, ok := src.Flows[date]; ok {
+		return m
+	}
+	return src.lazy.get(date)
 }
 
 // source is a source as a query reads it.
@@ -199,7 +242,7 @@ func (s *Store) QueryWith(q StatsQuery, local bool, sources ...Source) StatsRepo
 		all = append(all, source{localDays, localFlows})
 	}
 	for _, src := range sources {
-		all = append(all, source{src.Days, func(d string) map[flowKey]Entry { return src.Flows[d] }})
+		all = append(all, source{src.Days, src.flows})
 	}
 	top := q.Top
 	if top <= 0 {

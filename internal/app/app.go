@@ -68,8 +68,9 @@ type App struct {
 	traffic  *hub[coreapi.Traffic]
 	memory   *hub[coreapi.Memory]
 	conns    *hub[coreapi.Connections]
-	usage    *usage.Store
-	usageOut ownUsage
+	usage       *usage.Store
+	usageOut    ownUsage
+	usageRemote remoteUsageCache
 	// alerts remembers the warnings given about subscriptions.
 	alerts     *quotaAlerts
 	alertsOnce sync.Once

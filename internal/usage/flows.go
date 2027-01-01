@@ -80,6 +80,8 @@ func encodeFlows(m map[flowKey]Entry) []byte {
 	return data
 }
 
+var decodeFlowsFn = decodeFlows
+
 func decodeFlows(data []byte) (map[flowKey]Entry, error) {
 	var raw struct {
 		Rows [][]json.RawMessage `json:"rows"`
