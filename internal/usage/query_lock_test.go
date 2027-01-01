@@ -113,7 +113,7 @@ func TestExportCompactAndClearConcurrently(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		_ = s.Compact(20)
-		_, _ = s.DailyCompact(20)
+		_, _, _ = s.DailyCompact(20)
 	}()
 	go func() {
 		defer wg.Done()

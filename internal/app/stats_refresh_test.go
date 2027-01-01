@@ -24,7 +24,7 @@ func TestStatsImportRefreshesOutgoingSnapshot(t *testing.T) {
 	if _, _, err := a.settings.Update(func(s *config.Settings) { s.Sync.Categories = []string{"stats"}; s.Sync.OnChange = false }); err != nil {
 		t.Fatal(err)
 	}
-	before := a.ownUsageData()
+	before := requireOwnUsage(t, a)
 	generation := a.syncer.changes
 	other := usage.Open(filepath.Join(t.TempDir(), "usage.json"))
 	other.Observe(coreapi.Connections{})
@@ -32,11 +32,11 @@ func TestStatsImportRefreshesOutgoingSnapshot(t *testing.T) {
 	if n, err := (Stats{a}).importData(other.Export("", "", "here")); err != nil || n != 1 {
 		t.Fatal(n, err)
 	}
-	after := a.ownUsageData()
+	after := requireOwnUsage(t, a)
 	if bytes.Equal(before, after) || !bytes.Contains(after, []byte("76543")) || a.syncer.changes != generation+1 || !a.syncer.status.Pending {
 		t.Fatal("stale import or missing sync signal")
 	}
-	if _, err := (Stats{a}).importData([]byte(`{}`)); err == nil || !bytes.Equal(after, a.ownUsageData()) || a.syncer.changes != generation+1 {
+	if _, err := (Stats{a}).importData([]byte(`{}`)); err == nil || !bytes.Equal(after, requireOwnUsage(t, a)) || a.syncer.changes != generation+1 {
 		t.Fatal("invalid import changed outgoing state")
 	}
 }

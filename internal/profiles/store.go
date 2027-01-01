@@ -100,7 +100,8 @@ type updateFlight struct {
 	profile Profile
 	stale   bool
 	proxy   bool
-	done    chan struct{}
+	done    chan struct{} // nil while a canceled owner hands off to a waiter
+	waiters int
 	result  Profile
 	err     error
 }
@@ -596,63 +597,99 @@ func (m *Manager) fetchSubscription(ctx context.Context, url string, o Option) (
 	return Fetch(ctx, url, fo)
 }
 
+// beginUpdate returns either ownership of the next attempt, or the final
+// result of a compatible request. All transitions are under m.mu, including
+// registering a waiter before the owner can release the flight.
+func (m *Manager) beginUpdate(ctx context.Context, uid string, withProxy *bool) (*updateFlight, Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, Profile{}, err
+	}
+	i := m.find(uid)
+	if i < 0 {
+		return nil, Profile{}, ErrNotFound
+	}
+	p := m.index.Items[i]
+	if p.Type != TypeRemote {
+		return nil, Profile{}, errors.New("only remote profiles update")
+	}
+	proxy := p.Option.WithProxy
+	if withProxy != nil {
+		proxy = *withProxy
+	}
+	flight := m.updating[uid]
+	if flight == nil {
+		flight = &updateFlight{profile: p, proxy: proxy}
+		m.updating[uid] = flight
+	} else if flight.stale || flight.proxy != proxy {
+		return nil, Profile{}, errors.New("the profile is updating already")
+	}
+	// Keep the same flight registered across handoffs so an intervening
+	// edit invalidates it and all waiters share a single replacement.
+	for flight.done != nil {
+		done := flight.done
+		flight.waiters++
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		m.mu.Lock()
+		flight.waiters--
+		if err := ctx.Err(); err != nil {
+			if m.updating[uid] == flight && flight.done == nil && flight.waiters == 0 {
+				delete(m.updating, uid)
+			}
+			return nil, Profile{}, err
+		}
+		if m.updating[uid] != flight {
+			return nil, flight.result, flight.err
+		}
+	}
+	if flight.stale {
+		flight.err = errors.New("the profile changed during download")
+		delete(m.updating, uid)
+		return nil, Profile{}, flight.err
+	}
+	flight.done = make(chan struct{})
+	return flight, Profile{}, nil
+}
+
 // Update downloads a remote profile again. withProxy forces the download
 // through the core's proxy (true), directly (false), or as the profile
 // says (nil).
 func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (result Profile, resultErr error) {
-	if err := ctx.Err(); err != nil {
-		return Profile{}, err
+	flight, shared, err := m.beginUpdate(ctx, uid, withProxy)
+	if flight == nil {
+		return shared, err
 	}
-	m.mu.Lock()
-	i := m.find(uid)
-	if i < 0 {
-		m.mu.Unlock()
-		return Profile{}, ErrNotFound
-	}
-	p := m.index.Items[i]
-	if p.Type != TypeRemote {
-		m.mu.Unlock()
-		return Profile{}, errors.New("only remote profiles update")
-	}
-	opt := p.Option
-	if withProxy != nil {
-		opt.WithProxy = *withProxy
-	}
-	if flight := m.updating[uid]; flight != nil {
-		// Share only the same request. A manual caller still runs its own
-		// post-success retry logic. Canceling it must not stop the owner.
-		compatible := !flight.stale && flight.proxy == opt.WithProxy
-		m.mu.Unlock()
-		if !compatible {
-			return Profile{}, errors.New("the profile is updating already")
-		}
-		select {
-		case <-ctx.Done():
-			return Profile{}, ctx.Err()
-		case <-flight.done:
-			if err := ctx.Err(); err != nil {
-				return Profile{}, err
-			}
-			return flight.result, flight.err
-		}
-	}
-	flight := &updateFlight{profile: p, proxy: opt.WithProxy, done: make(chan struct{})}
-	m.updating[uid] = flight
-	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
-		delete(m.updating, uid)
-		flight.result, flight.err = result, resultErr
+		defer m.mu.Unlock()
 		close(flight.done)
-		m.mu.Unlock()
+		// A subscription's own HTTP timeout is shared. Only losing the
+		// owner's context can pass the work on, never a real feed failure.
+		if cause := ctx.Err(); cause != nil && errors.Is(resultErr, cause) && !flight.stale && flight.waiters > 0 {
+			flight.done = nil
+			return
+		}
+		flight.result, flight.err = result, resultErr
+		delete(m.updating, uid)
 	}()
+	p := flight.profile
+	opt := p.Option
+	opt.WithProxy = flight.proxy
 	f, err := m.fetchSubscription(ctx, p.URL, opt)
 	var revision uint64
 	if err == nil {
 		revision, err = m.validateCandidate(ctx, p, f.cfg)
 	}
 	if err != nil {
-		if ctx.Err() == nil && !errors.Is(err, ErrProxyUnavailable) {
+		if cause := ctx.Err(); cause != nil {
+			return Profile{}, cause
+		}
+		if !errors.Is(err, ErrProxyUnavailable) {
 			m.updateFailed(uid, p.URL, err)
 		}
 		return Profile{}, err
@@ -660,7 +697,7 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (resu
 	// All fields populated by applyFetched are refresh metadata. Only a
 	// changed normalized body warrants a sync, independently of rollback.
 	m.mu.Lock()
-	i = m.find(uid)
+	i := m.find(uid)
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
 		return Profile{}, err

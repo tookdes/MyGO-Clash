@@ -16,6 +16,55 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/usage"
 )
 
+func TestRemoteUsageCacheDamagedFileAndRepair(t *testing.T) {
+	a, ids := newStatsTestApp(t, 1, 1, 1)
+	path := filepath.Join(a.remoteUsageDir(), ids[0]+".json")
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads int
+	a.usageRemote.read = func(r io.Reader) ([]byte, error) { reads++; return io.ReadAll(r) }
+	for _, bad := range [][]byte{[]byte(`{`), []byte(`{"usage":{"days":{"invalid":{}}}}`)} {
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := reads
+		for range 3 {
+			if len(a.remoteUsage()) != 0 {
+				t.Fatal("damaged snapshot shown")
+			}
+		}
+		if reads-before != 1 {
+			t.Errorf("reread damaged snapshot %d times", reads-before)
+		}
+		entry := a.usageRemote.entries[ids[0]]
+		entry.invalidUntil = time.Now().Add(-time.Second)
+		a.usageRemote.entries[ids[0]] = entry
+		if len(a.remoteUsage()) != 0 || reads-before != 2 {
+			t.Fatal("expired negative cache did not recheck")
+		}
+		if err := os.WriteFile(path, good, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.remoteUsage()) != 1 {
+			t.Fatal("negative cache hid repair")
+		}
+	}
+	a.usageRemote.invalidate(ids[0])
+	before := reads
+	a.usageRemote.read = func(r io.Reader) ([]byte, error) {
+		reads++
+		if reads == before+1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return io.ReadAll(r)
+	}
+	if len(a.remoteUsage()) != 0 || len(a.remoteUsage()) != 1 {
+		t.Fatal("transient read error cached")
+	}
+}
+
 func TestRemoteUsageCacheHitAndEquivalence(t *testing.T) {
 	a, ids := newStatsTestApp(t, 3, 7, 10)
 	stats := Stats{a: a}

@@ -16,7 +16,7 @@ import (
 
 func TestDailyImportInvalidatesSnapshot(t *testing.T) {
 	s, other := newStore(t), newStore(t)
-	old, _ := s.DailyCompact(60)
+	old, _ := requireDaily(t, s, 60)
 	gen := s.snapshotGen
 	other.Observe(snap(0, 0))
 	other.Observe(snap(3, 5))
@@ -26,7 +26,7 @@ func TestDailyImportInvalidatesSnapshot(t *testing.T) {
 	if _, err := os.Stat(s.snapshotPath()); !os.IsNotExist(err) {
 		t.Error("old snapshot still exists")
 	}
-	if data, _ := s.DailyCompact(60); bytes.Equal(old, data) || !bytes.Equal(data, s.Compact(60)) {
+	if data, _ := requireDaily(t, s, 60); bytes.Equal(old, data) || !bytes.Equal(data, s.Compact(60)) {
 		t.Error("stale import")
 	}
 	if err := s.publishDailySnapshot(gen, old); !errors.Is(err, errDailyInvalidated) {
@@ -105,6 +105,22 @@ func TestStatisticsCSVTextCells(t *testing.T) {
 	}
 	if rows[1][6] != "safe" || rows[1][10] != "2" {
 		t.Fatal(rows)
+	}
+}
+
+func TestStatisticsImportDayUnion(t *testing.T) {
+	s, other := newStore(t), newStore(t)
+	s.SetOptions(Options{Keep: 0})
+	for i := range maxInputDays {
+		s.day(noon.AddDate(0, 0, -i)).Up = 1
+	}
+	other.day(noon).Down = 12
+	other.day(noon.AddDate(0, 0, 1)).Down = 18
+	if _, err := s.Import(other.Export("", "", "")); err == nil || len(s.days) != maxInputDays || s.day(noon).Down != 0 {
+		t.Fatal("multiple imports exceeded day budget or partially merged", len(s.days))
+	}
+	if n, err := s.Import(other.Export("", noon.Format(dateFormat), "")); err != nil || n != 1 || s.day(noon).Down != 12 {
+		t.Fatal("existing day at limit", err)
 	}
 }
 

@@ -399,9 +399,17 @@ const (
 )
 
 type remoteUsageEntry struct {
-	info  os.FileInfo
-	used  uint64
-	stats remoteStats
+	info         os.FileInfo
+	used         uint64
+	stats        remoteStats
+	invalidUntil time.Time // only stable, completely read files that failed parsing
+}
+
+func (e remoteUsageEntry) retainedBytes() int64 {
+	if !e.invalidUntil.IsZero() {
+		return 0
+	}
+	return e.info.Size()
 }
 
 type remoteUsageCache struct {
@@ -424,39 +432,43 @@ func sameRemoteFile(a, b os.FileInfo) bool {
 		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
 }
 
-func (c *remoteUsageCache) get(gen uint64, id string, info os.FileInfo) (remoteStats, bool) {
+func (c *remoteUsageCache) get(gen uint64, id string, info os.FileInfo) (remoteUsageEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[id]
-	if c.gen != gen || !ok || !sameRemoteFile(e.info, info) {
-		return remoteStats{}, false
+	if c.gen != gen || !ok || !sameRemoteFile(e.info, info) || (!e.invalidUntil.IsZero() && !time.Now().Before(e.invalidUntil)) {
+		return remoteUsageEntry{}, false
 	}
 	c.clock++
 	e.used = c.clock
 	c.entries[id] = e
-	return e.stats, true
+	return e, true
 }
 
 func (c *remoteUsageCache) put(gen uint64, id string, info os.FileInfo, stats remoteStats) {
+	c.store(gen, id, remoteUsageEntry{info: info, stats: stats})
+}
+
+func (c *remoteUsageCache) store(gen uint64, id string, entry remoteUsageEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gen != gen {
 		return
 	}
 	delete(c.entries, id)
-	if info.Size() > maxCachedRemoteBytes {
+	if entry.info.Size() > maxCachedRemoteBytes {
 		return
 	}
 	if c.entries == nil {
 		c.entries = map[string]remoteUsageEntry{}
 	}
-	total := info.Size()
-	cost := stats.days.CacheCost()
+	total := entry.retainedBytes()
+	cost := entry.stats.days.CacheCost()
 	if total+cost > maxCachedUsageCost {
 		return
 	}
 	for _, e := range c.entries {
-		total += e.info.Size()
+		total += e.retainedBytes()
 		cost += e.stats.days.CacheCost()
 	}
 	for len(c.entries) >= maxCachedDevices || total > maxCachedRemoteBytes || total+cost > maxCachedUsageCost {
@@ -468,12 +480,13 @@ func (c *remoteUsageCache) put(gen uint64, id string, info os.FileInfo, stats re
 				victim, oldest, first = k, e.used, false
 			}
 		}
-		total -= c.entries[victim].info.Size()
+		total -= c.entries[victim].retainedBytes()
 		cost -= c.entries[victim].stats.days.CacheCost()
 		delete(c.entries, victim)
 	}
 	c.clock++
-	c.entries[id] = remoteUsageEntry{info: info, used: c.clock, stats: stats}
+	entry.used = c.clock
+	c.entries[id] = entry
 }
 
 func (c *remoteUsageCache) prune(gen uint64, present map[string]bool) {
@@ -507,8 +520,8 @@ func (a *App) loadRemoteUsageEntry(gen uint64, id, dir, name string, info os.Fil
 	if info.Size() > maxCachedRemoteBytes {
 		return remoteStats{}, false
 	}
-	if r, ok := a.usageRemote.get(gen, id, info); ok {
-		return r, true
+	if entry, ok := a.usageRemote.get(gen, id, info); ok {
+		return entry.stats, entry.invalidUntil.IsZero()
 	}
 	f, err := os.OpenInRoot(dir, name)
 	if err != nil {
@@ -531,9 +544,15 @@ func (a *App) loadRemoteUsageEntry(gen uint64, id, dir, name string, info os.Fil
 	if err != nil || !sameRemoteFile(before, after) || int64(len(data)) != before.Size() {
 		return remoteStats{}, false
 	}
+	// A replacement invalidates this immediately. Retry even same-size,
+	// in-place repairs with a preserved timestamp after a short interval.
+	invalid := func() (remoteStats, bool) {
+		a.usageRemote.store(gen, id, remoteUsageEntry{info: before, invalidUntil: time.Now().Add(time.Minute)})
+		return remoteStats{}, false
+	}
 	var r remoteStats
 	if json.Unmarshal(data, &r) != nil {
-		return remoteStats{}, false
+		return invalid()
 	}
 	parse := a.usageRemote.parse
 	if parse == nil {
@@ -541,7 +560,7 @@ func (a *App) loadRemoteUsageEntry(gen uint64, id, dir, name string, info os.Fil
 	}
 	days, err := parse(r.Usage)
 	if err != nil {
-		return remoteStats{}, false
+		return invalid()
 	}
 	r.id, r.days, r.Usage = id, days, nil
 	a.usageRemote.put(gen, id, before, r)
@@ -605,23 +624,24 @@ type ownUsage struct {
 	updated time.Time
 }
 
-func (a *App) ownUsageData() []byte {
-	data, _ := a.ownUsageSnapshot()
-	return data
-}
-
-func (a *App) ownUsageSnapshot() ([]byte, time.Time) {
+func (a *App) ownUsageSnapshot() ([]byte, time.Time, error) {
 	o := &a.usageOut
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	day := time.Now().Format(time.DateOnly)
 	if o.data == nil || o.day != day {
-		data, updated := a.usage.DailyCompact(60)
+		data, updated, err := a.usage.DailyCompact(60)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 		r := remoteStats{Name: a.syncer.deviceName(), OS: currentOS(), Updated: updated, Usage: data}
-		o.data, _ = json.Marshal(r)
+		o.data, err = json.Marshal(r)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 		o.day, o.updated = day, updated
 	}
-	return o.data, o.updated
+	return o.data, o.updated, nil
 }
 
 // readRemoteUsage returns the files of the other devices' statistics, by

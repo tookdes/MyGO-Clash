@@ -933,7 +933,12 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 	if cats["stats"] {
 		// This device's own, and the others' as they came: a path stays
 		// unchanged here unless this device wrote it.
-		data, updated := s.a.ownUsageSnapshot()
+		data, updated, err := s.a.ownUsageSnapshot()
+		if err != nil {
+			// Omitting only this key would publish a deletion against the
+			// previous baseline. Abort before planning any remote changes.
+			return nil, fmt.Errorf("cannot snapshot local statistics: %w", err)
+		}
 		if int64(len(data)) > maxCachedRemoteBytes {
 			return nil, errors.New("outgoing statistics exceed the snapshot limit")
 		}

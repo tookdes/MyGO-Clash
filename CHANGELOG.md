@@ -2,6 +2,12 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.15
+
+- 本机统计历史读取失败时，暂停包含统计的同步，避免用空数据覆盖云端历史。修复文件后重新启动即可重试。/ Stop syncs that include statistics when local history cannot be read, so an empty snapshot cannot overwrite cloud history. Reopen the app after restoring access to retry.
+- 共享订阅下载的发起者取消或超时后，仍在等待的请求可接手刷新；订阅自身超时、服务器错误和编辑冲突不会触发重复下载。/ Let remaining callers take over a shared subscription refresh when its owner cancels or times out. Do not repeat downloads for feed timeouts, server errors or conflicting edits.
+- 避免反复解析同一份损坏的远端统计文件；多次导入时按保留日期的并集检查天数上限。/ Avoid repeatedly parsing damaged remote statistics and apply the import day limit across retained date ranges.
+
 ## 1.2.5-test.14
 
 - 内核重载处于退避或暂停时，WebDAV 同步仍会完成已保存设置对应的订阅删除、排序和当前订阅切换，不会重置重试次数。/ Finish WebDAV profile deletions, ordering and selection when a saved settings change cannot reload the core yet. Preserve the existing retry budget.

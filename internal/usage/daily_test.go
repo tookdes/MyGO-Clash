@@ -12,6 +12,15 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 )
 
+func requireDaily(t *testing.T, s *Store, top int) ([]byte, time.Time) {
+	t.Helper()
+	data, updated, err := s.DailyCompact(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data, updated
+}
+
 func TestDailyCompact(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	now := time.Date(2099, 1, 1, 1, 15, 0, 0, time.FixedZone("local", 8*3600))
@@ -23,7 +32,7 @@ func TestDailyCompact(t *testing.T) {
 	s := open()
 	s.Observe(coreapi.Connections{})
 	s.Observe(coreapi.Connections{UploadTotal: 1})
-	first, updated := s.DailyCompact(60)
+	first, updated := requireDaily(t, s, 60)
 	if !updated.Equal(now.UTC().Truncate(time.Hour)) {
 		t.Fatalf("unexpected update time %v", updated)
 	}
@@ -33,7 +42,7 @@ func TestDailyCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 	s = open()
-	if data, stamp := s.DailyCompact(60); !bytes.Equal(data, first) || !stamp.Equal(updated) {
+	if data, stamp := requireDaily(t, s, 60); !bytes.Equal(data, first) || !stamp.Equal(updated) {
 		t.Fatal("same-day restart replaced snapshot")
 	}
 	live := s.Compact(60)
@@ -41,18 +50,18 @@ func TestDailyCompact(t *testing.T) {
 		t.Fatal("local data did not advance")
 	}
 	now = now.Add(time.Hour)
-	second, changed := s.DailyCompact(60)
+	second, changed := requireDaily(t, s, 60)
 	if !bytes.Equal(second, live) || !changed.After(updated) {
 		t.Fatal("local midnight did not refresh changed snapshot")
 	}
 	now = now.AddDate(0, 0, 1)
-	if data, stamp := open().DailyCompact(60); !bytes.Equal(data, second) || !stamp.Equal(changed) {
+	if data, stamp := requireDaily(t, open(), 60); !bytes.Equal(data, second) || !stamp.Equal(changed) {
 		t.Fatal("unchanged snapshot acquired a new timestamp")
 	}
 	if err := s.Clear(); err != nil {
 		t.Fatal(err)
 	}
-	if data, _ := open().DailyCompact(60); !bytes.Equal(data, s.Compact(60)) {
+	if data, _ := requireDaily(t, open(), 60); !bytes.Equal(data, s.Compact(60)) {
 		t.Fatal("cleared statistics survived restart")
 	}
 }

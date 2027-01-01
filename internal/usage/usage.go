@@ -608,13 +608,22 @@ func (s *Store) Clear() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
-	s.loadErr, s.closedErr = nil, nil // explicit clear authorizes replacing unreadable history
+	// Do not drop load protection or expose an empty in-memory baseline
+	// until the main history file has been replaced successfully.
+	if err := os.Remove(s.snapshotPath()); err != nil && !os.IsNotExist(err) {
+		s.mu.Unlock()
+		return err
+	}
+	if err := writeAtomic(s.path, []byte(`{"days":{}}`)); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.loadErr, s.closedErr = nil, nil
 	s.days = map[string]*Day{}
 	s.flows = map[string]*dayFlows{}
 	s.closed, s.closedHead = nil, 0
-	s.dirty, s.closedDirty = true, true
+	s.dirty, s.closedDirty = false, true
 	s.snapshotGen++
-	_ = os.Remove(s.snapshotPath())
 	_ = os.RemoveAll(filepath.Join(s.dir, "flows"))
 	s.mu.Unlock()
 	return s.flush()

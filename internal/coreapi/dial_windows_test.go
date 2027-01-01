@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"unsafe"
 
-	"github.com/metacubex/wireguard-go/ipc/namedpipe"
 	"golang.org/x/sys/windows"
 )
 
@@ -29,19 +29,21 @@ func TestLocalPipeOwners(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ln, err := (&namedpipe.ListenConfig{SecurityDescriptor: sd}).Listen(addr)
+			// A newly created instance already accepts a client. We need only
+			// its identity, not I/O: a rejected client can disconnect before an
+			// async Accept finishes, racing the listener's Close and retry.
+			name, err := windows.UTF16PtrFromString(addr)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer ln.Close()
-			done := make(chan struct{})
-			defer close(done)
-			go func() {
-				if c, err := ln.Accept(); err == nil {
-					<-done
-					c.Close()
-				}
-			}()
+			sa := windows.SecurityAttributes{SecurityDescriptor: sd}
+			sa.Length = uint32(unsafe.Sizeof(sa))
+			server, err := windows.CreateNamedPipe(name, windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+				windows.PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0, &sa)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(server)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			c, err := Dial(ctx, addr)

@@ -185,9 +185,24 @@ func (s *Store) Import(data []byte) (int, error) {
 	if s.loadErr != nil {
 		return 0, s.loadErr
 	}
+	// Apply the day budget across imports too. Do not count dates that
+	// retention will discard, or truncate an existing keep-all history.
+	cut := s.cut(s.now())
+	retained := 0
+	for date := range s.days {
+		if date >= cut {
+			retained++
+		}
+	}
 	// Check the union, not just the input: repeated small imports must
 	// not bypass the store's normal cardinality limits. No partial merge.
 	for date, d := range ex.Days {
+		if date >= cut && s.days[date] == nil {
+			retained++
+			if retained > maxInputDays {
+				return 0, errStatistics
+			}
+		}
 		if cur := s.days[date]; cur != nil {
 			for _, dim := range Dims {
 				if !fitsUnion(cur.dim(dim), d.dim(dim), maxKeys, func(k string) bool { return k == otherKey }) {
@@ -341,14 +356,19 @@ type dailySnapshot struct {
 func (s *Store) snapshotPath() string { return filepath.Join(s.dir, "daily.json") }
 
 // DailyCompact freezes only the outgoing statistics for a local calendar day.
-func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
+// Refuse even a cache hit if the source history could not be loaded: an
+// incomplete local view is neither an intentional clear nor a new baseline.
+func (s *Store) DailyCompact(top int) ([]byte, time.Time, error) {
 	// Serialize cache fills without blocking live observations during historical reads.
 	s.dailyMu.Lock()
 	defer s.dailyMu.Unlock()
 	for {
 		s.mu.Lock()
-		now, gen := s.now(), s.snapshotGen
+		now, gen, loadErr := s.now(), s.snapshotGen, s.loadErr
 		s.mu.Unlock()
+		if loadErr != nil {
+			return nil, time.Time{}, loadErr
+		}
 		day := now.Format(dateFormat)
 		var prev dailySnapshot
 		data, err := os.ReadFile(s.snapshotPath())
@@ -361,7 +381,7 @@ func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
 		}
 		if valid && prev.Day == day {
 			s.mu.Unlock()
-			return prev.Usage, prev.Updated
+			return prev.Usage, prev.Updated, nil
 		}
 		days, resident, since := s.snapshotCompactLocked(now)
 		s.mu.Unlock()
@@ -372,7 +392,7 @@ func (s *Store) DailyCompact(top int) ([]byte, time.Time) {
 		if data, err := json.Marshal(current); err == nil && errors.Is(s.publishDailySnapshot(gen, data), errDailyInvalidated) {
 			continue // Clear or retention removed this history while we were building it.
 		}
-		return current.Usage, current.Updated
+		return current.Usage, current.Updated, nil
 	}
 }
 
