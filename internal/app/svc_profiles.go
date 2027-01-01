@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -218,14 +217,18 @@ func (s Profiles) UpdateAll(ctx context.Context) (map[string]string, error) {
 		}
 	}
 	failed := map[string]string{}
-	var mu sync.Mutex
-	s.a.profiles.UpdateBatch(ctx, uids, 0, 0, func(uid string, err error) {
+	started := s.a.profiles.UpdateBatch(ctx, uids, 0, 0, func(uid string, err error) {
 		if err != nil {
-			mu.Lock()
 			failed[uid] = err.Error()
-			mu.Unlock()
 		}
 	})
+	// Keep the result complete when cancellation stops dispatch. Do not run
+	// skipped updates (or change their persisted retry state).
+	if err := ctx.Err(); err != nil {
+		for _, uid := range uids[started:] {
+			failed[uid] = err.Error()
+		}
+	}
 	return failed, nil
 }
 

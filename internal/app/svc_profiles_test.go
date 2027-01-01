@@ -199,3 +199,58 @@ func TestProfilesUpdateAllStalledDoesNotBlockHealthy(t *testing.T) {
 		t.Fatalf("failed = %v, want only stalled profile", got.failed)
 	}
 }
+
+func TestProfilesUpdateAllReportsCanceledQueuedProfiles(t *testing.T) {
+	const n = profiles.DefaultUpdateConcurrency + 2
+	started := make(chan string, n)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- r.URL.Path
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	svc, mgr := newTestProfilesService(t)
+	uids := make([]string, n)
+	for i := range uids {
+		uid := fmt.Sprintf("queued-%d", i)
+		uids[i] = uid
+		p := profiles.Profile{UID: uid, Type: profiles.TypeRemote, URL: srv.URL + "/" + uid, Updated: 1}
+		if err := mgr.UpsertItem(&p, uid, []byte(testSubYAML)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	type result struct {
+		failed map[string]string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		failed, err := svc.UpdateAll(ctx)
+		done <- result{failed, err}
+	}()
+	for range profiles.DefaultUpdateConcurrency {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("workers did not start")
+		}
+	}
+	cancel()
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("batch did not stop")
+	}
+	if got.err != nil || len(got.failed) != n {
+		t.Fatalf("UpdateAll = %v, %v; want failure for every profile", got.failed, got.err)
+	}
+	for _, uid := range uids[profiles.DefaultUpdateConcurrency:] {
+		p, err := mgr.Get(uid)
+		if err != nil || p.LastError != "" || got.failed[uid] != context.Canceled.Error() {
+			t.Fatalf("unattempted %s: result=%q LastError=%q err=%v", uid, got.failed[uid], p.LastError, err)
+		}
+	}
+}

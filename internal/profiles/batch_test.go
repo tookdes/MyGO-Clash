@@ -13,11 +13,10 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 )
 
-func TestUpdateBatchConcurrencyAndSpeedup(t *testing.T) {
-	const (
-		numProfiles = 8
-		reqLatency  = 150 * time.Millisecond
-	)
+func TestUpdateBatchBoundedConcurrency(t *testing.T) {
+	const numProfiles = 8
+	started := make(chan struct{}, numProfiles)
+	release := make(chan struct{})
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -32,8 +31,9 @@ func TestUpdateBatchConcurrencyAndSpeedup(t *testing.T) {
 		}
 		defer inFlight.Add(-1)
 
+		started <- struct{}{}
 		select {
-		case <-time.After(reqLatency):
+		case <-release:
 		case <-r.Context().Done():
 			return
 		}
@@ -53,11 +53,24 @@ func TestUpdateBatchConcurrencyAndSpeedup(t *testing.T) {
 	}
 
 	reported := map[string]error{}
-	start := time.Now()
-	m.UpdateBatch(t.Context(), uids, 0, 0, func(uid string, err error) {
-		reported[uid] = err
-	})
-	elapsed := time.Since(start)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.UpdateBatch(ctx, uids, 0, 0, func(uid string, err error) {
+			reported[uid] = err
+		})
+	}()
+	defer func() { cancel(); <-done }()
+	for range DefaultUpdateConcurrency {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("workers did not fill available slots")
+		}
+	}
+	close(release)
+	<-done
 
 	if len(reported) != numProfiles {
 		t.Fatalf("reported %d profiles, want %d", len(reported), numProfiles)
@@ -69,13 +82,8 @@ func TestUpdateBatchConcurrencyAndSpeedup(t *testing.T) {
 	}
 
 	peak := maxInFlight.Load()
-	if peak < 2 || peak > DefaultUpdateConcurrency {
-		t.Fatalf("peak concurrency = %d, want between 2 and %d", peak, DefaultUpdateConcurrency)
-	}
-	sequential := time.Duration(numProfiles) * reqLatency
-	if elapsed >= sequential/2 {
-		t.Fatalf("UpdateBatch took %v for %d profiles at %v each; want < %v (half of sequential %v)",
-			elapsed, numProfiles, reqLatency, sequential/2, sequential)
+	if peak != DefaultUpdateConcurrency {
+		t.Fatalf("peak concurrency = %d, want %d", peak, DefaultUpdateConcurrency)
 	}
 }
 
@@ -250,6 +258,7 @@ func TestUpdateBatchContextCancellationStopsNewDownloads(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
