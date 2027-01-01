@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -294,6 +295,48 @@ func BenchmarkQueryWithFiltered_30d_2000Rows(b *testing.B) {
 		r := s2.QueryWith(q, true)
 		if r.Up == 0 || r.Prev == nil || r.Prev.Up == 0 {
 			b.Fatalf("incomplete report: %+v", r)
+		}
+	}
+}
+
+// Fuzz all input forms against the historical decoder, not just encodeFlows output.
+func FuzzDecodeFlowsCompatibility(f *testing.F) {
+	for _, s := range []string{
+		`{"rows":[["a","b","c","d","e","f",1,2,3,4]]}`,
+		`{"rowſ":[["a","b","c","d","e","f",1,2,3]]}`,
+		`{"rows":[["a","b","c","d","e","f",1,2,3]],"rows":[]}`,
+		`{"rows":[["a\\b","\u0000","\ud800","d","e","f",1,-9223372036854775808,3]]}`,
+		`{"rows":[[null,"b","c","d","e","f",1,2,3]]}`,
+		`{"rows":[["a","b","c","d","e","f",01,2,3]]}`,
+		`{"rows":[["a","b","c","d","e","f",1,2,3,]]}`,
+		`{"rows":[["a","b","c","d","e","f",1,2,3]]}x`,
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, e1 := decodeFlows(data)
+		want, e2 := decodeFlowsLegacy(data)
+		if (e1 == nil) != (e2 == nil) || !maps.Equal(got, want) {
+			t.Fatalf("different decode: got %v, %v; want %v, %v", got, e1, want, e2)
+		}
+	})
+}
+
+func TestDecodeFlowsLegacyDepth(t *testing.T) {
+	for _, tc := range []struct {
+		prefix, suffix string
+		remaining      int
+	}{
+		{`{"meta":`, `}`, 9999},
+		{`{"rows":[[`, `]]}`, 9997},
+	} {
+		for _, n := range []int{tc.remaining, tc.remaining + 1} {
+			b := []byte(tc.prefix + strings.Repeat("[", n) + "0" + strings.Repeat("]", n) + tc.suffix)
+			_, got := decodeFlows(b)
+			_, want := decodeFlowsLegacy(b)
+			if (got == nil) != (want == nil) {
+				t.Fatalf("nesting %d: got %v, want %v", n, got, want)
+			}
 		}
 	}
 }

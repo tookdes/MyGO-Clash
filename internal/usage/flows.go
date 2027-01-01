@@ -1,16 +1,15 @@
 package usage
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
-	"errors"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
-	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -84,748 +83,181 @@ func encodeFlows(m map[flowKey]Entry) []byte {
 	return data
 }
 
-var errInvalidFlowJSON = errors.New("invalid flow JSON")
-
-const maxJSONDepth = 10000
-
+// decodeFlows optimizes the compact shape produced by encodeFlows. Imported
+// or older files can use any of encoding/json's accepted representations;
+// defer to the original decoder whenever the fast path does not match.
 func decodeFlows(data []byte) (map[flowKey]Entry, error) {
-	d := flowDecoder{data: data}
-	return d.decode()
+	if m, ok := decodeCompactFlows(data); ok {
+		return m, nil
+	}
+	return decodeFlowsCompat(data)
 }
 
-type flowDecoder struct {
-	data    []byte
-	pos     int
-	intern  map[string]string
-	scratch []byte
+type compactFlowReader struct {
+	data   []byte
+	pos    int
+	intern map[string]string // indexed by the raw JSON string body, for this file only
 }
 
-func (d *flowDecoder) decode() (map[flowKey]Entry, error) {
-	d.skipWS()
-	if d.pos >= len(d.data) {
-		return nil, errInvalidFlowJSON
-	}
-	if d.data[d.pos] == 'n' {
-		if !d.consumeLiteral("null") {
-			return nil, errInvalidFlowJSON
-		}
-		d.skipWS()
-		if d.pos != len(d.data) {
-			return nil, errInvalidFlowJSON
-		}
-		return map[flowKey]Entry{}, nil
-	}
-	if d.data[d.pos] != '{' {
-		return nil, errInvalidFlowJSON
-	}
-	d.pos++
-	d.skipWS()
-
-	var m map[flowKey]Entry
-	if d.pos < len(d.data) && d.data[d.pos] == '}' {
+func (d *compactFlowReader) take(c byte) bool {
+	if d.pos < len(d.data) && d.data[d.pos] == c {
 		d.pos++
-		d.skipWS()
-		if d.pos != len(d.data) {
-			return nil, errInvalidFlowJSON
-		}
-		return map[flowKey]Entry{}, nil
+		return true
 	}
-
-	for {
-		if d.pos >= len(d.data) || d.data[d.pos] != '"' {
-			return nil, errInvalidFlowJSON
-		}
-		key, err := d.readStringBytes()
-		if err != nil {
-			return nil, err
-		}
-		isRows := len(key) == 4 && ((key[0] == 'r' && key[1] == 'o' && key[2] == 'w' && key[3] == 's') ||
-			strings.EqualFold(string(key), "rows"))
-
-		d.skipWS()
-		if d.pos >= len(d.data) || d.data[d.pos] != ':' {
-			return nil, errInvalidFlowJSON
-		}
-		d.pos++
-		d.skipWS()
-
-		if isRows {
-			rows, err := d.parseRows()
-			if err != nil {
-				return nil, err
-			}
-			m = rows
-		} else {
-			if err := d.skipValue(0); err != nil {
-				return nil, err
-			}
-		}
-
-		d.skipWS()
-		if d.pos >= len(d.data) {
-			return nil, errInvalidFlowJSON
-		}
-		switch d.data[d.pos] {
-		case ',':
-			d.pos++
-			d.skipWS()
-		case '}':
-			d.pos++
-			d.skipWS()
-			if d.pos != len(d.data) {
-				return nil, errInvalidFlowJSON
-			}
-			if m == nil {
-				return map[flowKey]Entry{}, nil
-			}
-			return m, nil
-		default:
-			return nil, errInvalidFlowJSON
-		}
-	}
+	return false
 }
 
-func (d *flowDecoder) parseRows() (map[flowKey]Entry, error) {
-	if d.pos >= len(d.data) {
-		return nil, errInvalidFlowJSON
+func (d *compactFlowReader) readString() (string, bool) {
+	if !d.take('"') {
+		return "", false
 	}
-	if d.data[d.pos] == 'n' {
-		if !d.consumeLiteral("null") {
-			return nil, errInvalidFlowJSON
-		}
-		return map[flowKey]Entry{}, nil
-	}
-	if d.data[d.pos] != '[' {
-		return nil, errInvalidFlowJSON
-	}
-	d.pos++
-	d.skipWS()
-	if d.pos < len(d.data) && d.data[d.pos] == ']' {
-		d.pos++
-		return map[flowKey]Entry{}, nil
-	}
-
-	capHint := min((len(d.data)-d.pos)/96, maxFlows)
-	m := make(map[flowKey]Entry, capHint)
-	if d.intern == nil {
-		internCap := 64
-		if capHint > 256 {
-			internCap = 512
-		}
-		d.intern = make(map[string]string, internCap)
-	}
-
-	for {
-		if d.pos >= len(d.data) {
-			return nil, errInvalidFlowJSON
-		}
-		switch d.data[d.pos] {
-		case '[':
-			if err := d.parseRow(m); err != nil {
-				return nil, err
-			}
-		case 'n':
-			if !d.consumeLiteral("null") {
-				return nil, errInvalidFlowJSON
-			}
-		default:
-			return nil, errInvalidFlowJSON
-		}
-
-		d.skipWS()
-		if d.pos >= len(d.data) {
-			return nil, errInvalidFlowJSON
-		}
-		switch d.data[d.pos] {
-		case ',':
-			d.pos++
-			d.skipWS()
-		case ']':
-			d.pos++
-			return m, nil
-		default:
-			return nil, errInvalidFlowJSON
-		}
-	}
-}
-
-func (d *flowDecoder) parseRow(m map[flowKey]Entry) error {
-	d.pos++ // skip '['
-	d.skipWS()
-	if d.pos < len(d.data) && d.data[d.pos] == ']' {
-		d.pos++
-		return nil
-	}
-
-	var k flowKey
-	var e Entry
-	var hour int
-	ok := true
-	idx := 0
-
-	for {
-		if idx < 6 {
-			if !ok {
-				if err := d.skipValue(0); err != nil {
-					return err
-				}
-			} else {
-				s, valid, err := d.readRowString()
-				if err != nil {
-					return err
-				}
-				if !valid {
-					ok = false
-				} else {
-					switch idx {
-					case 0:
-						k.App = s
-					case 1:
-						k.Site = s
-					case 2:
-						k.Node = s
-					case 3:
-						k.Rule = s
-					case 4:
-						k.Policy = s
-					case 5:
-						k.Country = s
-					}
-				}
-			}
-		} else if idx < 9 {
-			if !ok {
-				if err := d.skipValue(0); err != nil {
-					return err
-				}
-			} else {
-				v, valid, err := d.readRowInt64()
-				if err != nil {
-					return err
-				}
-				if !valid {
-					ok = false
-				} else {
-					switch idx {
-					case 6:
-						if v < math.MinInt || v > math.MaxInt {
-							ok = false
-						} else {
-							hour = int(v)
-						}
-					case 7:
-						e.Up = v
-					case 8:
-						e.Down = v
-					}
-				}
-			}
-		} else if idx == 9 {
-			if !ok {
-				if err := d.skipValue(0); err != nil {
-					return err
-				}
-			} else {
-				v, valid, err := d.readRowInt64()
-				if err != nil {
-					return err
-				}
-				if valid {
-					e.Conns = v
-				}
-			}
-		} else {
-			if err := d.skipValue(0); err != nil {
-				return err
-			}
-		}
-
-		idx++
-		d.skipWS()
-		if d.pos >= len(d.data) {
-			return errInvalidFlowJSON
-		}
-		switch d.data[d.pos] {
-		case ',':
-			d.pos++
-			d.skipWS()
-		case ']':
-			d.pos++
-			if ok && idx >= 9 {
-				k.Hour = int8(hour)
-				cur := m[k]
-				cur.addEntry(e)
-				m[k] = cur
-			}
-			return nil
-		default:
-			return errInvalidFlowJSON
-		}
-	}
-}
-
-func (d *flowDecoder) skipWS() {
-	data := d.data
-	i := d.pos
-	for i < len(data) {
-		switch data[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
-			d.pos = i
-			return
-		}
-	}
-	d.pos = i
-}
-
-func (d *flowDecoder) consumeLiteral(lit string) bool {
-	if len(d.data)-d.pos < len(lit) {
-		return false
-	}
-	for i := 0; i < len(lit); i++ {
-		if d.data[d.pos+i] != lit[i] {
-			return false
-		}
-	}
-	d.pos += len(lit)
-	return true
-}
-
-func (d *flowDecoder) readRowString() (string, bool, error) {
-	if d.pos >= len(d.data) {
-		return "", false, errInvalidFlowJSON
-	}
-	switch d.data[d.pos] {
-	case '"':
-		b, err := d.readStringBytes()
-		if err != nil {
-			return "", false, err
-		}
-		if len(b) == 0 {
-			return "", true, nil
-		}
-		if s, ok := d.intern[string(b)]; ok {
-			return s, true, nil
-		}
-		s := string(b)
-		d.intern[s] = s
-		return s, true, nil
-	case 'n':
-		if !d.consumeLiteral("null") {
-			return "", false, errInvalidFlowJSON
-		}
-		return "", true, nil
-	default:
-		if err := d.skipValue(0); err != nil {
-			return "", false, err
-		}
-		return "", false, nil
-	}
-}
-
-func (d *flowDecoder) readStringBytes() ([]byte, error) {
-	d.pos++ // skip opening '"'
 	start := d.pos
-	data := d.data
-	hasNonASCII := false
-	for i := start; i < len(data); i++ {
-		c := data[i]
-		if c == '"' {
-			d.pos = i + 1
-			raw := data[start:i]
-			if !hasNonASCII || utf8.Valid(raw) {
-				return raw, nil
+	escaped := false
+	for d.pos < len(d.data) {
+		c := d.data[d.pos]
+		d.pos++
+		switch {
+		case c == '"':
+			raw := d.data[start : d.pos-1]
+			if s, ok := d.intern[string(raw)]; ok {
+				return s, true
 			}
-			return d.sanitizeUTF8(raw), nil
-		}
-		if c == '\\' {
-			return d.unescapeString(start, i)
-		}
-		if c < 0x20 {
-			return nil, errInvalidFlowJSON
-		}
-		if c >= 0x80 {
-			hasNonASCII = true
+			if !escaped && utf8.Valid(raw) {
+				s := string(raw)
+				d.intern[s] = s
+				return s, true
+			}
+			var s string
+			// Let encoding/json handle escapes, invalid UTF-8 and surrogate pairs.
+			if err := json.Unmarshal(d.data[start-1:d.pos], &s); err != nil {
+				return "", false
+			}
+			d.intern[string(raw)] = s
+			return s, true
+		case c == '\\':
+			escaped = true
+			if d.pos == len(d.data) {
+				return "", false
+			}
+			d.pos++ // skip the escaped byte; encoding/json validates the full token
+		case c < 0x20:
+			return "", false
 		}
 	}
-	return nil, errInvalidFlowJSON
+	return "", false
 }
 
-func (d *flowDecoder) sanitizeUTF8(raw []byte) []byte {
-	buf := d.scratch[:0]
-	for len(raw) > 0 {
-		if raw[0] < 0x80 {
-			buf = append(buf, raw[0])
-			raw = raw[1:]
-			continue
-		}
-		r, size := utf8.DecodeRune(raw)
-		if r == utf8.RuneError && size == 1 {
-			buf = utf8.AppendRune(buf, utf8.RuneError)
-		} else {
-			buf = append(buf, raw[:size]...)
-		}
-		raw = raw[size:]
+func (d *compactFlowReader) readInt(bits int) (int64, bool) {
+	start := d.pos
+	d.take('-')
+	digits := d.pos
+	for d.pos < len(d.data) && d.data[d.pos] >= '0' && d.data[d.pos] <= '9' {
+		d.pos++
 	}
-	d.scratch = buf
-	return buf
-}
-
-func (d *flowDecoder) unescapeString(start, escPos int) ([]byte, error) {
-	data := d.data
-	prefix := data[start:escPos]
-	var buf []byte
-	if utf8.Valid(prefix) {
-		buf = append(d.scratch[:0], prefix...)
-	} else {
-		buf = d.sanitizeUTF8(prefix)
-	}
-
-	i := escPos
-	for i < len(data) {
-		c := data[i]
-		if c == '"' {
-			d.pos = i + 1
-			d.scratch = buf
-			return buf, nil
-		}
-		if c == '\\' {
-			i++
-			if i >= len(data) {
-				return nil, errInvalidFlowJSON
-			}
-			switch data[i] {
-			case '"', '\\', '/':
-				buf = append(buf, data[i])
-				i++
-			case 'b':
-				buf = append(buf, '\b')
-				i++
-			case 'f':
-				buf = append(buf, '\f')
-				i++
-			case 'n':
-				buf = append(buf, '\n')
-				i++
-			case 'r':
-				buf = append(buf, '\r')
-				i++
-			case 't':
-				buf = append(buf, '\t')
-				i++
-			case 'u':
-				r, ok := parseHex4(data[i+1:])
-				if !ok {
-					return nil, errInvalidFlowJSON
-				}
-				i += 5
-				if utf16.IsSurrogate(r) {
-					if i+6 <= len(data) && data[i] == '\\' && data[i+1] == 'u' {
-						if r2, ok2 := parseHex4(data[i+2:]); ok2 {
-							dec := utf16.DecodeRune(r, r2)
-							if dec != utf8.RuneError {
-								buf = utf8.AppendRune(buf, dec)
-								i += 6
-								continue
-							}
-						}
-					}
-					r = utf8.RuneError
-				}
-				buf = utf8.AppendRune(buf, r)
-			default:
-				return nil, errInvalidFlowJSON
-			}
-			continue
-		}
-		if c < 0x20 {
-			return nil, errInvalidFlowJSON
-		}
-		if c < 0x80 {
-			buf = append(buf, c)
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRune(data[i:])
-		if r == utf8.RuneError && size == 1 {
-			buf = utf8.AppendRune(buf, utf8.RuneError)
-		} else {
-			buf = append(buf, data[i:i+size]...)
-		}
-		i += size
-	}
-	return nil, errInvalidFlowJSON
-}
-
-func parseHex4(b []byte) (rune, bool) {
-	if len(b) < 4 {
+	if digits == d.pos || (d.pos-digits > 1 && d.data[digits] == '0') {
 		return 0, false
 	}
-	var v rune
-	for i := 0; i < 4; i++ {
-		c := b[i]
-		var d rune
-		switch {
-		case c >= '0' && c <= '9':
-			d = rune(c - '0')
-		case c >= 'a' && c <= 'f':
-			d = rune(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			d = rune(c-'A') + 10
-		default:
-			return 0, false
-		}
-		v = v<<4 | d
-	}
-	return v, true
+	n, err := strconv.ParseInt(string(d.data[start:d.pos]), 10, bits)
+	return n, err == nil
 }
 
-func (d *flowDecoder) readRowInt64() (int64, bool, error) {
-	if d.pos >= len(d.data) {
-		return 0, false, errInvalidFlowJSON
+func decodeCompactFlows(data []byte) (map[flowKey]Entry, bool) {
+	const prefix = `{"rows":[`
+	if !bytes.HasPrefix(data, []byte(prefix)) {
+		return nil, false
 	}
-	c := d.data[d.pos]
-	if c == 'n' {
-		if !d.consumeLiteral("null") {
-			return 0, false, errInvalidFlowJSON
-		}
-		return 0, true, nil
-	}
-	if c != '-' && (c < '0' || c > '9') {
-		if err := d.skipValue(0); err != nil {
-			return 0, false, err
-		}
-		return 0, false, nil
-	}
-
-	neg := false
-	if c == '-' {
-		neg = true
-		d.pos++
-		if d.pos >= len(d.data) {
-			return 0, false, errInvalidFlowJSON
-		}
-		c = d.data[d.pos]
-	}
-
-	var u uint64
-	overflow := false
-	if c == '0' {
-		d.pos++
-	} else if c >= '1' && c <= '9' {
-		for d.pos < len(d.data) {
-			ch := d.data[d.pos]
-			if ch < '0' || ch > '9' {
+	d := compactFlowReader{data: data, pos: len(prefix), intern: make(map[string]string)}
+	// Do not reserve a large map from an unvalidated byte count: on a
+	// non-canonical file this map may be discarded immediately.
+	m := make(map[flowKey]Entry)
+	if !d.take(']') {
+		for {
+			if !d.take('[') {
+				return nil, false
+			}
+			var k flowKey
+			for _, dst := range [...]*string{&k.App, &k.Site, &k.Node, &k.Rule, &k.Policy, &k.Country} {
+				s, ok := d.readString()
+				if !ok || !d.take(',') {
+					return nil, false
+				}
+				*dst = s
+			}
+			h, hOK := d.readInt(strconv.IntSize)
+			if !hOK || !d.take(',') {
+				return nil, false
+			}
+			up, upOK := d.readInt(64)
+			if !upOK || !d.take(',') {
+				return nil, false
+			}
+			down, downOK := d.readInt(64)
+			if !downOK {
+				return nil, false
+			}
+			var conns int64
+			if d.take(',') {
+				var cOK bool
+				conns, cOK = d.readInt(64)
+				if !cOK {
+					return nil, false
+				}
+			}
+			if !d.take(']') {
+				return nil, false
+			}
+			k.Hour = int8(h)
+			e := m[k]
+			e.addEntry(Entry{Up: up, Down: down, Conns: conns})
+			m[k] = e
+			if d.take(']') {
 				break
 			}
-			digit := uint64(ch - '0')
-			if !overflow {
-				if u > (math.MaxUint64-digit)/10 {
-					overflow = true
-				} else {
-					u = u*10 + digit
-				}
+			if !d.take(',') {
+				return nil, false
 			}
-			d.pos++
 		}
-	} else {
-		return 0, false, errInvalidFlowJSON
 	}
-
-	if d.pos < len(d.data) && (d.data[d.pos] == '.' || d.data[d.pos] == 'e' || d.data[d.pos] == 'E') {
-		if err := d.skipNumberTail(); err != nil {
-			return 0, false, err
-		}
-		return 0, false, nil
+	if !d.take('}') || d.pos != len(data) {
+		return nil, false
 	}
-	if overflow {
-		return 0, false, nil
-	}
-	if neg {
-		if u > 1<<63 {
-			return 0, false, nil
-		}
-		return int64(-u), true, nil
-	}
-	if u > math.MaxInt64 {
-		return 0, false, nil
-	}
-	return int64(u), true, nil
+	return m, true
 }
 
-func (d *flowDecoder) skipNumberTail() error {
-	if d.pos < len(d.data) && d.data[d.pos] == '.' {
-		d.pos++
-		if d.pos >= len(d.data) || d.data[d.pos] < '0' || d.data[d.pos] > '9' {
-			return errInvalidFlowJSON
-		}
-		for d.pos < len(d.data) && d.data[d.pos] >= '0' && d.data[d.pos] <= '9' {
-			d.pos++
-		}
+func decodeFlowsCompat(data []byte) (map[flowKey]Entry, error) {
+	var raw struct {
+		Rows [][]json.RawMessage `json:"rows"`
 	}
-	if d.pos < len(d.data) && (d.data[d.pos] == 'e' || d.data[d.pos] == 'E') {
-		d.pos++
-		if d.pos < len(d.data) && (d.data[d.pos] == '+' || d.data[d.pos] == '-') {
-			d.pos++
-		}
-		if d.pos >= len(d.data) || d.data[d.pos] < '0' || d.data[d.pos] > '9' {
-			return errInvalidFlowJSON
-		}
-		for d.pos < len(d.data) && d.data[d.pos] >= '0' && d.data[d.pos] <= '9' {
-			d.pos++
-		}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
 	}
-	return nil
-}
-
-func (d *flowDecoder) skipString() error {
-	d.pos++ // skip opening '"'
-	data := d.data
-	for i := d.pos; i < len(data); i++ {
-		c := data[i]
-		if c == '"' {
-			d.pos = i + 1
-			return nil
-		}
-		if c == '\\' {
-			i++
-			if i >= len(data) {
-				return errInvalidFlowJSON
-			}
-			switch data[i] {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			case 'u':
-				if _, ok := parseHex4(data[i+1:]); !ok {
-					return errInvalidFlowJSON
-				}
-				i += 4
-			default:
-				return errInvalidFlowJSON
-			}
+	m := make(map[flowKey]Entry, len(raw.Rows))
+	for _, r := range raw.Rows {
+		if len(r) < 9 {
 			continue
 		}
-		if c < 0x20 {
-			return errInvalidFlowJSON
+		var k flowKey
+		var e Entry
+		var hour int
+		strs := []*string{&k.App, &k.Site, &k.Node, &k.Rule, &k.Policy, &k.Country}
+		ok := true
+		for i, p := range strs {
+			if json.Unmarshal(r[i], p) != nil {
+				ok = false
+			}
 		}
+		if !ok || json.Unmarshal(r[6], &hour) != nil || json.Unmarshal(r[7], &e.Up) != nil || json.Unmarshal(r[8], &e.Down) != nil {
+			continue
+		}
+		if len(r) > 9 {
+			_ = json.Unmarshal(r[9], &e.Conns)
+		}
+		k.Hour = int8(hour)
+		cur := m[k]
+		cur.addEntry(e)
+		m[k] = cur
 	}
-	return errInvalidFlowJSON
-}
-
-func (d *flowDecoder) skipNumber() error {
-	if d.pos < len(d.data) && d.data[d.pos] == '-' {
-		d.pos++
-	}
-	if d.pos >= len(d.data) {
-		return errInvalidFlowJSON
-	}
-	c := d.data[d.pos]
-	if c == '0' {
-		d.pos++
-	} else if c >= '1' && c <= '9' {
-		for d.pos < len(d.data) && d.data[d.pos] >= '0' && d.data[d.pos] <= '9' {
-			d.pos++
-		}
-	} else {
-		return errInvalidFlowJSON
-	}
-	return d.skipNumberTail()
-}
-
-func (d *flowDecoder) skipValue(depth int) error {
-	if depth > maxJSONDepth {
-		return errInvalidFlowJSON
-	}
-	d.skipWS()
-	if d.pos >= len(d.data) {
-		return errInvalidFlowJSON
-	}
-	switch d.data[d.pos] {
-	case '"':
-		return d.skipString()
-	case '{':
-		d.pos++
-		d.skipWS()
-		if d.pos < len(d.data) && d.data[d.pos] == '}' {
-			d.pos++
-			return nil
-		}
-		for {
-			if d.pos >= len(d.data) || d.data[d.pos] != '"' {
-				return errInvalidFlowJSON
-			}
-			if err := d.skipString(); err != nil {
-				return err
-			}
-			d.skipWS()
-			if d.pos >= len(d.data) || d.data[d.pos] != ':' {
-				return errInvalidFlowJSON
-			}
-			d.pos++
-			if err := d.skipValue(depth + 1); err != nil {
-				return err
-			}
-			d.skipWS()
-			if d.pos >= len(d.data) {
-				return errInvalidFlowJSON
-			}
-			switch d.data[d.pos] {
-			case ',':
-				d.pos++
-				d.skipWS()
-			case '}':
-				d.pos++
-				return nil
-			default:
-				return errInvalidFlowJSON
-			}
-		}
-	case '[':
-		d.pos++
-		d.skipWS()
-		if d.pos < len(d.data) && d.data[d.pos] == ']' {
-			d.pos++
-			return nil
-		}
-		for {
-			if err := d.skipValue(depth + 1); err != nil {
-				return err
-			}
-			d.skipWS()
-			if d.pos >= len(d.data) {
-				return errInvalidFlowJSON
-			}
-			switch d.data[d.pos] {
-			case ',':
-				d.pos++
-				d.skipWS()
-			case ']':
-				d.pos++
-				return nil
-			default:
-				return errInvalidFlowJSON
-			}
-		}
-	case 't':
-		if !d.consumeLiteral("true") {
-			return errInvalidFlowJSON
-		}
-		return nil
-	case 'f':
-		if !d.consumeLiteral("false") {
-			return errInvalidFlowJSON
-		}
-		return nil
-	case 'n':
-		if !d.consumeLiteral("null") {
-			return errInvalidFlowJSON
-		}
-		return nil
-	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		return d.skipNumber()
-	default:
-		return errInvalidFlowJSON
-	}
+	return m, nil
 }
 
 func (s *Store) flowPath(date string) string {
