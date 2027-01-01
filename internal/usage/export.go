@@ -389,22 +389,37 @@ func trim(dst, src map[string]Entry, top int) {
 	}
 }
 
-// ParseCompact reads what Compact wrote.
+// ParseCompact reads what Compact wrote and materializes its public Flows map.
 func ParseCompact(data []byte) (Source, error) {
+	return parseCompact(data, false)
+}
+
+// ParseCompactLazy retains flow rows for on-demand access by QueryWith and ExportCSV.
+// Use ParseCompact instead when accessing Source.Flows directly.
+func ParseCompactLazy(data []byte) (Source, error) {
+	return parseCompact(data, true)
+}
+
+func parseCompact(data []byte, lazy bool) (Source, error) {
 	var f compactFile
 	if err := json.Unmarshal(data, &f); err != nil {
 		return Source{}, err
 	}
-	out := Source{Days: map[string]*Day{}, Flows: map[string]map[flowKey]Entry{}}
+	out := Source{Days: map[string]*Day{}}
 	for k, d := range f.Days {
 		if d != nil {
 			out.Days[k] = d.fixed()
 		}
 	}
-	for k, raw := range f.Flows {
-		if m, err := decodeFlows(raw); err == nil {
-			out.Flows[k] = m
+	if !lazy {
+		out.Flows = make(map[string]map[flowKey]Entry, len(f.Flows))
+		for date, raw := range f.Flows {
+			if rows, err := decodeFlows(raw); err == nil {
+				out.Flows[date] = rows
+			}
 		}
+	} else if len(f.Flows) > 0 {
+		out.lazy = &lazyFlows{raw: f.Flows}
 	}
 	return out, nil
 }
@@ -419,6 +434,6 @@ func (src Source) csvRows(w *csv.Writer, device, from, to string) {
 	}
 	sort.Strings(dates)
 	for _, k := range dates {
-		writeDayCSV(w, device, k, src.Days[k], src.Flows[k])
+		writeDayCSV(w, device, k, src.Days[k], src.flows(k))
 	}
 }
