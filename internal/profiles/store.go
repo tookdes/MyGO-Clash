@@ -533,20 +533,69 @@ func (m *Manager) NextUpdate(uid string) time.Time {
 	return time.Time{}
 }
 
+// DefaultUpdateConcurrency bounds parallel remote profile downloads because
+// each Fetch allocates its own http.Transport and may buffer up to 32 MiB.
+const DefaultUpdateConcurrency = 4
+
+// UpdateBatch updates uids concurrently, running at most limit downloads at a
+// time (DefaultUpdateConcurrency when limit <= 0). When perItemTimeout > 0,
+// each update runs under a child context with that timeout. If report is
+// non-nil, it is invoked once per attempted UID as each update completes.
+// When ctx is canceled, no new updates are started and in-flight downloads
+// receive cancellation.
+func (m *Manager) UpdateBatch(ctx context.Context, uids []string, limit int, perItemTimeout time.Duration, report func(uid string, err error)) {
+	if len(uids) == 0 {
+		return
+	}
+	if limit <= 0 {
+		limit = DefaultUpdateConcurrency
+	}
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	var reportMu sync.Mutex
+
+loop:
+	for _, uid := range uids {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Add(1)
+		go func(uid string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			uctx := ctx
+			var cancel context.CancelFunc
+			if perItemTimeout > 0 {
+				uctx, cancel = context.WithTimeout(ctx, perItemTimeout)
+				defer cancel()
+			}
+			_, err := m.Update(uctx, uid, nil)
+			if report != nil {
+				reportMu.Lock()
+				report(uid, err)
+				reportMu.Unlock()
+			}
+		}(uid)
+	}
+	wg.Wait()
+}
+
 // RunScheduler updates due profiles every minute until ctx ends. report
 // is told about each update.
 func (m *Manager) RunScheduler(ctx context.Context, report func(uid string, err error)) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
-		for _, uid := range m.Due(time.Now()) {
-			uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			_, err := m.Update(uctx, uid, nil)
-			cancel()
-			if report != nil {
-				report(uid, err)
-			}
-		}
+		m.UpdateBatch(ctx, m.Due(time.Now()), 0, 2*time.Minute, report)
 		select {
 		case <-ctx.Done():
 			return

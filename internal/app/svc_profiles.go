@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -210,15 +211,21 @@ func (s Profiles) UpdateAll(ctx context.Context) (map[string]string, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return nil, err
 	}
-	failed := map[string]string{}
+	var uids []string
 	for _, p := range s.a.profiles.List().Items {
-		if p.Type != profiles.TypeRemote {
-			continue
-		}
-		if _, err := s.a.profiles.Update(ctx, p.UID, nil); err != nil {
-			failed[p.UID] = err.Error()
+		if p.Type == profiles.TypeRemote {
+			uids = append(uids, p.UID)
 		}
 	}
+	failed := map[string]string{}
+	var mu sync.Mutex
+	s.a.profiles.UpdateBatch(ctx, uids, 0, 0, func(uid string, err error) {
+		if err != nil {
+			mu.Lock()
+			failed[uid] = err.Error()
+			mu.Unlock()
+		}
+	})
 	return failed, nil
 }
 
