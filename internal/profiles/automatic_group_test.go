@@ -66,6 +66,23 @@ func TestAutoChildAfterExtensionCleanup(t *testing.T) {
 	}
 }
 
+func TestUnchangedDynamicSiblingAfterCleanup(t *testing.T) {
+	const raw = "proxies: [{name: HK, type: socks5, server: 192.0.2.1, port: 1080}]\nproxy-providers: {P: {type: http, url: 'https://example.com/feed', interval: 3600}}\nproxy-groups: [{name: child, type: select, proxies: [HK], use: [P], filter: 'HK`US'}, {name: parent, type: %s, proxies: [%s]}]\nrules: ['MATCH,parent']\n"
+	for _, tc := range []struct {
+		kind, members string
+		valid         bool
+	}{{"select", "gone, HK, child", true}, {"select", "gone, child, HK", false}, {"url-test", "gone, HK, child", false}} {
+		cfg, err := parseProfile([]byte(fmt.Sprintf(raw, tc.kind, tc.members)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = validateEffective(cfg, sourceMembers(yamlx.NewMap()), nil)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s %s: %v", tc.kind, tc.members, err)
+		}
+	}
+}
+
 func TestInlineProviderAfterCleanup(t *testing.T) {
 	for _, tt := range []struct{ name, provider, group, want string }{
 		{"inline only", ", exclude-type: direct", "use: [P]", "HK,US"},

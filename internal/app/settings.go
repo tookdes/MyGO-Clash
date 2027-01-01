@@ -208,7 +208,10 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		})
 		switch {
 		case structural:
-			if err := a.applyConfig(ctx); err != nil {
+			// Sync has already persisted its patch. A deferred core reload
+			// must not stop the rest of the local batch (deletes, order and
+			// checkpoint). Do not suppress any other side-effect failure.
+			if err := a.applyConfig(ctx); err != nil && !(sourceOf(ctx) == "sync" && err == errApplyDeferred) {
 				errs = append(errs, err)
 			}
 		case onlyMode:

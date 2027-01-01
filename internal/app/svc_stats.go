@@ -101,9 +101,13 @@ func (s Stats) Clear(ctx context.Context) error {
 	}
 	o := &s.a.usageOut
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	o.data = nil
-	return s.a.usage.Clear()
+	err := s.a.usage.Clear()
+	o.mu.Unlock()
+	if err == nil {
+		s.a.syncer.categoryChanged("stats")
+	}
+	return err
 }
 
 // Export saves the statistics of a range to a file: "csv" for a
@@ -147,15 +151,50 @@ func (s Stats) Import(ctx context.Context) (int, error) {
 	if err != nil || len(paths) == 0 {
 		return 0, err
 	}
-	data, err := os.ReadFile(paths[0])
+	f, err := os.Open(paths[0])
 	if err != nil {
 		return 0, err
 	}
+	defer f.Close()
+	data, err := readStatsFile(f, usage.MaxImportBytes)
+	if err != nil {
+		return 0, err
+	}
+	return s.importData(data)
+}
+
+func readStatsFile(f *os.File, limit int64) ([]byte, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, errors.New("invalid or oversized statistics file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(data)) != info.Size() {
+		return nil, errors.New("statistics file changed during read")
+	}
+	return data, err
+}
+
+func (s Stats) importData(data []byte) (int, error) {
+	o := &s.a.usageOut
+	o.mu.Lock()
 	n, err := s.a.usage.Import(data)
 	if err != nil {
+		o.mu.Unlock()
 		return 0, errors.New(tr(s.a, "statsImportBad"))
 	}
-	return n, s.a.usage.Flush()
+	if n > 0 {
+		o.data = nil
+		err = s.a.usage.Flush()
+	}
+	o.mu.Unlock()
+	if n > 0 && err == nil {
+		s.a.syncer.categoryChanged("stats")
+	}
+	return n, err
 }
 
 // Closed returns a page of the connections that closed, the latest first.
@@ -351,10 +390,12 @@ type remoteStats struct {
 
 func (a *App) remoteUsageDir() string { return filepath.Join(a.dirs.Sync, "usage") }
 
-// Budget based on input bytes, not a claim about the exact Go heap footprint.
+// Charge both raw bytes and an estimate of the materialized maps. Neither
+// limit is a hard ceiling on Go heap or concurrent query allocations.
 const (
 	maxCachedDevices           = 32
-	maxCachedRemoteBytes int64 = 32 << 20
+	maxCachedRemoteBytes int64 = usage.MaxCompactBytes
+	maxCachedUsageCost   int64 = 96 << 20
 )
 
 type remoteUsageEntry struct {
@@ -410,10 +451,15 @@ func (c *remoteUsageCache) put(gen uint64, id string, info os.FileInfo, stats re
 		c.entries = map[string]remoteUsageEntry{}
 	}
 	total := info.Size()
+	cost := stats.days.CacheCost()
+	if total+cost > maxCachedUsageCost {
+		return
+	}
 	for _, e := range c.entries {
 		total += e.info.Size()
+		cost += e.stats.days.CacheCost()
 	}
-	for len(c.entries) >= maxCachedDevices || total > maxCachedRemoteBytes {
+	for len(c.entries) >= maxCachedDevices || total > maxCachedRemoteBytes || total+cost > maxCachedUsageCost {
 		var victim string
 		var oldest uint64
 		first := true
@@ -423,6 +469,7 @@ func (c *remoteUsageCache) put(gen uint64, id string, info os.FileInfo, stats re
 			}
 		}
 		total -= c.entries[victim].info.Size()
+		cost -= c.entries[victim].stats.days.CacheCost()
 		delete(c.entries, victim)
 	}
 	c.clock++
@@ -457,6 +504,9 @@ func (c *remoteUsageCache) clear() {
 }
 
 func (a *App) loadRemoteUsageEntry(gen uint64, id, dir, name string, info os.FileInfo) (remoteStats, bool) {
+	if info.Size() > maxCachedRemoteBytes {
+		return remoteStats{}, false
+	}
 	if r, ok := a.usageRemote.get(gen, id, info); ok {
 		return r, true
 	}
@@ -473,7 +523,7 @@ func (a *App) loadRemoteUsageEntry(gen uint64, id, dir, name string, info os.Fil
 	if read == nil {
 		read = io.ReadAll
 	}
-	data, err := read(f)
+	data, err := read(io.LimitReader(f, before.Size()+1))
 	if err != nil {
 		return remoteStats{}, false
 	}
@@ -591,7 +641,12 @@ func (a *App) readRemoteUsage() (map[string][]byte, error) {
 		if !e.Type().IsRegular() {
 			return nil, errors.New("invalid remote statistics file")
 		}
-		data, err := os.ReadFile(filepath.Join(a.remoteUsageDir(), e.Name()))
+		f, err := os.OpenInRoot(a.remoteUsageDir(), e.Name())
+		if err != nil {
+			return nil, err
+		}
+		data, err := readStatsFile(f, maxCachedRemoteBytes)
+		_ = f.Close()
 		if err != nil {
 			return nil, err
 		}
@@ -618,6 +673,9 @@ func validateRemoteUsage(id string, data []byte) error {
 	}
 	if data == nil {
 		return nil
+	}
+	if len(data) > usage.MaxCompactBytes {
+		return errors.New("remote statistics exceed the snapshot limit")
 	}
 	var r remoteStats
 	if err := json.Unmarshal(data, &r); err != nil {

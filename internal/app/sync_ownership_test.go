@@ -67,7 +67,9 @@ func TestUnreadableFirstProfileDoesNotBlockKnownChanges(t *testing.T) {
 			}
 			defer peer.Client.CloseIdleConnections()
 			const future = itemPrefix + "future"
-			files := map[string]cloudsync.Item{future: {Data: []byte("future binary envelope")}, pathOrder: {Data: canonical([]string{"future"})}}
+			const clash = itemPrefix + "clash"
+			spare := profiles.Profile{UID: "clash", Type: profiles.TypeLocal, Name: "clash"}
+			files := map[string]cloudsync.Item{future: {Data: []byte("future binary envelope")}, pathOrder: {Data: canonical([]string{"future"})}, clash: {Data: canonical(itemFile{Meta: spare, Content: syncSubscription("remote")})}}
 			if fault == "missing" {
 				files[future] = cloudsync.Item{Data: canonical(itemFile{Meta: profiles.Profile{UID: "future", Type: "next"}, Content: []byte("remote")})}
 			}
@@ -90,10 +92,23 @@ func TestUnreadableFirstProfileDoesNotBlockKnownChanges(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			putPeerItem(t, a, spare, "mine")
 			putPeerItem(t, a, profiles.Profile{UID: "known", Type: profiles.TypeLocal, Name: "known"}, "local")
 			r, err := a.syncer.run(ctx)
-			if err == nil || !slices.Contains(r.Pushed, itemPrefix+"known") {
+			if err == nil || !slices.Contains(r.Pushed, itemPrefix+"known") || len(r.Conflicts) != 1 {
 				t.Fatal("missing partial result", r, err)
+			}
+			s := a.syncer
+			ev := s.state.History[len(s.state.History)-1]
+			if ev.Error == "" || ev.Conflicts != 1 || len(ev.Pushed) == 0 || s.status.Report == nil || s.lastManifest.Entries[itemPrefix+"known"].Hash == "" || s.failures != 1 || len(s.names) < 2 {
+				t.Fatal("committed changes missing from partial sync status", ev)
+			}
+			if !r.Partial || !s.status.Pending || !newSyncConflicts(nil, r.Conflicts) {
+				t.Fatal("missing retry or conflict notice", r)
+			}
+			retry, err := s.run(ctx)
+			if err == nil || !retry.Partial || len(retry.Pushed) != 0 || len(retry.Conflicts) != 1 || newSyncConflicts(r.Conflicts, retry.Conflicts) || s.failures != 2 {
+				t.Fatal("retry lost backoff or re-announced conflict", retry, err)
 			}
 			for _, p := range []string{future, pathOrder} {
 				if _, ok := a.syncer.state.Base[p]; ok {

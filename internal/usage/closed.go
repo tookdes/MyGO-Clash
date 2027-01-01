@@ -113,6 +113,7 @@ func (s *Store) ClearClosed() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
+	s.closedErr = nil
 	s.closed, s.closedHead = nil, 0
 	s.closedDirty = true
 	s.mu.Unlock()
@@ -124,10 +125,15 @@ func (s *Store) closedPath() string { return filepath.Join(s.dir, "closed.json")
 func (s *Store) loadClosed() {
 	data, err := os.ReadFile(s.closedPath())
 	if err != nil {
+		if !os.IsNotExist(err) {
+			s.closedErr = err
+		}
 		return
 	}
 	var list []Closed
-	if json.Unmarshal(data, &list) == nil {
+	if json.Unmarshal(data, &list) != nil {
+		s.closedErr = preserveDamaged(s.closedPath())
+	} else {
 		if n := len(list) - maxClosed; n > 0 {
 			list = append([]Closed(nil), list[n:]...)
 		}

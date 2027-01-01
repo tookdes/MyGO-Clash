@@ -10,6 +10,8 @@ package usage
 
 import (
 	"encoding/json"
+	"errors"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -125,6 +127,7 @@ type observation struct {
 	conn     *coreapi.Connection
 	up, down int64
 	frame    uint64
+	excluded bool
 }
 
 // Store collects the traffic and keeps it in files.
@@ -150,8 +153,9 @@ type Store struct {
 	dirty      bool
 	// closedDirty is set when the closed connections changed.
 	closedDirty bool
-	// snapshotGen tracks destructive snapshot invalidations (Clear/pruneAt).
-	snapshotGen uint64
+	// snapshotGen invalidates pending publications on Clear, prune or Import.
+	snapshotGen        uint64
+	loadErr, closedErr error // a failed read protects only its own file
 }
 
 type file struct {
@@ -167,17 +171,39 @@ func Open(path string) *Store {
 	}
 	if data, err := os.ReadFile(path); err == nil {
 		var f file
-		if json.Unmarshal(data, &f) == nil {
+		if json.Unmarshal(data, &f) != nil || f.Days == nil {
+			s.loadErr = preserveDamaged(path)
+		} else {
+			damaged := false
 			for k, d := range f.Days {
-				if d != nil {
-					s.days[k] = d.fixed()
+				if _, err := time.Parse(dateFormat, k); err != nil || d == nil {
+					damaged = true
+					continue
 				}
+				s.days[k] = d.fixed()
+			}
+			if damaged {
+				s.loadErr = preserveDamaged(path)
+				s.dirty = true
 			}
 		}
+	} else if !os.IsNotExist(err) {
+		s.loadErr = err
 	}
 	s.loadClosed()
 	s.pruneAt(s.now())
 	return s
+}
+
+// Keep damaged input for recovery before a later flush can replace it.
+// A read failure is not proof of corruption and never triggers a rename.
+func preserveDamaged(path string) error {
+	backup := path + ".corrupt-" + time.Now().UTC().Format("20060102-150405.000000000")
+	if err := os.Rename(path, backup); err != nil {
+		return err
+	}
+	log.Printf("statistics: preserved damaged history at %s", backup)
+	return nil
 }
 
 // SetOptions changes the options; a shorter Keep prunes at once.
@@ -233,7 +259,8 @@ func (s *Store) Observe(snap coreapi.Connections) {
 	for i := range snap.Connections {
 		c := &snap.Connections[i]
 		prev, known := s.open[c.ID]
-		s.open[c.ID] = observation{c, c.Upload, c.Download, s.frame}
+		omit := s.opts.Exclude != nil && s.opts.Exclude(c)
+		s.open[c.ID] = observation{c, c.Upload, c.Download, s.frame, omit || prev.excluded}
 		if !s.seeded {
 			continue
 		}
@@ -244,7 +271,7 @@ func (s *Store) Observe(snap coreapi.Connections) {
 		if up == 0 && down == 0 && known {
 			continue
 		}
-		if s.opts.Exclude != nil && s.opts.Exclude(c) {
+		if omit {
 			excluded.add(up, down)
 			continue
 		}
@@ -254,7 +281,9 @@ func (s *Store) Observe(snap coreapi.Connections) {
 	s.peakOpen = max(s.peakOpen, len(s.open))
 	for id, prev := range s.open {
 		if prev.frame != s.frame {
-			s.recordClosed(prev.conn, Entry{Up: prev.up, Down: prev.down}, now)
+			if !prev.excluded && (s.opts.Exclude == nil || !s.opts.Exclude(prev.conn)) {
+				s.recordClosed(prev.conn, Entry{Up: prev.up, Down: prev.down}, now)
+			}
 			delete(s.open, id)
 		}
 	}
@@ -514,13 +543,17 @@ func (s *Store) Flush() error {
 func (s *Store) flush() error {
 	s.mu.Lock()
 	var data []byte
-	var err error
-	if s.dirty {
+	err := s.loadErr
+	if s.dirty && err == nil {
 		data, err = json.Marshal(file{s.days})
 		s.dirty = err != nil
 	}
-	flows := s.dirtyFlows()
-	closed := s.closedData()
+	flows, flowErr := s.dirtyFlows()
+	var closed []byte
+	closedErr := s.closedErr
+	if closedErr == nil {
+		closed = s.closedData()
+	}
 	s.mu.Unlock()
 	if data != nil && err == nil {
 		err = writeAtomic(s.path, data)
@@ -540,7 +573,7 @@ func (s *Store) flush() error {
 			err = cerr
 		}
 	}
-	return err
+	return errors.Join(err, flowErr, closedErr)
 }
 
 func writeAtomic(path string, data []byte) error {
@@ -575,6 +608,7 @@ func (s *Store) Clear() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
+	s.loadErr, s.closedErr = nil, nil // explicit clear authorizes replacing unreadable history
 	s.days = map[string]*Day{}
 	s.flows = map[string]*dayFlows{}
 	s.closed, s.closedHead = nil, 0

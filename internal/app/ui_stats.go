@@ -26,24 +26,24 @@ var statsRanges = []string{"today", "7d", "30d", "all", "custom"}
 
 // statsPage is what the statistics page keeps between frames.
 type statsPage struct {
-	rng      *ui.Signal[int]
-	from     *ui.Signal[time.Time]
-	to       *ui.Signal[time.Time]
-	picked   *ui.Signal[[]string] // devices; none is this device alone
-	devices  *ui.Signal[[]StatsDevice]
-	filter   *ui.Signal[string]
-	applied  *ui.Signal[string]
-	where    map[string]string
-	whereVer *ui.Signal[uint64]
-	byConns  *ui.Signal[bool]
-	expanded map[string]bool
-	expVer   *ui.Signal[uint64]
-	report   *ui.Signal[*usage.StatsReport]
-	key      string // what the report was asked for
-	request  uint64
-	loading  bool
-	started  bool
-	queryFn  func(context.Context, usage.StatsQuery) (usage.StatsReport, error)
+	rng           *ui.Signal[int]
+	from          *ui.Signal[time.Time]
+	to            *ui.Signal[time.Time]
+	picked        *ui.Signal[[]string] // devices; none is this device alone
+	devices       *ui.Signal[[]StatsDevice]
+	filter        *ui.Signal[string]
+	applied       *ui.Signal[string]
+	where         map[string]string
+	whereVer      *ui.Signal[uint64]
+	byConns       *ui.Signal[bool]
+	expanded      map[string]bool
+	expVer        *ui.Signal[uint64]
+	report        *ui.Signal[*usage.StatsReport]
+	key           string // what the report was asked for
+	request       uint64
+	loading       bool
+	deviceRequest uint64
+	queryFn       func(context.Context, usage.StatsQuery) (usage.StatsReport, error)
 
 	settings *ui.Signal[bool]
 	exclude  *ui.Signal[string]
@@ -145,16 +145,44 @@ func (m *mainUI) statsView() {
 	s, a := &m.stats, m.a
 	s.ensure()
 
-	if !s.started {
-		s.started = true
-		win := m.window()
+	// Refresh on mount, show and sync completion, not on every traffic
+	// tick. Discard responses from an older session or hidden page.
+	var lastSync time.Time
+	var deviceID string
+	mounted := false
+	ui.OnCleanup(func() { s.deviceRequest++ })
+	ui.Effect(func() {
+		if c.WindowHidden().Get() {
+			mounted = false
+			s.deviceRequest++
+			return
+		}
+		sy := m.syRead()
+		if mounted && sy.LastSync.Equal(lastSync) && sy.DeviceID == deviceID {
+			return
+		}
+		mounted, lastSync, deviceID = true, sy.LastSync, sy.DeviceID
+		s.deviceRequest++
+		req := s.deviceRequest
 		go func() {
-			d, _ := (Stats{a}).Devices(context.Background())
-			if win != nil {
-				win.Update(func() { s.devices.Set(d) })
-			}
+			d, err := (Stats{a}).Devices(context.Background())
+			m.postUI(c, func() {
+				if err != nil || req != s.deviceRequest {
+					return
+				}
+				s.devices.Set(d)
+				old := s.picked.Peek()
+				picked := slices.DeleteFunc(slices.Clone(old), func(id string) bool {
+					return !slices.ContainsFunc(d, func(dev StatsDevice) bool { return dev.ID == id })
+				})
+				if len(picked) != len(old) {
+					s.picked.Set(picked)
+				} else if len(picked) > 0 {
+					s.tickVer.Update(func(v uint64) uint64 { return v + 1 })
+				}
+			})
 		}()
-	}
+	})
 
 	// Debounce filter -> applied.
 	ui.Watch(s.filter.Get, func(q, _ string) {

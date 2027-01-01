@@ -444,6 +444,25 @@ func (s *syncer) withEngine(fn func(eng *cloudsync.Engine) error) error {
 	return errors.Join(err, saveErr)
 }
 
+// Ignore timestamps and display-name changes. Restoring a saved state can
+// also change time.Time's location and monotonic fields between attempts.
+func newSyncConflicts(before, after []cloudsync.Conflict) bool {
+	if len(after) == 0 {
+		return false
+	}
+	known := make(map[string]cloudsync.Conflict, len(before))
+	for _, c := range before {
+		known[c.Path] = c
+	}
+	for _, c := range after {
+		prev, ok := known[c.Path]
+		if !ok || prev.RemoteHash != c.RemoteHash || prev.LocalHash != c.LocalHash || prev.RemoteDeleted != c.RemoteDeleted || prev.LocalDeleted != c.LocalDeleted {
+			return true
+		}
+	}
+	return false
+}
+
 // run syncs now.
 func (s *syncer) run(ctx context.Context) (cloudsync.Report, error) {
 	return s.runReason(ctx, "manual")
@@ -502,7 +521,8 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 	if until := s.state.RetryAt; until.After(work.RetryAt) && until.After(retryAt) {
 		retryAt = until
 	}
-	newConflict := len(rep.Conflicts) > 0 && !slices.Equal(s.state.Conflicts, rep.Conflicts)
+	completed := err == nil || rep.Partial
+	newConflict := completed && newSyncConflicts(s.state.Conflicts, rep.Conflicts)
 	before, status := s.state, s.status
 	s.state = work
 	s.cache, s.cacheURL, s.cacheUser = eng.Cache, st.URL, st.Username
@@ -512,8 +532,11 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 		s.state.LastError = err.Error()
 		ev.Error = err.Error()
 		s.status.NeedPassphrase = errors.Is(err, cloudsync.ErrKeyReplaced)
-	} else {
-		s.status.Pending = generation != s.changes
+	}
+	// A partial result has verified changes and a saved conflict set,
+	// unlike an error returned while planning or applying local data.
+	if completed {
+		s.status.Pending = rep.Partial || generation != s.changes
 		s.lastManifest = eng.Current()
 		s.status.Report = &rep
 		s.status.Devices = rep.Devices
@@ -557,16 +580,16 @@ func (s *syncer) runReason(ctx context.Context, reason string) (cloudsync.Report
 		s.a.notify(Notice{Level: "warning", Message: tr(s.a, "syncKeyReplaced"), Action: "open-sync", Page: "settings/sync", Important: true})
 		return rep, err
 	}
-	if err != nil {
+	if !completed {
 		return rep, err
 	}
-	if len(rep.Pushed) > 0 {
+	if len(rep.Pushed) > 0 || len(rep.Merged) > 0 {
 		go s.a.nudge.tell(eng)
 	}
 	if newConflict {
 		s.a.notify(Notice{Level: "warning", Message: fmt.Sprintf(tr(s.a, "syncConflicts"), len(rep.Conflicts)), Action: "open-sync", Page: "settings/sync"})
 	}
-	return rep, nil
+	return rep, err
 }
 
 // removed turns sync off after another device removed this one, and
@@ -911,6 +934,9 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 		// This device's own, and the others' as they came: a path stays
 		// unchanged here unless this device wrote it.
 		data, updated := s.a.ownUsageSnapshot()
+		if int64(len(data)) > maxCachedRemoteBytes {
+			return nil, errors.New("outgoing statistics exceed the snapshot limit")
+		}
 		out[usagePrefix+s.a.syncer.deviceID()] = cloudsync.Item{Data: data, Modified: updated}
 		others, err := s.a.readRemoteUsage()
 		if err != nil {

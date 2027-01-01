@@ -45,6 +45,7 @@ func (k flowKey) get(dim string) string {
 type dayFlows struct {
 	m       map[flowKey]Entry
 	dirty   bool
+	loadErr error
 	writing bool // retain the snapshot in memory until disk has caught up
 }
 
@@ -274,7 +275,11 @@ func (s *Store) flowsFor(date string) *dayFlows {
 	if data, err := os.ReadFile(s.flowPath(date)); err == nil {
 		if m, err := decodeFlows(data); err == nil {
 			f.m = m
+		} else {
+			f.loadErr = preserveDamaged(s.flowPath(date))
 		}
+	} else if !os.IsNotExist(err) {
+		f.loadErr = err
 	}
 	s.flows[date] = f
 	// Only the days being counted stay in memory; queries read the others.
@@ -302,10 +307,15 @@ func (s *Store) readFlows(date string) map[flowKey]Entry {
 }
 
 // dirtyFlows encodes the days whose combinations changed.
-func (s *Store) dirtyFlows() map[string][]byte {
+func (s *Store) dirtyFlows() (map[string][]byte, error) {
 	var out map[string][]byte
+	var err error
 	for date, f := range s.flows {
 		if !f.dirty {
+			continue
+		}
+		if f.loadErr != nil {
+			err = f.loadErr
 			continue
 		}
 		if out == nil {
@@ -314,7 +324,7 @@ func (s *Store) dirtyFlows() map[string][]byte {
 		out[date] = encodeFlows(f.m)
 		f.dirty, f.writing = false, true
 	}
-	return out
+	return out, err
 }
 
 func (s *Store) writeFlows(date string, data []byte) error {

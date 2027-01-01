@@ -101,8 +101,17 @@ type Entry struct {
 	// First ordinary sync that published this deletion with an identity.
 	// Legacy entries and admin-only changes start unacknowledged.
 	DeletedSeq uint64 `json:"deletedSeq,omitempty"`
+	// Dedup is a retry hint on a published deletion. Only the writing
+	// device can resume it, after rechecking both exact documents.
+	Dedup *dedupReceipt `json:"dedup,omitempty"`
 	// Label names the path for people, such as a profile's name.
 	Label string `json:"label,omitempty"`
+}
+
+type dedupReceipt struct {
+	LocalHash  string `json:"localHash"`
+	Winner     string `json:"winner"`
+	WinnerHash string `json:"winnerHash"`
 }
 
 // Manifest lists every path on the server.
@@ -369,6 +378,8 @@ type Report struct {
 	Retries   int        `json:"retries"`
 	Devices   int        `json:"devices"`
 	Duration  time.Duration
+	// Partial is set only after the remaining plan and its bases committed.
+	Partial bool `json:"partial,omitempty"`
 	// A first-seen profile could not be inspected. Other independent
 	// paths can still commit, but the caller must see a partial failure.
 	deferred error
@@ -441,6 +452,7 @@ func (e *Engine) now() time.Time {
 
 type remoteManifest struct {
 	m      Manifest
+	cached bool // a 304 must never initiate a maintenance write
 	etag   string
 	exists bool
 	digest [sha256.Size]byte
@@ -482,6 +494,7 @@ func (e *Engine) readManifest(ctx context.Context, conditional bool) (remoteMani
 	data, etag, unchanged, err := e.Client.GetIfChanged(ctx, e.p(manifestFile), tag)
 	if unchanged && err == nil && tag != "" {
 		rm := e.Cache.remote
+		rm.cached = true
 		rm.m = rm.m.clone()
 		return rm, nil
 	}
@@ -541,7 +554,8 @@ type step struct {
 	remote   *Entry
 	data     []byte // what to push (push, merge) or what was pulled
 	copyData []byte // inspected remote bytes for KeepBoth, never pushed here
-	reused   bool   // a pre-existing object could be a GC candidate
+	dedup    *dedupReceipt
+	reused   bool // a pre-existing object could be a GC candidate
 }
 
 // A 304 is an idle-sync optimization, not a safe basis for writes. Some
@@ -700,8 +714,10 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		if err := e.checkCopies(steps, planned, &rep); err != nil {
 			return rep, err
 		}
-		if err := e.planDuplicates(steps, planned); err != nil {
-			return rep, err
+		if !rm.cached {
+			if err := e.planDuplicates(steps, planned, &rep); err != nil {
+				return rep, err
+			}
 		}
 		next, err := e.buildManifest(ctx, rm.m, steps, planned)
 		if err != nil {
@@ -840,6 +856,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 			}
 		}
 		if rep.deferred != nil {
+			rep.Partial = true
 			return rep, rep.deferred
 		}
 		if rm.exists {
@@ -1065,21 +1082,16 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 
 // Compare only resolved documents. A stale local observation, a conflicting
 // item or a tombstone cannot elect a winner. Recompute after every replan.
-func (e *Engine) planDuplicates(steps []step, hashes map[string]string) error {
+func (e *Engine) planDuplicates(steps []step, hashes map[string]string, rep *Report) error {
 	if e.Duplicates == nil || e.InspectItem == nil {
 		return nil
 	}
-	// A cached idle check must never turn into a manifest write. Only
-	// resolve duplicates on a plan introducing or changing a profile.
-	changed := slices.ContainsFunc(steps, func(s step) bool {
-		return strings.HasPrefix(s.path, "profiles/item/") && (s.act == actPull && s.data != nil || s.act == actPush && s.local != nil || s.act == actMerge)
-	})
-	if !changed {
-		return nil
-	}
+	// A fresh manifest can also contain duplicates that predate this
+	// client. Explicitly resolved documents are live; KeepBoth is not a
+	// request to remove either of its two versions.
 	live := make(map[string][]byte)
 	for _, s := range steps {
-		if !strings.HasPrefix(s.path, "profiles/item/") || s.act == actConflict || s.act == actCopy || e.State.Resolutions[s.path] != "" {
+		if !strings.HasPrefix(s.path, "profiles/item/") || s.act == actConflict || s.act == actCopy {
 			continue
 		}
 		data := s.data
@@ -1098,12 +1110,36 @@ func (e *Engine) planDuplicates(steps []step, hashes map[string]string) error {
 		s := &steps[i]
 		winner, drop := losers[s.path]
 		if !drop {
+			// The prior manifest may have committed just before a crash.
+			// A device ID alone is never permission to delete a local edit.
+			if s.act != actConflict || s.local == nil || s.remote == nil || !s.remote.Deleted || s.remote.Device != e.State.DeviceID || s.remote.Dedup == nil || !strings.HasPrefix(s.path, "profiles/item/") {
+				continue
+			}
+			d := s.remote.Dedup
+			body := live[d.Winner]
+			if body == nil || losers[d.Winner] != "" || d.LocalHash != hashes[s.path] || d.WinnerHash != e.Keys.Hash(body) {
+				continue
+			}
+			pair, err := e.Duplicates(map[string][]byte{s.path: s.local.Data, d.Winner: body})
+			if err != nil || pair[s.path] != d.Winner {
+				continue
+			}
+			s.act = actPull // consume the existing tombstone, never republish it
+			rep.Conflicts = slices.DeleteFunc(rep.Conflicts, func(c Conflict) bool { return c.Path == s.path })
 			continue
 		}
 		if live[s.path] == nil || live[winner] == nil || losers[winner] != "" {
 			return errors.New("invalid subscription deduplication plan")
 		}
-		s.act, s.data = actDedup, nil
+		if s.remote == nil || s.remote.Deleted {
+			// A private loser has no live server document to retire.
+			s.act, s.data = actPull, nil
+		} else {
+			s.act, s.data = actDedup, nil
+			if s.local != nil {
+				s.dedup = &dedupReceipt{LocalHash: e.Keys.Hash(s.local.Data), Winner: winner, WinnerHash: e.Keys.Hash(live[winner])}
+			}
+		}
 		delete(hashes, s.path)
 	}
 	return nil
@@ -1275,6 +1311,7 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 			}
 			if s.act == actDedup || s.local == nil && s.act == actPush {
 				en.Deleted = true
+				en.Dedup = s.dedup
 				if s.remote != nil {
 					en.Label = s.remote.Label
 				} else {

@@ -99,6 +99,10 @@ type refreshFallback struct {
 type updateFlight struct {
 	profile Profile
 	stale   bool
+	proxy   bool
+	done    chan struct{}
+	result  Profile
+	err     error
 }
 
 const indexLabel = "profiles/index"
@@ -595,12 +599,11 @@ func (m *Manager) fetchSubscription(ctx context.Context, url string, o Option) (
 // Update downloads a remote profile again. withProxy forces the download
 // through the core's proxy (true), directly (false), or as the profile
 // says (nil).
-func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Profile, error) {
-	m.mu.Lock()
-	if m.updating[uid] != nil {
-		m.mu.Unlock()
-		return Profile{}, errors.New("the profile is updating already")
+func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (result Profile, resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return Profile{}, err
 	}
+	m.mu.Lock()
 	i := m.find(uid)
 	if i < 0 {
 		m.mu.Unlock()
@@ -611,18 +614,38 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		m.mu.Unlock()
 		return Profile{}, errors.New("only remote profiles update")
 	}
-	flight := &updateFlight{profile: p}
+	opt := p.Option
+	if withProxy != nil {
+		opt.WithProxy = *withProxy
+	}
+	if flight := m.updating[uid]; flight != nil {
+		// Share only the same request. A manual caller still runs its own
+		// post-success retry logic. Canceling it must not stop the owner.
+		compatible := !flight.stale && flight.proxy == opt.WithProxy
+		m.mu.Unlock()
+		if !compatible {
+			return Profile{}, errors.New("the profile is updating already")
+		}
+		select {
+		case <-ctx.Done():
+			return Profile{}, ctx.Err()
+		case <-flight.done:
+			if err := ctx.Err(); err != nil {
+				return Profile{}, err
+			}
+			return flight.result, flight.err
+		}
+	}
+	flight := &updateFlight{profile: p, proxy: opt.WithProxy, done: make(chan struct{})}
 	m.updating[uid] = flight
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		delete(m.updating, uid)
+		flight.result, flight.err = result, resultErr
+		close(flight.done)
 		m.mu.Unlock()
 	}()
-	opt := p.Option
-	if withProxy != nil {
-		opt.WithProxy = *withProxy
-	}
 	f, err := m.fetchSubscription(ctx, p.URL, opt)
 	var revision uint64
 	if err == nil {

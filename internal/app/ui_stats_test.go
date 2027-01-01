@@ -13,7 +13,7 @@ import (
 
 func TestStatsPollingPausesWhileHiddenAndResumesOnShow(t *testing.T) {
 	m := &mainUI{a: newDashTestApp(t), page: "stats", st: config.Defaults()}
-	m.stats.started = true // skip async Devices lookup
+	m.a.dirs.Sync = t.TempDir()
 
 	var calls atomic.Int32
 	done := make(chan int32, 16)
@@ -76,7 +76,7 @@ func TestStatsPollingPausesWhileHiddenAndResumesOnShow(t *testing.T) {
 
 func TestStatsCoalescesTicksAndDiscardsStaleResponses(t *testing.T) {
 	m := &mainUI{a: newDashTestApp(t), page: "stats", st: config.Defaults()}
-	m.stats.started = true
+	m.a.dirs.Sync = t.TempDir()
 
 	var mu sync.Mutex
 	var calls int

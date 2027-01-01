@@ -81,10 +81,15 @@ type StatsReport struct {
 // Source is days to add to a query, such as another device's: their
 // totals, and for some, their combinations.
 type Source struct {
-	Days  map[string]*Day
-	Flows map[string]map[flowKey]Entry
-	lazy  *lazyFlows
+	Days      map[string]*Day
+	Flows     map[string]map[flowKey]Entry
+	lazy      *lazyFlows
+	cacheCost int64
 }
+
+// CacheCost estimates additional space for decoded counters and flow keys,
+// including rows not yet materialized. The caller also charges input bytes.
+func (src Source) CacheCost() int64 { return src.cacheCost }
 
 // lazyFlows holds raw per-day flow JSON for a Source and decodes each day
 // at most once when first requested.

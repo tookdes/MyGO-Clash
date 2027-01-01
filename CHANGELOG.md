@@ -2,6 +2,13 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.14
+
+- 内核重载处于退避或暂停时，WebDAV 同步仍会完成已保存设置对应的订阅删除、排序和当前订阅切换，不会重置重试次数。/ Finish WebDAV profile deletions, ordering and selection when a saved settings change cannot reload the core yet. Preserve the existing retry budget.
+- 同一订阅的重复项在解决冲突时一并处理。云端已提交、本机应用中断时，重试会核对两份内容再继续清理。部分同步同时显示已完成的变更和未完成的错误。/ Reconcile duplicate subscriptions when resolving conflicts. After an interrupted local apply, verify both documents before resuming cleanup. Partial syncs report both committed changes and outstanding errors.
+- 手动刷新与定时任务重叠时，同一路径的请求共用下载，手动重试仍然有效。修复扩展清理时误拒包含动态子组的有效订阅。/ Share matching in-flight downloads without losing manual retry intent. Accept valid subscriptions with untouched dynamic subgroups after extension cleanup.
+- 导入统计后立即更新待同步快照，统计页会跟随同步刷新设备列表。限制导入和远端统计的大小与条目数，保留损坏的历史文件。排除的连接不再写入关闭记录，CSV 文本不再被当作公式。/ Refresh outgoing statistics after import and update the device list after sync. Bound file sizes and entry counts and preserve damaged history. Keep excluded connections out of closed history and escape formula-like CSV text.
+
 ## 1.2.5-test.13
 
 - 合入 Neon #3、#5：加快流量统计解析，按需解码远端明细，限制设备缓存大小。修复 Windows 上远端设备可能不显示，以及替换同名文件后读到旧数据的问题。/ Merge Neon #3 and #5: speed up traffic parsing, decode remote details on demand and bound the device cache. Fix missing remote devices on Windows and stale reads after file replacement.

@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 )
@@ -123,8 +125,14 @@ func writeDayCSV(w *csv.Writer, device, date string, d *Day, m map[flowKey]Entry
 		if v == otherKey {
 			return "(other)"
 		}
+		// CSV quoting does not stop spreadsheets evaluating formulas.
+		trimmed := strings.TrimLeftFunc(v, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '\ufeff' })
+		if strings.IndexAny(trimmed, "=+-@＝＋－＠") == 0 || strings.HasPrefix(v, "\t") || strings.HasPrefix(v, "\r") || strings.HasPrefix(v, "\n") {
+			return "'" + v
+		}
 		return v
 	}
+	device, date = name(device), name(date)
 	num := func(n int64) string { return strconv.FormatInt(n, 10) }
 	if m == nil {
 		if d != nil {
@@ -154,43 +162,91 @@ func writeDayCSV(w *csv.Writer, device, date string, d *Day, m map[flowKey]Entry
 // this device's own, counts nothing twice. It returns how many days it
 // read.
 func (s *Store) Import(data []byte) (int, error) {
+	if _, err := checkStatistics(data, MaxImportBytes); err != nil {
+		return 0, err
+	}
 	var ex exported
-	if err := json.Unmarshal(data, &ex); err != nil || ex.Format != exportFormat {
+	if err := json.Unmarshal(data, &ex); err != nil || ex.Format != exportFormat || !validDates(ex.Days, ex.Flows) {
 		return 0, errors.New("the file is not a MyGO-Clash statistics export")
+	}
+	if len(ex.Days) == 0 {
+		return 0, nil
+	}
+	incoming := make(map[string]map[flowKey]Entry, len(ex.Flows))
+	for date, raw := range ex.Flows {
+		m, err := decodeFlows(raw)
+		if err != nil {
+			return 0, err
+		}
+		incoming[date] = m
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := 0
-	for k, d := range ex.Days {
-		if _, err := time.Parse(dateFormat, k); err != nil || d == nil {
-			continue
+	if s.loadErr != nil {
+		return 0, s.loadErr
+	}
+	// Check the union, not just the input: repeated small imports must
+	// not bypass the store's normal cardinality limits. No partial merge.
+	for date, d := range ex.Days {
+		if cur := s.days[date]; cur != nil {
+			for _, dim := range Dims {
+				if !fitsUnion(cur.dim(dim), d.dim(dim), maxKeys, func(k string) bool { return k == otherKey }) {
+					return 0, errStatistics
+				}
+			}
 		}
-		d.fixed()
-		cur, ok := s.days[k]
-		if !ok {
-			s.days[k] = d
+	}
+	resident := make(map[string]*dayFlows, len(incoming))
+	for date, m := range incoming {
+		f := s.flowsFor(date)
+		if f.loadErr != nil {
+			return 0, f.loadErr
+		}
+		if !fitsUnion(f.m, m, maxFlows, func(k flowKey) bool { return k == otherFlow(int(k.Hour)) }) {
+			return 0, errStatistics
+		}
+		resident[date] = f
+	}
+	if err := os.Remove(s.snapshotPath()); err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	s.snapshotGen++
+	for date, d := range ex.Days {
+		if cur := s.days[date]; cur == nil {
+			s.days[date] = d.fixed()
 		} else {
 			maxDay(cur, d)
 		}
-		n++
-		if raw, ok := ex.Flows[k]; ok {
-			m, err := decodeFlows(raw)
-			if err != nil {
-				continue
-			}
-			f := s.flowsFor(k)
-			if f.m == nil {
-				f.m = map[flowKey]Entry{}
-			}
-			for fk, e := range m {
-				f.m[fk] = maxEntry(f.m[fk], e)
-			}
-			f.dirty = true
+	}
+	for date, m := range incoming {
+		f := resident[date]
+		for fk, e := range m {
+			f.m[fk] = maxEntry(f.m[fk], e)
 		}
+		f.dirty = true
+		s.flows[date] = f
 	}
 	s.dirty = true
 	s.pruneAt(s.now())
-	return n, nil
+	return len(ex.Days), nil
+}
+
+func fitsUnion[K comparable](a, b map[K]Entry, limit int, other func(K) bool) bool {
+	if len(a)+len(b) <= limit {
+		return true
+	}
+	n := 0
+	for k := range a {
+		if !other(k) {
+			n++
+		}
+	}
+	for k := range b {
+		if _, ok := a[k]; !ok && !other(k) {
+			n++
+		}
+	}
+	return n <= limit
 }
 
 func maxEntry(a, b Entry) Entry {
@@ -403,22 +459,26 @@ func ParseCompactLazy(data []byte) (Source, error) {
 }
 
 func parseCompact(data []byte, lazy bool) (Source, error) {
-	var f compactFile
-	if err := json.Unmarshal(data, &f); err != nil {
+	cost, err := checkStatistics(data, MaxCompactBytes)
+	if err != nil {
 		return Source{}, err
 	}
-	out := Source{Days: map[string]*Day{}}
-	for k, d := range f.Days {
-		if d != nil {
-			out.Days[k] = d.fixed()
-		}
+	var f compactFile
+	if err := json.Unmarshal(data, &f); err != nil || !validDates(f.Days, f.Flows) {
+		return Source{}, errStatistics
+	}
+	out := Source{Days: f.Days, cacheCost: cost}
+	for _, d := range f.Days {
+		d.fixed()
 	}
 	if !lazy {
 		out.Flows = make(map[string]map[flowKey]Entry, len(f.Flows))
 		for date, raw := range f.Flows {
-			if rows, err := decodeFlows(raw); err == nil {
-				out.Flows[date] = rows
+			rows, err := decodeFlows(raw)
+			if err != nil {
+				return Source{}, err
 			}
+			out.Flows[date] = rows
 		}
 	} else if len(f.Flows) > 0 {
 		out.lazy = &lazyFlows{raw: f.Flows}

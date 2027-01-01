@@ -269,7 +269,13 @@ func safeCleanup(order []string, groups dependencies, guards map[string]*groupGu
 		}
 		if count > 1 && len(guard.filters) > 1 {
 			if guard.uncertain {
-				return false
+				// An untouched dynamic child cannot prove a safe exit, but
+				// it need not veto a selector with a proven static default.
+				if guard.cleaned {
+					return false
+				}
+				exits[name] = false
+				continue
 			}
 			members, ok = selectMembers(members, guard.filters, true)
 			if !ok {
