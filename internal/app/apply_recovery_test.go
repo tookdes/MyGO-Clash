@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 )
 
@@ -51,12 +52,13 @@ func TestMixedRecheckBoundToCommit(t *testing.T) {
 }
 
 func TestLostApplyReceipt(t *testing.T) {
-	for _, tc := range []string{"committed", "pending", "stale", "wrong process", "different hash"} {
+	for _, tc := range []string{"committed", "pending", "paused", "paused changed", "stale", "wrong process", "different hash"} {
 		t.Run(tc, func(t *testing.T) {
 			var requests atomic.Int32
 			var ack atomic.Pointer[coreapi.ApplyResponse]
 			var busy atomic.Bool
-			busy.Store(tc == "pending")
+			paused := tc == "paused" || tc == "paused changed"
+			busy.Store(tc == "pending" || paused)
 			mux := http.NewServeMux()
 			mux.HandleFunc(coreapi.PathHealth, func(w http.ResponseWriter, r *http.Request) {
 				h := coreapi.Health{PID: 42, Features: 1}
@@ -105,6 +107,35 @@ func TestLostApplyReceipt(t *testing.T) {
 				p.timer.Stop()
 			}
 			a.applyMu.Unlock()
+			if paused {
+				if p == nil {
+					t.Fatal("missing receipt reconciliation")
+				}
+				a.applyMu.Lock()
+				p.failures = maxApplyFailures
+				a.scheduleApplyRecovery(p)
+				a.applyMu.Unlock()
+				if a.pausedProbe != p || !p.timer.Stop() {
+					t.Fatal("no read-only probe scheduled")
+				}
+				a.probePausedApply(p)
+				if a.pausedProbe != p || !p.timer.Stop() || !a.snapshot().ApplyPaused {
+					t.Fatal("busy endpoint reopened the circuit")
+				}
+				if tc == "paused changed" {
+					if _, _, err := a.settings.Update(func(s *config.Settings) { s.Clash.MixedPort++ }); err != nil {
+						t.Fatal(err)
+					}
+				}
+				busy.Store(false)
+				a.probePausedApply(p)
+				if a.snapshot().Ready != (tc == "paused") || a.snapshot().ApplyPaused != (tc == "paused changed") || a.pausedProbe != nil {
+					t.Fatal("late receipt not bound to original intent", a.snapshot())
+				}
+				a.applyMu.Lock()
+				a.clearApplyPause()
+				a.applyMu.Unlock()
+			}
 			if tc == "pending" {
 				busy.Store(false)
 				if p == nil {

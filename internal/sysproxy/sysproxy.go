@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go4.org/netipx"
@@ -241,7 +242,7 @@ func Get() (Proxy, error) { return get() }
 type Guard struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
-	wake   chan struct{}
+	wake   atomic.Pointer[chan struct{}] // immutable channel per watch, never closed
 	// OnFail fires once per streak of five or more failed checks.
 	// OnRepair receives the previous OS setting after a successful repair.
 	OnRepair func(Proxy)
@@ -272,7 +273,8 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 		g.cancel()
 	}
 	wake := make(chan struct{}, 1)
-	g.cancel, g.wake = cancel, wake
+	g.cancel = cancel
+	g.wake.Store(&wake)
 	onFail, onRepair, onContention := g.OnFail, g.OnRepair, g.OnContention
 	g.mu.Unlock()
 	go func() {
@@ -396,16 +398,14 @@ func (g *Guard) reconcile(ctx context.Context, want Proxy, read func() (Proxy, e
 	return cur, err == nil, err
 }
 
-// CheckOnWake nudges only the current guard. A disabled guard stays off;
-// a repair already in progress needs no second write.
+// CheckOnWake never waits on a slow native write. A concurrent wake
+// remains queued until this generation can re-read the actual OS route.
 func (g *Guard) CheckOnWake() {
-	if !g.mu.TryLock() {
-		return
-	}
-	defer g.mu.Unlock()
-	select {
-	case g.wake <- struct{}{}:
-	default:
+	if wake := g.wake.Load(); wake != nil {
+		select {
+		case *wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -415,7 +415,8 @@ func (g *Guard) Stop() {
 	defer g.mu.Unlock()
 	if g.cancel != nil {
 		g.cancel()
-		g.cancel, g.wake = nil, nil
+		g.cancel = nil
+		g.wake.Store(nil)
 	}
 }
 

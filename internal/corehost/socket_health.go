@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/log"
 	D "github.com/miekg/dns"
@@ -24,6 +25,13 @@ func dnsPacketConn(p net.PacketConn) net.PacketConn {
 	return p
 }
 
+var errDNSProbe = errors.New("DNS listener self-check failed")
+
+type probeWriteError struct {
+	id  uint16
+	err error
+}
+
 const probeQuestion = "listener.mygo.invalid."
 
 func dnsProbeName() string { return rand.Text() }
@@ -36,8 +44,40 @@ func (e *dnsEndpoint) answerProbe(w D.ResponseWriter, q *D.Msg) bool {
 	}
 	r := new(D.Msg).SetReply(q)
 	r.Answer = []D.RR{&D.TXT{Hdr: D.RR_Header{Name: probeQuestion, Rrtype: D.TypeTXT, Class: D.ClassCHAOS}, Txt: []string{e.probe}}}
-	_ = w.WriteMsg(r)
+	if err := w.WriteMsg(r); err != nil {
+		e.writeErr.Store(&probeWriteError{id: q.Id, err: err})
+	}
 	return true
+}
+
+// A wildcard :port often has an IPv6 LocalAddr even when the intended
+// client is IPv4. Do not let a working ::1 hide a missing IPv4 listener,
+// or require ::1 on an IPv4-only desktop. Explicit [::] is different.
+func probeHost(configured string, bound net.IP, hasIPv4 func() bool) string {
+	if !bound.IsUnspecified() {
+		if bound.IsLoopback() {
+			return bound.String()
+		}
+		return "" // never send a probe to an address that may have moved
+	}
+	host, _, _ := net.SplitHostPort(configured)
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil || host == "" && bound.To4() == nil && !hasIPv4() {
+		return "::1"
+	}
+	return "127.0.0.1"
+}
+
+func hasIPv4Loopback() bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	} // unknown is not evidence of IPv6-only
+	for _, addr := range addrs {
+		if ip, ok := addr.(*net.IPNet); ok && ip.IP.IsLoopback() && ip.IP.To4() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *dnsEndpoint) checkSocket(ctx context.Context) error {
@@ -55,22 +95,19 @@ func (e *dnsEndpoint) checkSocket(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || !(ip.IsLoopback() || ip.IsUnspecified()) {
-		// Never dial a LAN address that could have moved to another host.
+	host = probeHost(e.server.Addr, net.ParseIP(host), hasIPv4Loopback)
+	if host == "" {
 		return nil
-	}
-	if ip.IsUnspecified() {
-		host = "127.0.0.1"
-		if ip.To4() == nil {
-			host = "::1"
-		}
 	}
 	q := new(D.Msg).SetQuestion(probeQuestion, D.TypeTXT)
 	q.Question[0].Qclass = D.ClassCHAOS
 	c := D.Client{Net: network, Timeout: time.Second}
+	e.writeErr.Store(nil)
 	r, _, err := c.ExchangeContext(ctx, q, net.JoinHostPort(host, port))
 	if err != nil {
+		if failed := e.writeErr.Load(); failed != nil && failed.id == q.Id {
+			return fmt.Errorf("write probe reply: %w", failed.err)
+		}
 		return err
 	}
 	if r.Rcode == D.RcodeSuccess && len(r.Answer) == 1 {
@@ -83,12 +120,35 @@ func (e *dnsEndpoint) checkSocket(ctx context.Context) error {
 
 func (d dnsListeners) checkSockets(ctx context.Context) error {
 	if err := d.udp.checkSocket(ctx); err != nil {
-		return fmt.Errorf("DNS UDP self-check at %s: %w", d.addr, err)
+		return fmt.Errorf("%w (UDP at %s): %w", errDNSProbe, d.addr, err)
 	}
 	if err := d.tcp.checkSocket(ctx); err != nil {
-		return fmt.Errorf("DNS TCP self-check at %s: %w", d.addr, err)
+		return fmt.Errorf("%w (TCP at %s): %w", errDNSProbe, d.addr, err)
 	}
 	return nil
+}
+
+type socketBackoff struct {
+	until time.Time
+	delay time.Duration
+}
+
+func (b *socketBackoff) record(now time.Time, err error) {
+	if err == nil {
+		*b = socketBackoff{}
+		return
+	}
+	b.delay = min(5*time.Minute, max(time.Minute, b.delay*2))
+	b.until = now.Add(b.delay)
+}
+
+// Back off failed rebinds independently. Never suspend health checks for
+// another listener, and never carry backoff into a different generation.
+type socketWatch struct {
+	suspect, generation dnsListeners
+	dns, controller     socketBackoff
+	controllerDone      <-chan struct{}
+	controllerAddr      string
 }
 
 // Never re-apply a subscription to repair a socket. Sample live endpoints
@@ -96,14 +156,14 @@ func (d dnsListeners) checkSockets(ctx context.Context) error {
 func (h *host) watchSockets(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	var suspect dnsListeners
+	var watch socketWatch
 	var failed bool
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			err := h.repairSockets(ctx, &suspect)
+		case now := <-ticker.C:
+			err := h.checkListeners(ctx, &watch, now)
 			if err != nil && !failed && ctx.Err() == nil {
 				log.Warnln("[Core] local listener repair: %v", err)
 			}
@@ -112,19 +172,28 @@ func (h *host) watchSockets(ctx context.Context) {
 	}
 }
 
-func (h *host) repairSockets(ctx context.Context, suspect *dnsListeners) error {
+func (h *host) checkListeners(ctx context.Context, watch *socketWatch, now time.Time) error {
 	if !h.applyMu.TryLock() {
 		return nil
 	}
 	var controllerErr error
-	if ctx.Err() == nil && h.ctrl.Addr != "" && !h.controllerAlive() {
-		controllerErr = h.updateTCP(h.ctrl, nil)
+	if watch.controllerAddr != h.ctrl.Addr || watch.controllerDone != h.controllerDone {
+		watch.controller = socketBackoff{}
 	}
+	if ctx.Err() == nil && h.ctrl.Addr != "" && !h.controllerAlive() && !now.Before(watch.controller.until) {
+		controllerErr = h.updateTCP(h.ctrl, nil)
+		watch.controller.record(now, controllerErr)
+	}
+	watch.controllerAddr, watch.controllerDone = h.ctrl.Addr, h.controllerDone
 	d := h.dns
+	if watch.generation != d {
+		watch.generation, watch.suspect, watch.dns = d, dnsListeners{}, socketBackoff{}
+	}
 	h.applyMu.Unlock()
-	if ctx.Err() != nil || d.addr == "" {
+	if ctx.Err() != nil || d.addr == "" || now.Before(watch.dns.until) {
 		return controllerErr
 	}
+	suspect := &watch.suspect
 	var bad dnsListeners
 	if d.tcp.checkSocket(ctx) != nil {
 		bad.tcp = d.tcp
@@ -141,8 +210,19 @@ func (h *host) repairSockets(ctx context.Context, suspect *dnsListeners) error {
 		return controllerErr
 	}
 	defer h.applyMu.Unlock()
-	if h.dns != d || ctx.Err() != nil || h.dnsService == nil {
+	if h.dns != d || ctx.Err() != nil {
 		return controllerErr
+	}
+	service := h.dnsService
+	if service == nil {
+		// A committed enabled DNS listener requires the core's resolver.
+		// Never reuse the resolver of an earlier configuration.
+		service = resolver.DefaultService
+		if service == nil {
+			err := fmt.Errorf("DNS resolver unavailable at %s", d.addr)
+			watch.dns.record(now, err)
+			return errors.Join(controllerErr, err)
+		}
 	}
 	keep := d
 	if lostTCP {
@@ -154,11 +234,14 @@ func (h *host) repairSockets(ctx context.Context, suspect *dnsListeners) error {
 	d.closeExcept(keep)
 	next, err := keep.prepare(ctx, &config.DNS{Enable: true, Listen: d.addr, ListenRoutingMark: d.mark})
 	if err != nil {
+		watch.dns.record(now, err)
 		return errors.Join(controllerErr, err)
 	}
 	if ctx.Err() != nil {
 		next.closeExcept(keep)
 		return ctx.Err()
 	}
-	return errors.Join(controllerErr, h.publishDNS(next, h.dnsService))
+	err = h.publishDNS(next, service)
+	watch.dns.record(now, err)
+	return errors.Join(controllerErr, err)
 }

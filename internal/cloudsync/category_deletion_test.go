@@ -108,8 +108,10 @@ func TestPullChecksSnapshotBeforeApply(t *testing.T) {
 		s := newServer(t, true)
 		a, b := newDevice(t, s, "a", "", "ask"), newDevice(t, s, "b", "", "ask")
 		a.src.set("file", "base")
+		a.src.set("outbound", "first")
 		a.sync(t)
 		b.sync(t)
+		b.src.set("outbound", "second")
 		if deleted {
 			a.src.del("file")
 		} else {
@@ -120,7 +122,11 @@ func TestPullChecksSnapshotBeforeApply(t *testing.T) {
 		if _, err := b.eng.Sync(t.Context()); err == nil || b.src.get("file") != "edited during sync" || b.eng.State.Base["file"].Hash != b.eng.Keys.Hash([]byte("base")) {
 			t.Fatalf("local edit or baseline lost, error: %v", err)
 		}
-		if r := b.sync(t); len(r.Conflicts) != 1 || len(r.Pushed)+len(r.Pulled) != 0 {
+		if b.eng.State.Base["outbound"].Hash != b.eng.Keys.Hash([]byte("second")) {
+			t.Fatal("verified outgoing commit did not advance its own baseline")
+		}
+		b.src.set("outbound", "third")
+		if r := b.sync(t); len(r.Conflicts) != 1 || r.Conflicts[0].Path != "file" || len(r.Pushed) != 1 || r.Pushed[0] != "outbound" || len(r.Pulled) != 0 {
 			t.Fatalf("retry did not reconcile concurrent edits: %+v", r)
 		}
 	}

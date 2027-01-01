@@ -108,12 +108,14 @@ type App struct {
 	tunEpoch      atomic.Uint64      // invalidate deferred restarts even on off/on cycles
 	reapply       struct {
 		sync.Mutex
-		timer   *time.Timer
-		profile bool
+		timer    *time.Timer
+		profile  bool
+		explicit bool // coalescing must not downgrade a local edit
 	}
 	lastRoutes   appliedRoutes   // guarded by applyMu
 	applyRetry   *applyRecovery  // guarded by applyMu
-	applyPaused  *coreapi.Client // exhausted full-reload budget, cleared by explicit changes
+	applyPaused  *coreapi.Client // exhausted full-reload budget, guarded by applyMu
+	pausedProbe  *applyRecovery  // read-only evidence check; never a fresh retry sequence
 	mixedID      string          // last locally probed commit; guarded by applyMu
 	mixedPort    int             // revision-bound repair target, never an advertised listener
 	mixedRetry   *mixedOutage    // independent from profile retries; guarded by applyMu
@@ -345,6 +347,7 @@ func (a *App) init() error {
 		return a.inputsFor(a.settings.Get(), uid)
 	}
 	a.profiles.OnChange = a.onProfilesChanged
+	a.profiles.OnEdit = func(uid string) { a.profileChange(uid, true, true) }
 
 	a.core = &coremgr.Manager{
 		Bootstrap: a.bootstrap,
@@ -885,7 +888,9 @@ func (a *App) scheduleWake() {
 	a.wakeTimer = time.AfterFunc(3*time.Second, func() {
 		// Proxy-only users may have missed OS notifications during sleep.
 		// Wake the existing guard without waiting for a TUN or a service.
-		a.guard.CheckOnWake()
+		if !a.nudgeWakeGuard(id) {
+			return
+		}
 		// Do not tear down a functioning TUN while the physical interface
 		// is still associating or acquiring its first address.
 		if before != nil && a.settings.Get().Tun.Enabled && !a.awaitWakeLink(id, epoch, uplinkReady) {
@@ -902,6 +907,18 @@ func (a *App) scheduleWake() {
 			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
 		}
 	})
+}
+
+// Nudge only the live timer. Keep it pending for the separate, serialized
+// TUN check, which may still need to await a physical link.
+func (a *App) nudgeWakeGuard(id uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.quitting || a.ctx.Err() != nil || a.wakeTimer == nil || id != a.wakeID {
+		return false
+	}
+	a.guard.CheckOnWake()
+	return true
 }
 
 // Stop cannot recall a timer callback already waiting on mu.

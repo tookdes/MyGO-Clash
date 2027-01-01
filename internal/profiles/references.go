@@ -2,7 +2,6 @@ package profiles
 
 import (
 	"net/netip"
-	"strings"
 
 	rule "github.com/metacubex/mihomo/rules/common"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -54,10 +53,9 @@ func (d dependencies) order(names map[string]bool) ([]string, bool) {
 // no routing policy of their own: keep local quick rules and fail closed
 // for unmatched traffic instead of choosing an arbitrary exit or DIRECT.
 func guardRemoteRules(cfg *yamlx.Map, source *groupMembers) bool {
-	mode := cfg.String("mode")
-	// Mode can be patched without reloading the YAML. A later switch to
-	// rule mode must not silently expose a feed loaded in global/direct.
-	ruleMode := !strings.EqualFold(mode, "global") && !strings.EqualFold(mode, "direct")
+	// Admission must never depend on the selected mode. Do not replace a
+	// working feed with truncated routing policy. For already stored feeds
+	// admitted by older clients, install a safe tail instead of failing boot.
 	rules := cfg.Slice("rules")
 	pass := false
 	for _, raw := range rules {
@@ -69,7 +67,7 @@ func guardRemoteRules(cfg *yamlx.Map, source *groupMembers) bool {
 			pass = true
 		}
 	}
-	if ruleMode && (pass || source != nil && source.hadRules || source == nil && cfg.Has("rules")) {
+	if source == nil && len(rules) != 0 || source != nil && !source.stored && (pass || source.hadRules) {
 		return false
 	}
 	cfg.Set("rules", append(rules, "MATCH,REJECT"))

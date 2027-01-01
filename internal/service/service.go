@@ -70,7 +70,9 @@ const (
 // conditional launch as an unconditional replacement.
 // Revision 11 pins the launch owner at connection time and distinguishes
 // an unavailable EasyTier system resolver from an authoritative negative.
-const Revision = 11
+// Revision 12 distinguishes failed DNS self-checks from bind conflicts
+// and backs off independent DNS and controller repairs.
+const Revision = 12
 
 // Status describes the service.
 type Status struct {

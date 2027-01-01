@@ -65,6 +65,8 @@ func (m *Manager) ConfirmApplied(rt *Runtime) error {
 		m.mu.Unlock()
 		return nil
 	}
+	refresh := m.index.Refreshed[uid]
+	delete(m.index.Refreshed, uid)
 	delete(m.index.Unconfirmed, uid)
 	err := m.saveIndex()
 	// A successful apply revokes rollback even if saving the release
@@ -73,6 +75,9 @@ func (m *Manager) ConfirmApplied(rt *Runtime) error {
 	m.pending.fallback = nil
 	if err != nil {
 		m.index.Unconfirmed[uid] = hash
+		if refresh {
+			m.index.Refreshed[uid] = true
+		}
 	} else {
 		m.pending = nil
 	}
@@ -211,6 +216,7 @@ func (rt *Runtime) enhance(ctx context.Context, in Inputs, cur Profile, files ma
 	var source *groupMembers
 	if remote {
 		source = sourceMembers(cfg)
+		source.stored = !candidate
 	}
 	rt.SubscriptionFronts = enhance.Dialers(cfg)
 	if dns := cfg.Map("dns"); dns.Len() > 0 {
@@ -246,6 +252,14 @@ func (rt *Runtime) enhance(ctx context.Context, in Inputs, cur Profile, files ma
 			logf("cleanup", enhance.DiscardedNotes([]string{"bind-address"})...)
 		}
 		cfg.Set("bind-address", bind)
+		// LAN login policy belongs to this device. Do not expose feed
+		// credentials to scripts or restore them in the owned snapshot.
+		for _, key := range []string{"authentication", "skip-auth-prefixes"} {
+			if cfg.Has(key) {
+				cfg.Delete(key)
+				logf("cleanup", enhance.DiscardedNotes([]string{key})...)
+			}
+		}
 	}
 	// The app's settings, which extensions cannot override.
 	enhance.ApplyBase(cfg, in.Base)

@@ -256,6 +256,9 @@ type Item struct {
 	// ConflictContent optionally identifies the part that prevents a merge.
 	// This never replaces Data when comparing, uploading or resolving edits.
 	ConflictContent []byte
+	// An untouched installation default may adopt an existing remote
+	// value on first contact. Never use this to discard a later edit.
+	Bootstrap bool
 }
 
 // Source is the app's data.
@@ -296,6 +299,13 @@ const (
 	KeepBoth   = "both"
 )
 
+// IgnoredProfile is an inspection hint, never a sync baseline. A new kind
+// becoming supported or a change in object hash requires a fresh inspection.
+type IgnoredProfile struct {
+	Hash string `json:"hash"`
+	Kind string `json:"kind"`
+}
+
 // State is what a device remembers between syncs.
 type State struct {
 	// Local-only DAV account binding. An interrupted account replacement
@@ -307,9 +317,10 @@ type State struct {
 	LastDigest    string           `json:"lastDigest,omitempty"`
 	Base          map[string]Entry `json:"base"`
 	// BaseData keeps the base content of mergeable paths.
-	BaseData  map[string][]byte `json:"baseData"`
-	LastSync  time.Time         `json:"lastSync"`
-	LastError string            `json:"lastError,omitempty"`
+	BaseData        map[string][]byte         `json:"baseData"`
+	IgnoredProfiles map[string]IgnoredProfile `json:"ignoredProfiles,omitempty"`
+	LastSync        time.Time                 `json:"lastSync"`
+	LastError       string                    `json:"lastError,omitempty"`
 	// RetryAt is the server's cooldown for automatic requests, across restarts.
 	RetryAt       time.Time              `json:"retryAt,omitzero"`
 	Conflicts     []Conflict             `json:"conflicts"`
@@ -382,7 +393,10 @@ type Engine struct {
 	Wanted func(path string) bool
 	// InspectItem may hold unsupported profile kinds via Wanted. It reports
 	// whether a first-sync difference is only bootstrap metadata.
-	InspectItem func(path string, local, remote []byte) bool
+	InspectItem func(path string, local, remote []byte) (equivalent bool, unsupportedKind string)
+	// FilterItems rebuilds the per-manifest exclusions, including order,
+	// before an idle check and again after every conditional retry.
+	FilterItems func(Manifest, map[string]IgnoredProfile)
 	// Now is the clock, for tests.
 	Now func() time.Time
 	// Self is what the manifest says of this device, beside its name, OS
@@ -533,9 +547,15 @@ func (e *Engine) idleManifest(hashes map[string]string) bool {
 	if _, removed := m.Removed[e.State.DeviceID]; removed {
 		return false
 	}
+	if e.FilterItems != nil && e.InspectItem != nil {
+		e.FilterItems(m, e.State.IgnoredProfiles)
+	}
 	// All wanted live entries must match the local snapshot and base. A
 	// deletion or a newly selected category must not look like an idle run.
 	for p, hash := range hashes {
+		if e.Wanted != nil && !e.Wanted(p) {
+			continue
+		}
 		if b, ok := e.State.Base[p]; !ok || b.Deleted || b.Hash != hash {
 			return false
 		}
@@ -582,6 +602,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 	if e.State.Base == nil || e.State.KeyID != e.Keys.ID {
 		// A new vault: everything here is new to it.
 		e.State.LastSeq, e.State.LastDigest = 0, ""
+		e.State.IgnoredProfiles = nil
 		e.State.Base, e.State.BaseData, e.State.KeyID = map[string]Entry{}, map[string][]byte{}, e.Keys.ID
 	}
 	if e.State.BaseData == nil {
@@ -698,6 +719,26 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		}
 		// The manifest is written: apply what came from the server.
 		if err := e.applyLocal(ctx, steps, &rep); err != nil {
+			// Verified outgoing changes no longer have a pending local
+			// write. If another path failed, keep its own baseline intact
+			// but do not turn our next edit into a conflict with ourselves.
+			for _, s := range steps {
+				if s.act != actPush && s.act != actCopy && s.act != actConverge {
+					continue
+				}
+				entry, ok := next.Entries[s.path]
+				if !ok {
+					continue
+				}
+				e.State.Base[s.path] = entry
+				if entry.Deleted {
+					delete(e.State.BaseData, s.path)
+				} else if e.mergeable(s.path) && s.local != nil {
+					e.State.BaseData[s.path] = s.local.Data
+				}
+				delete(e.State.Resolutions, s.path)
+				delete(e.State.PendingCopies, s.path)
+			}
 			return rep, err
 		}
 		oldBase := e.State.Base
@@ -749,6 +790,11 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 				delete(e.State.BaseData, p)
 			}
 		}
+		for p := range e.State.IgnoredProfiles {
+			if e.Wanted == nil || e.Wanted(p) {
+				delete(e.State.IgnoredProfiles, p)
+			}
+		}
 		e.cur = next
 		for _, c := range e.State.Conflicts {
 			if e.Wanted != nil && !e.Wanted(c.Path) && e.State.Resolutions[c.Path] != "" {
@@ -791,6 +837,13 @@ func (e *Engine) mergeable(p string) bool { return e.Mergeable != nil && e.Merge
 
 // plan decides what to do with each path.
 func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[string]string, remote Manifest, rep *Report) ([]step, error) {
+	if e.FilterItems != nil && e.InspectItem != nil {
+		maps.DeleteFunc(e.State.IgnoredProfiles, func(p string, hint IgnoredProfile) bool {
+			r, exists := remote.Entries[p]
+			return !exists || r.Deleted
+		})
+		e.FilterItems(remote, e.State.IgnoredProfiles)
+	}
 	paths := map[string]bool{}
 	for p := range local {
 		paths[p] = true
@@ -821,6 +874,11 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		}
 		b, hasBase := e.State.Base[p]
 		r, hasRemote := remote.Entries[p]
+		// A legacy base may predate type filtering. Once the type becomes
+		// supported, never treat its absence here as an intentional delete.
+		if _, ignored := e.State.IgnoredProfiles[p]; ignored && !lExists && hasRemote && !r.Deleted {
+			b, hasBase = Entry{}, false
+		}
 		// Older clients pruned tombstones. Membership alone does not prove
 		// deletion: a lost concurrent commit also drops newly created paths.
 		if _, known := remote.Devices[e.State.DeviceID]; known && !hasRemote && hasBase && !b.Deleted {
@@ -863,14 +921,21 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 					return nil, err
 				}
 			}
-			equivalent = e.InspectItem(p, it.Data, inspected)
+			var unsupported string
+			equivalent, unsupported = e.InspectItem(p, it.Data, inspected)
+			if unsupported != "" && len(unsupported) <= 128 {
+				if e.State.IgnoredProfiles == nil {
+					e.State.IgnoredProfiles = make(map[string]IgnoredProfile)
+				}
+				e.State.IgnoredProfiles[p] = IgnoredProfile{Hash: r.Hash, Kind: unsupported}
+			}
 			if e.Wanted != nil && !e.Wanted(p) {
 				continue
 			}
 		}
 
 		switch {
-		case !hasBase && equivalent:
+		case !hasBase && (equivalent || it.Bootstrap && rLive && hashes[p] != r.Hash):
 			s.act = actPull // adopt the exact remote representation
 		case !localChanged && !remoteChanged:
 			if lExists && !hasRemote {

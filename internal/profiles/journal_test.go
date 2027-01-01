@@ -68,6 +68,30 @@ func TestProfileJournalCrashBoundaries(t *testing.T) {
 	}
 }
 
+func TestProfileJournalOrphans(t *testing.T) {
+	m := newManager(t)
+	if err := m.sealer.WriteFile(m.undoPath(42), []byte("old body"), "old transaction"); err != nil {
+		t.Fatal(err)
+	}
+	keep := []string{m.undoPath(1), m.undoPath(2) + ".bak", m.undoPath(0) + "3"}
+	for _, name := range keep {
+		if err := os.WriteFile(name, []byte("unrelated"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Open(m.dir, m.sealer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(m.undoPath(42)); !os.IsNotExist(err) {
+		t.Fatal("orphan not collected", err)
+	}
+	for _, name := range keep {
+		if _, err := os.Stat(name); err != nil {
+			t.Fatal("removed unrelated file", err)
+		}
+	}
+}
+
 func TestProfileJournalInterruptedRecovery(t *testing.T) {
 	m := newManager(t)
 	writes := []itemWrite{{uid: GlobalRules}, {uid: GlobalMerge}}

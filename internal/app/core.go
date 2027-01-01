@@ -506,7 +506,7 @@ func (a *App) dnsOverride(st config.Settings, uid string) bool {
 
 // applyConfig generates the runtime configuration and applies it.
 func (a *App) applyConfig(ctx context.Context) error {
-	return a.applyTo(ctx, nil, false)
+	return a.applyWithIntent(ctx, nil, false, nil, 0, nil, sourceOf(ctx) != "sync")
 }
 
 // Only status-driven changes may be elided. A user-requested reload must
@@ -524,7 +524,11 @@ func (a *App) applyAttempt(ctx context.Context, initial *coreapi.Client, routesO
 	return a.runApply(ctx, initial, routesOnly, retrySession, attempt, nil)
 }
 
-func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int, retry *applyRecovery) (result error) {
+func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int, retry *applyRecovery) error {
+	return a.applyWithIntent(ctx, initial, routesOnly, retrySession, attempt, retry, false)
+}
+
+func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int, retry *applyRecovery, explicit bool) (result error) {
 	// Resolve new peer names before serializing configuration changes. The
 	// watcher refreshes route-only updates. Re-read settings under the lock:
 	// a slow lookup must never apply a superseded network or profile.
@@ -560,21 +564,18 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 			return nil
 		}
 	}
-	if c != nil && a.applyPaused == c && (routesOnly || retrySession != nil) {
-		return nil // background route/slow TUN ticks cannot reset a spent budget
+	// Automatic callers neither replace a running timer (which will read
+	// current settings) nor get a fresh budget after the circuit opens.
+	if !explicit && retry == nil && (a.applyRetry != nil || c != nil && a.applyPaused == c) {
+		return nil
 	}
-	if a.applyRetry != nil {
-		// A route refresh must not silently consume a pending profile retry.
-		if routesOnly {
-			return nil
-		}
-		a.retireApplyRetry(a.applyRetry)
-	}
-	a.applyPaused = nil
+	a.retireApplyRetry(a.applyRetry)
+	a.clearApplyPause()
 	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load()}
 	if retry != nil {
 		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
 		pending.conflicts, pending.failures = retry.conflicts, retry.failures
+		pending.receiptOnly = retry.receiptOnly
 	}
 	st := a.settings.Get()
 	var failed *profiles.Runtime
@@ -629,9 +630,9 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 		// Generate reads the pending profile changes itself.
 		q := &a.reapply
 		q.Lock()
-		if q.timer != nil && q.profile {
+		if q.timer != nil && q.profile && (!q.explicit || explicit) {
 			q.timer.Stop()
-			q.timer, q.profile = nil, false
+			q.timer, q.profile, q.explicit = nil, false, false
 		}
 		q.Unlock()
 	}
@@ -880,14 +881,15 @@ func verifyListeners(ctx context.Context, c *coreapi.Client, res coreapi.ApplyRe
 }
 
 // Coalesce bursts without letting a status event swallow a profile edit.
-func (a *App) scheduleApply()  { a.queueApply(false) }
-func (a *App) scheduleRoutes() { a.queueApply(true) }
+func (a *App) scheduleApply()  { a.queueApply(false, false) }
+func (a *App) scheduleRoutes() { a.queueApply(true, false) }
 
-func (a *App) queueApply(routesOnly bool) {
+func (a *App) queueApply(routesOnly, explicit bool) {
 	q := &a.reapply
 	q.Lock()
 	defer q.Unlock()
 	q.profile = q.profile || !routesOnly
+	q.explicit = q.explicit || explicit
 	if q.timer != nil {
 		q.timer.Stop()
 	}
@@ -898,12 +900,12 @@ func (a *App) queueApply(routesOnly bool) {
 			q.Unlock()
 			return
 		}
-		only := !q.profile
-		q.timer, q.profile = nil, false
+		only, manual := !q.profile, q.explicit
+		q.timer, q.profile, q.explicit = nil, false, false
 		q.Unlock()
 		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
 		defer cancel()
-		if err := a.applyTo(ctx, nil, only); err != nil && !errors.Is(err, context.Canceled) {
+		if err := a.applyWithIntent(ctx, nil, only, nil, 0, nil, manual); err != nil && !errors.Is(err, context.Canceled) {
 			if !only && a.rollbackRejectedApply(err) {
 				return
 			}
@@ -1183,10 +1185,14 @@ func (a *App) onProfileUpdated(uid string, err error) {
 // runtime configuration when the current profile changed. Only local edits
 // notify the sync scheduler, separately from this asynchronous callback.
 func (a *App) onProfilesChanged(uid string, content bool) {
+	a.profileChange(uid, content, false)
+}
+
+func (a *App) profileChange(uid string, content, explicit bool) {
 	_ = ProfilesEvent.Broadcast(a.profilesView())
 	a.main.refresh()
 	if content && a.affectsRuntime(uid) {
-		a.scheduleApply()
+		a.queueApply(false, explicit)
 	}
 	if a.tray != nil {
 		go a.tray.rebuild()

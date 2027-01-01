@@ -14,7 +14,7 @@ func TestWakeTimerIdentityAndShutdown(t *testing.T) {
 		a.scheduleWake()
 		old := a.wakeID
 		a.scheduleWake()
-		if a.claimWake(old) || a.wakeTimer == nil {
+		if a.nudgeWakeGuard(old) || !a.nudgeWakeGuard(a.wakeID) || a.claimWake(old) || a.wakeTimer == nil {
 			t.Fatal("stale callback consumed the current timer")
 		}
 		a.wakeTimer.Stop()
@@ -24,7 +24,7 @@ func TestWakeTimerIdentityAndShutdown(t *testing.T) {
 		a.scheduleWake()
 		a.wakeTimer.Stop()
 		a.quitting = true
-		if a.claimWake(a.wakeID) {
+		if a.nudgeWakeGuard(a.wakeID) || a.claimWake(a.wakeID) {
 			t.Fatal("callback accepted while quitting")
 		}
 		a.scheduleWake()

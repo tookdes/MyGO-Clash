@@ -195,9 +195,33 @@ func TestSecondaryBindOnlyProbesWhileOccupied(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.applyMu.Lock()
-	defer a.applyMu.Unlock()
-	a.scheduleApplyRecovery(&applyRecovery{client: a.core.Control(), epoch: a.tunEpoch.Load(), conflicts: 5})
-	if a.applyRetry != nil {
-		t.Fatal("unbounded full retry")
+	paused := &applyRecovery{client: a.core.Control(), epoch: a.tunEpoch.Load(), conflicts: 5, bindID: p.bindID}
+	a.scheduleApplyRecovery(paused)
+	a.applyMu.Unlock()
+	probe := func() {
+		t.Helper()
+		if a.applyRetry != nil || a.pausedProbe != paused || !paused.timer.Stop() {
+			t.Fatal("unbounded full retry or no light probe")
+		}
+		a.probePausedApply(paused)
+	}
+	probe()
+	probe()
+	if applies.Load() != 2 {
+		t.Fatal("always-free port rearmed expensive retries")
+	}
+	free.Store(false)
+	probe()
+	if applies.Load() != 2 || !a.snapshot().ApplyPaused {
+		t.Fatal("reloaded while still busy")
+	}
+	free.Store(true)
+	probe()
+	if applies.Load() != 3 || a.applyRetry != nil || a.pausedProbe != nil || a.snapshot().ApplyPaused || !a.snapshot().Ready {
+		t.Fatal("verified release did not recover")
+	}
+	a.probePausedApply(paused)
+	if applies.Load() != 3 {
+		t.Fatal("stale probe applied again")
 	}
 }

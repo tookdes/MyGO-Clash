@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -101,6 +102,7 @@ func (m *Manager) draft() diskIndex {
 	next.Items = slices.Clone(next.Items)
 	next.Retries = maps.Clone(next.Retries)
 	next.Unconfirmed = maps.Clone(next.Unconfirmed)
+	next.Refreshed = maps.Clone(next.Refreshed)
 	return next
 }
 
@@ -149,8 +151,13 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 		}
 	}
 	for _, w := range writes {
-		if _, held := next.Unconfirmed[w.uid]; held && !w.prev {
+		if hash, held := next.Unconfirmed[w.uid]; held && !w.prev && hash != sha256.Sum256(w.data) {
 			next.hold(w.uid, w.data)
+		}
+	}
+	for uid := range next.Refreshed {
+		if _, held := next.Unconfirmed[uid]; !held {
+			delete(next.Refreshed, uid)
 		}
 	}
 	before := m.index

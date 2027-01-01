@@ -91,14 +91,14 @@ func TestRemoteEffectiveCatchAll(t *testing.T) {
 	}{
 		{"node feed", "rule", "", "", true, true},
 		{"node feed with quick rules", "rule", "", "DOMAIN,local,DIRECT", true, true},
-		{"explicit empty", "rule", "rules: []", "", false, false},
+		{"explicit empty", "rule", "rules: []", "", true, true},
 		{"missing", "rule", "rules: ['DOMAIN,example.org,node']", "", false, false},
 		{"pass", "rule", "rules: ['MATCH,PASS']", "", false, false},
 		{"local fallback", "rule", "rules: ['DOMAIN,example.org,node']", "MATCH,node", true, false},
 		{"pass then reject", "rule", "rules: ['MATCH,PASS', 'MATCH,REJECT']", "", true, false},
 		{"explicit direct", "rule", "rules: ['MATCH,DIRECT']", "", true, false},
 		{"subrule only", "rule", "sub-rules: {p: ['MATCH,node']}\nrules: ['SUB-RULE,(NETWORK,TCP),p']", "", false, false},
-		{"global", "global", "rules: ['DOMAIN,example.org,node']", "", true, true},
+		{"global", "global", "rules: ['DOMAIN,example.org,node']", "", false, false},
 		{"direct", "direct", "rules: []", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -389,7 +389,7 @@ func (s *syncer) engine() (*cloudsync.Engine, error) {
 	if ident != nil {
 		self.PubKey = ident.Public()
 	}
-	src := appSource{a: s.a, held: make(map[string]bool), ignored: make(map[string]bool)}
+	src := appSource{a: s.a, held: make(map[string]bool), ignored: make(map[string]bool), projected: make(map[string]projectedRefresh)}
 	src.syncCats = src.categories()
 	return &cloudsync.Engine{
 		Client: c, Dir: st.Sync.Dir, Keys: keys, Source: src,
@@ -397,7 +397,7 @@ func (s *syncer) engine() (*cloudsync.Engine, error) {
 		Mergeable: func(p string) bool {
 			return p == "settings" || p == "dns" || p == "tailscale" || strings.HasPrefix(p, itemPrefix)
 		},
-		Wanted: src.wanted, InspectItem: src.inspectItem,
+		Wanted: src.wanted, InspectItem: src.inspectItem, FilterItems: src.filterItems,
 		Self: self, Identity: ident, Label: syncLabel, OnKeys: s.keepKeys,
 	}, nil
 }
@@ -590,10 +590,24 @@ func (s *syncer) removed(by string) error {
 // appSource is the app's data, as sync sees it: settings, the DNS
 // override, Tailscale's settings, and each profile and extension.
 type appSource struct {
-	a        *App
-	held     map[string]bool // snapshot holds, shared with Wanted; not used for backups
-	ignored  map[string]bool // unsupported remote items survive local rechecks
-	syncCats map[string]bool // never enable a category absent from the snapshot
+	a         *App
+	held      map[string]bool             // snapshot holds, shared with Wanted; not used for backups
+	ignored   map[string]bool             // unsupported remote items survive local rechecks
+	syncCats  map[string]bool             // never enable a category absent from the snapshot
+	projected map[string]projectedRefresh // pins the original inactive download through Apply
+}
+
+type projectedRefresh struct {
+	hold profiles.SyncHold
+	base []byte
+}
+
+func (s appSource) applyItem(p *profiles.Profile, uid string, data []byte) error {
+	if s.projected == nil {
+		return s.a.profiles.UpsertItem(p, uid, data)
+	} // explicit backup restore
+	view := s.projected[uid]
+	return s.a.profiles.ApplySyncedItem(p, uid, data, &view.hold, view.hold.Refresh && bytes.Equal(data, view.base))
 }
 
 const (
@@ -641,9 +655,19 @@ func syncItemUID(uid string) bool {
 	return globalSyncItem(uid) || profiles.ValidSyncUID(uid)
 }
 
+func (s appSource) filterItems(m cloudsync.Manifest, hints map[string]cloudsync.IgnoredProfile) {
+	clear(s.ignored)
+	for path, hint := range hints {
+		r, ok := m.Entries[path]
+		if ok && !r.Deleted && hint.Hash != "" && hint.Hash == r.Hash && hint.Kind != "" && !knownItemType(hint.Kind) && strings.HasPrefix(path, itemPrefix) {
+			s.ignored[path], s.ignored[pathOrder] = true, true
+		}
+	}
+}
+
 // Item paths sort before profiles/order. A client unable to materialize a
 // future kind must not publish its own incomplete ordering either.
-func (s appSource) inspectItem(path string, local, remote []byte) bool {
+func (s appSource) inspectItem(path string, local, remote []byte) (bool, string) {
 	uid := strings.TrimPrefix(path, itemPrefix)
 	// A future kind need not use today's encoding for the content field.
 	var r struct {
@@ -653,24 +677,24 @@ func (s appSource) inspectItem(path string, local, remote []byte) bool {
 		} `json:"meta"`
 	}
 	if json.Unmarshal(remote, &r) != nil || r.Meta.UID != uid {
-		return false // malformed known items still fail normal validation
+		return false, "" // malformed known items still fail normal validation
 	}
 	if r.Meta.Type != "" && !knownItemType(r.Meta.Type) {
 		s.ignored[path], s.ignored[pathOrder] = true, true
-		return false
+		return false, r.Meta.Type
 	}
 	// profiles.Open stamps each built-in template at installation time.
 	// Adopt an otherwise byte-identical peer on first contact, including
 	// legacy vaults, without suppressing edits or changing backup metadata.
 	if !globalSyncItem(uid) || local == nil {
-		return false
+		return false, ""
 	}
 	var l, peer itemFile
 	if json.Unmarshal(local, &l) != nil || json.Unmarshal(remote, &peer) != nil || !peer.valid(uid) {
-		return false
+		return false, ""
 	}
 	l.Meta.Updated = peer.Meta.Updated
-	return bytes.Equal(canonical(l), remote)
+	return bytes.Equal(canonical(l), remote), ""
 }
 
 func canonical(v any) []byte {
@@ -758,20 +782,30 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 		var b profiles.Bundle
 		var err error
 		if s.held != nil {
-			var pending []string
-			b, pending, err = s.a.profiles.ExportForSync()
-			// A recheck before Apply must not enroll a previously held item
-			// that was released after planning. Each run gets a new engine.
-			if s.syncCats == nil {
-				clear(s.held)
+			var pending map[string]profiles.SyncHold
+			b, pending, err = s.a.profiles.SyncView()
+			if err != nil {
+				return nil, err
 			}
-			for _, uid := range pending {
-				s.held[itemPrefix+uid] = true
-				// Existing subscriptions retain their place. A background
-				// refresh must not freeze ordering for all other profiles.
-				if len(base[itemPrefix+uid]) == 0 {
-					s.held[pathOrder] = true
+			// Exclude only unpublished IDs from order. A previously synced,
+			// inactive download keeps receiving remote edits and tombstones
+			// through its last accepted bytes, never the pending body.
+			for uid, hold := range pending {
+				path := itemPrefix + uid
+				var prior itemFile
+				raw := base[path]
+				if !s.held[path] && s.projected != nil && hold.Refresh && len(raw) > 0 && json.Unmarshal(raw, &prior) == nil && prior.valid(uid) && prior.Meta.Type == profiles.TypeRemote && prior.Meta.URL == hold.Meta.URL {
+					if _, exists := s.projected[uid]; !exists {
+						s.projected[uid] = projectedRefresh{hold: hold, base: prior.Content}
+					}
+					if !prior.Meta.SameSyncProperties(hold.Meta) {
+						prior.Meta.Name, prior.Meta.Desc, prior.Meta.Option = hold.Meta.Name, hold.Meta.Desc, hold.Meta.Option
+						raw = canonical(prior)
+					}
+					out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0)}
+					continue
 				}
+				s.held[path] = true
 			}
 		} else {
 			b, err = s.a.profiles.Export()
@@ -785,12 +819,15 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 				s.held[itemPrefix+p.UID], s.held[pathOrder] = true, true
 			}
 			if s.held[itemPrefix+p.UID] {
-				if !s.held[pathOrder] {
+				if len(base[itemPrefix+p.UID]) > 0 {
 					order = append(order, p.UID)
 				}
 				continue
 			}
 			order = append(order, p.UID)
+			if _, projected := out[itemPrefix+p.UID]; projected {
+				continue
+			}
 			path, content := itemPrefix+p.UID, b.Contents[p.UID]
 			// Export tolerates a missing file. Never publish that as an edit
 			// or let an incomplete backup displace a good one.
@@ -813,7 +850,8 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 			out[path] = item
 		}
 		if !s.held[pathOrder] {
-			out[pathOrder] = cloudsync.Item{Data: canonical(order), Modified: mtime}
+			out[pathOrder] = cloudsync.Item{Data: canonical(order), Modified: mtime,
+				Bootstrap: slices.Equal(order, []string{profiles.GlobalMerge, profiles.GlobalScript, profiles.GlobalRules})}
 		}
 	}
 	if cats["stats"] {
@@ -971,7 +1009,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 				// Selections and the previous version stay the device's.
 				it.Meta.Selected, it.Meta.Prev = local.Selected, local.Prev
 			}
-			errs = append(errs, s.a.profiles.UpsertItem(&it.Meta, uid, it.Content))
+			errs = append(errs, s.applyItem(&it.Meta, uid, it.Content))
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -1002,7 +1040,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 	}
 	for _, d := range duplicates {
 		// Another item in this batch may itself have replaced the loser.
-		if s.held[itemPrefix+d.UID] {
+		if _, pending := s.projected[d.UID]; pending || s.held[itemPrefix+d.UID] {
 			continue // never deduplicate away a local, unconfirmed edit
 		}
 		if current, err := s.a.profiles.Get(d.UID); err != nil || current.URL != d.URL || current.Updated != d.Updated {
@@ -1013,7 +1051,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 		}
 	}
 	for _, uid := range remove {
-		if err := s.a.profiles.UpsertItem(nil, uid, nil); err != nil {
+		if err := s.applyItem(nil, uid, nil); err != nil {
 			return err
 		}
 	}

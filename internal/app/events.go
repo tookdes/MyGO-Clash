@@ -5,6 +5,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
@@ -34,7 +35,17 @@ type AppState struct {
 	Lightweight  bool   `json:"lightweight"`
 	// ConfigError is why the last configuration did not apply.
 	ConfigError string    `json:"configError,omitempty"`
+	ApplyPaused bool      `json:"applyPaused,omitempty"`
 	AppliedAt   time.Time `json:"appliedAt,omitzero"`
+}
+
+// Keep the recovery action discoverable even if a listener later clears
+// its own error. Format on read so the status follows language changes.
+func (s AppState) configProblem() string {
+	if !s.ApplyPaused {
+		return s.ConfigError
+	}
+	return locales.ProfilesRetry() + ": " + locales.SyncPaused() + " · " + locales.HotkeyReactivateProfile() + ". " + s.ConfigError
 }
 
 // ServiceState describes the privileged service.

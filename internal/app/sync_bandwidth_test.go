@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,9 +23,11 @@ import (
 )
 
 type testDAV struct {
-	requests atomic.Int64
-	puts     atomic.Int64
-	limit    atomic.Int32
+	objectGets      atomic.Int64
+	conditionalGets atomic.Int64
+	requests        atomic.Int64
+	puts            atomic.Int64
+	limit           atomic.Int32
 }
 
 func newSyncTestApp(t *testing.T) (*App, *testDAV) {
@@ -33,6 +36,12 @@ func newSyncTestApp(t *testing.T) (*App, *testDAV) {
 	fs := &xwebdav.Handler{FileSystem: xwebdav.NewMemFS(), LockSystem: xwebdav.NewMemLS()}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dav.requests.Add(1)
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/objects/") {
+			dav.objectGets.Add(1)
+		}
+		if r.Method == http.MethodGet && r.Header.Get("If-None-Match") != "" {
+			dav.conditionalGets.Add(1)
+		}
 		if code := dav.limit.Load(); code != 0 {
 			w.WriteHeader(int(code))
 			return

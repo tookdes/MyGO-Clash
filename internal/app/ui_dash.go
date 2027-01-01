@@ -379,8 +379,8 @@ func (m *mainUI) homeView() {
 		scroll := ui.ScrollView().Key("home").TrackScroll(m.keepScroll("home")).Style(style.Grow(1), style.Gap(12), style.Padding(0, 22, 22))
 		scrollSize := scroll.Size()
 		scroll.Children(func() {
-			ui.Show(func() bool { return m.stateRead().ConfigError != "" }, func() {
-				m.banner("danger", func() string { return locales.HomeConfigError() + " " + m.stateRead().ConfigError }, func() {
+			ui.Show(func() bool { return m.stateRead().configProblem() != "" }, func() {
+				m.banner("danger", func() string { return locales.HomeConfigError() + " " + m.stateRead().configProblem() }, func() {
 					ui.Show(h.retryingSig.Get, func() {
 						ui.Spinner()
 					}, func() {

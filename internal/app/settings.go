@@ -91,12 +91,23 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		}
 	}
 	if cur.Tun.Enabled && !old.Tun.Enabled && (a.core == nil || !a.core.State().Privileged) {
+		revision := a.settings.TunRevision()
 		svc := a.serviceForTun(ctx)
 		if !svc.Usable() {
+			message, action := tr(a, "tunNeedsService"), "install-tun"
+			if svc.Installed && svc.Outdated {
+				message, action = tr(a, "serviceOutdated"), "repair-service"
+			}
+			a.notify(Notice{Level: "warning", Message: message, Action: action, Page: "settings/network"})
+			if waitRestart {
+				// Only switchTakeover can undo its staged request: its original
+				// revision predates even a second edit queued before this probe.
+				return errors.New(message)
+			}
 			// Revert just this request. A Wi-Fi rule or settings patch may also
 			// have changed the proxy, mode or WebRTC guard: apply those below.
-			_, _, revertErr := a.settings.Update(func(s *config.Settings) {
-				if a.tunEpoch.Load() == epoch {
+			_, _, _, revertErr := a.settings.UpdateTakeover(func(s *config.Settings, rev config.RouteRevision) {
+				if a.tunEpoch.Load() == epoch && rev.Tun == revision && s.CoreMode == cur.CoreMode && s.Clash.IPv6 == cur.Clash.IPv6 && reflect.DeepEqual(s.Tun, cur.Tun) {
 					s.Tun.Enabled = false
 				}
 			})
@@ -112,12 +123,7 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 				a.tray.expect(reverted)
 				go a.tray.rebuild()
 			}
-			log.Printf("switch: TUN off again: the service is not usable")
-			message, action := tr(a, "tunNeedsService"), "install-tun"
-			if svc.Installed && svc.Outdated {
-				message, action = tr(a, "serviceOutdated"), "repair-service"
-			}
-			a.notify(Notice{Level: "warning", Message: message, Action: action, Page: "settings/network"})
+			log.Printf("switch: TUN request failed: the service is not usable")
 			errs = append(errs, errors.New(message))
 		} else {
 			needRestart = true // move the core to the service
@@ -237,7 +243,7 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		// The core's node forwards the port of word between devices.
 		if cur.Tailscale.Mode == "embedded" && changed(func(s config.Settings) any { return autoSync(s.Sync) && s.Sync.Tailnet }) && !needRestart {
 			go func() {
-				if err := a.applyConfig(context.Background()); err != nil {
+				if err := a.applyTo(a.ctx, nil, false); err != nil {
 					log.Printf("apply the configuration for sync: %v", err)
 				}
 			}()

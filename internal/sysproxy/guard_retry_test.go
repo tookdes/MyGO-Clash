@@ -9,6 +9,33 @@ import (
 	"time"
 )
 
+func TestWakeQueuedDuringGuardWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := new(Guard)
+		defer g.Stop()
+		want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
+		started, release := make(chan struct{}), make(chan struct{})
+		writes := 0
+		g.watchWith(want, time.Hour, func() (Proxy, error) { return Proxy{}, nil }, func(Proxy) error {
+			writes++
+			if writes == 1 {
+				close(started)
+				<-release
+			}
+			return nil
+		}, nil)
+		g.CheckOnWake()
+		<-started
+		g.CheckOnWake()
+		close(release)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if writes != 2 {
+			t.Fatal("wake lost behind a native write", writes)
+		}
+	})
+}
+
 func TestGuardWakeWithoutTunOrNotification(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := new(Guard)

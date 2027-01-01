@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -104,6 +105,7 @@ func validateSource(cfg *yamlx.Map) error {
 type groupMembers struct {
 	members  map[[2]string]bool
 	hadRules bool
+	stored   bool // legacy inputs can predate strict candidate admission
 }
 
 // Snapshot before merge/script can change the source lists in place. A
@@ -120,7 +122,7 @@ func sourceMembers(cfg *yamlx.Map) *groupMembers {
 			}
 		}
 	}
-	return &groupMembers{members: members, hadRules: cfg.Has("rules")}
+	return &groupMembers{members: members, hadRules: len(cfg.Slice("rules")) > 0}
 }
 
 func validateRefresh(cfg *yamlx.Map) error {
@@ -142,6 +144,7 @@ func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.L
 	}
 	dialers := dependencies{}
 	exits := map[string]bool{}
+	var pool []string
 	for _, raw := range cfg.Slice("proxies") {
 		p := raw.(*yamlx.Map) // checked by subscriptionNodes
 		name := nodeName(p.Value("name"))
@@ -153,6 +156,7 @@ func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.L
 		names[name] = true
 		kinds[name] = adapterKind(field(p, "type"))
 		exits[name] = !policyAdapter(p)
+		pool = append(pool, name)
 		for _, key := range p.Keys() {
 			if strings.EqualFold(structure.DefaultKeyReplacer.Replace(key), "dialer-proxy") && p.String(key) != "" {
 				dialers[name] = []string{p.String(key)}
@@ -203,6 +207,13 @@ func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.L
 		guard, ok := newGroupGuard(opt, uses)
 		if !ok {
 			return bad
+		}
+		if uses != 0 {
+			used := opt.Use
+			if opt.IncludeAll || opt.IncludeAllProviders {
+				used = providers.Keys()
+			}
+			guard.uncertain = !knownProviderExits(providers, used)
 		}
 		if opt.Type == "select" {
 			var selector outboundgroup.SelectorOption
@@ -266,8 +277,15 @@ func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.L
 		}
 	}
 	order, ok := groups.order(names)
-	if !ok || cleaned && !safeCleanup(order, groups, guards, kinds, exits) {
+	if !ok {
 		return bad
+	}
+	if cleaned {
+		// Match mihomo's AllProxies, not group declaration or map order.
+		slices.Sort(pool)
+		if !safeCleanup(order, groups, guards, kinds, exits, pool) {
+			return bad
+		}
 	}
 	// The synthetic GLOBAL is constructed after groups, before rules.
 	names["GLOBAL"] = true

@@ -36,6 +36,9 @@ type diskIndex struct {
 	// Do not export a local subscription candidate before a running core
 	// accepts it. An inactive refresh can remain held across restarts.
 	Unconfirmed map[string][32]byte `json:"unconfirmed,omitempty"`
+	// Only a downloaded candidate may yield to a remote edit while idle.
+	// A manual body edit or rollback is not a disposable refresh.
+	Refreshed map[string]bool `json:"refreshed,omitempty"`
 }
 
 type retryState struct {
@@ -59,6 +62,9 @@ type Manager struct {
 	// change of what an item holds, which matters to the runtime when the
 	// item belongs to the current profile.
 	OnChange func(uid string, content bool)
+	// OnEdit replaces OnChange for manual content edits. Scheduled updates,
+	// automatic rollbacks and sync pulls must not reset core retry budgets.
+	OnEdit func(uid string)
 	// OnSyncChange runs synchronously outside mu for local item or order
 	// changes. Current profile and selector choices are device-local.
 	OnSyncChange func()
@@ -138,6 +144,9 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 		if err := m.restoreJournal(j); err != nil {
 			return nil, fmt.Errorf("restore interrupted profile transaction: %w", err)
 		}
+	}
+	if err == nil { // authenticated index; never erase recovery data after index loss
+		m.discardOrphanUndos()
 	}
 	changed := false
 	if i := m.find(m.index.Current); m.index.Current != "" && (i < 0 || !m.index.Items[i].IsProfile()) {
@@ -230,7 +239,7 @@ func (m *Manager) Rollback(uid string) (Profile, error) {
 	p, changed, err := m.rollbackLocked(uid, nil)
 	m.mu.Unlock()
 	if err == nil {
-		m.changed(uid, true)
+		m.edited(uid)
 		m.syncChanged(nil, changed)
 	}
 	return p, err
@@ -304,6 +313,14 @@ func (m *Manager) rollbackLocked(uid string, expected *pendingUpdate) (Profile, 
 func (m *Manager) syncChanged(err error, changed bool) {
 	if err == nil && changed && m.OnSyncChange != nil {
 		m.OnSyncChange()
+	}
+}
+
+func (m *Manager) edited(uid string) {
+	if m.OnEdit != nil {
+		go m.OnEdit(uid)
+	} else {
+		m.changed(uid, true)
 	}
 }
 
@@ -635,6 +652,10 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 	}
 	if bodyChanged {
 		next.hold(uid, f.Content)
+		if next.Refreshed == nil {
+			next.Refreshed = make(map[string]bool)
+		}
+		next.Refreshed[uid] = true
 	}
 	var writes []itemWrite
 	if readErr == nil && len(old) > 0 && bodyChanged {
@@ -850,7 +871,7 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 	if err != nil {
 		return err
 	}
-	m.changed(uid, true)
+	m.edited(uid)
 	m.syncChanged(err, readErr != nil || !bytes.Equal(old, content))
 	return err
 }
@@ -934,15 +955,19 @@ func globalItem(uid string) bool {
 }
 
 func (m *Manager) deleteItem(uid string, local bool) error {
-	return m.removeItem(uid, local, true)
+	return m.removeItem(uid, local, true, nil)
 }
 
 // Sync tombstones address one document at a time, unlike profile deletion.
-func (m *Manager) removeItem(uid string, local, cascade bool) error {
+func (m *Manager) removeItem(uid string, local, cascade bool, expected *SyncHold) error {
 	if globalItem(uid) {
 		return errors.New("the global extensions cannot be deleted")
 	}
 	m.mu.Lock()
+	if err := m.checkSyncHoldLocked(uid, expected); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	i := m.find(uid)
 	if i < 0 {
 		m.mu.Unlock()
@@ -996,7 +1021,9 @@ func (m *Manager) removeItem(uid string, local, cascade bool) error {
 		m.removeFilesLocked(g)
 	}
 	m.mu.Unlock()
-	if affectsCurrent {
+	if affectsCurrent && local {
+		m.edited("")
+	} else if affectsCurrent {
 		m.changed("", true) // the deleted UID no longer resolves in the runtime
 	} else {
 		m.changed(uid, !cascade)
@@ -1142,20 +1169,58 @@ func (idx *diskIndex) hold(uid string, data []byte) {
 		idx.Unconfirmed = make(map[string][32]byte)
 	}
 	idx.Unconfirmed[uid] = sha256.Sum256(data)
+	delete(idx.Refreshed, uid)
 }
 
 // ExportForSync captures the hold set with the snapshot. Filtering only
 // the local files without excluding their paths would publish deletions.
 func (m *Manager) ExportForSync() (Bundle, []string, error) {
+	b, holds, err := m.SyncView()
+	var held []string
+	for uid := range holds {
+		held = append(held, uid)
+	}
+	return b, held, err
+}
+
+// SyncHold lets the writer verify that an inactive, unpublished download
+// still represents the exact local state seen when it planned the pull.
+type SyncHold struct {
+	Meta    Profile
+	Hash    [32]byte
+	Refresh bool
+}
+
+func (m *Manager) SyncView() (Bundle, map[string]SyncHold, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b, err := m.exportLocked()
-	var held []string
-	for uid := range m.index.Unconfirmed {
-		held = append(held, uid)
-		delete(b.Contents, uid)
+	if err != nil {
+		return Bundle{}, nil, err
 	}
-	return b, held, err
+	held := make(map[string]SyncHold, len(m.index.Unconfirmed))
+	for _, p := range b.Index.Items {
+		if hash, ok := m.index.Unconfirmed[p.UID]; ok {
+			held[p.UID] = SyncHold{Meta: p, Hash: hash, Refresh: m.index.Refreshed[p.UID] && p.UID != m.index.Current && sha256.Sum256(b.Contents[p.UID]) == hash}
+			delete(b.Contents, p.UID)
+		}
+	}
+	return b, held, nil
+}
+
+func (m *Manager) checkSyncHoldLocked(uid string, expected *SyncHold) error {
+	if expected == nil {
+		return nil
+	}
+	hash, held := m.index.Unconfirmed[uid]
+	if !expected.Refresh && !held {
+		return nil
+	}
+	i := m.find(uid)
+	if !expected.Refresh || !held || !m.index.Refreshed[uid] || m.index.Current == uid || hash != expected.Hash || i < 0 || !expected.Meta.SameSyncProperties(m.index.Items[i]) {
+		return errors.New("subscription changed during sync; retry sync")
+	}
+	return nil
 }
 
 func (m *Manager) exportLocked() (Bundle, error) {
@@ -1253,14 +1318,38 @@ func (m *Manager) Import(b Bundle) error {
 // UpsertItem adds or replaces one item with its content, as sync does.
 // A nil profile deletes just this item; tombstones may be replayed.
 func (m *Manager) UpsertItem(p *Profile, uid string, content []byte) error {
+	return m.ApplySyncedItem(p, uid, content, nil, false)
+}
+
+// ApplySyncedItem rechecks a held item under the publication lock. A remote
+// metadata-only change can update editable fields without losing the newer
+// local download or treating that download as already confirmed.
+func (m *Manager) ApplySyncedItem(p *Profile, uid string, content []byte, expected *SyncHold, metadataOnly bool) error {
 	if !validUID(uid) || (p != nil && p.UID != uid) {
 		return fmt.Errorf("invalid item %q", uid)
 	}
 	if p == nil {
-		return m.removeItem(uid, false, false)
+		return m.removeItem(uid, false, false, expected)
 	}
 	m.mu.Lock()
+	if err := m.checkSyncHoldLocked(uid, expected); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	next := m.draft()
+	if expected != nil && expected.Refresh {
+		if metadataOnly && p.Type == TypeRemote && p.URL == expected.Meta.URL {
+			it := &next.Items[m.find(uid)]
+			it.Name, it.Desc, it.Option = p.Name, p.Desc, p.Option
+			err := m.commitLocked(next)
+			m.mu.Unlock()
+			if err == nil {
+				m.changed(uid, false)
+			}
+			return err
+		}
+		delete(next.Unconfirmed, uid)
+	}
 	incoming := *p
 	incoming.Home, incoming.Prev = safeHome(p.Home), nil
 	if i := m.find(uid); i >= 0 {

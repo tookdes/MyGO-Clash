@@ -29,15 +29,19 @@ func TestBootstrapOnlyIgnoresGlobalTimestamp(t *testing.T) {
 	g := itemFile{Meta: profiles.Profile{UID: profiles.GlobalRules, Type: profiles.TypeRules, Updated: 10}, Content: []byte("rules")}
 	local := canonical(g)
 	g.Meta.Updated++
-	if !s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g)) {
+	equivalent := func() bool {
+		same, _ := s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g))
+		return same
+	}
+	if !equivalent() {
 		t.Fatal("identical template treated as a conflict")
 	}
 	g.Meta.Name = "edited"
-	if s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g)) {
+	if equivalent() {
 		t.Fatal("different metadata silently accepted")
 	}
 	g.Meta.Name, g.Content = "", []byte("edited")
-	if s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g)) {
+	if equivalent() {
 		t.Fatal("different rules silently accepted")
 	}
 }
@@ -54,7 +58,7 @@ func (s futureSyncSource) Snapshot(context.Context) (map[string]cloudsync.Item, 
 func TestUnknownSyncEntriesSurviveRestartAndKnownEdits(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "new", true: "legacy-base"}[legacy], func(t *testing.T) {
-			a, _ := newSyncTestApp(t)
+			a, dav := newSyncTestApp(t)
 			peer, err := a.syncer.engine()
 			if err != nil {
 				t.Fatal(err)
@@ -83,6 +87,7 @@ func TestUnknownSyncEntriesSurviveRestartAndKnownEdits(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			var gets int64
 			for i := range 3 {
 				a.syncer = newSyncer(a)
 				if i == 1 {
@@ -95,6 +100,12 @@ func TestUnknownSyncEntriesSurviveRestartAndKnownEdits(t *testing.T) {
 				if err != nil || len(r.Conflicts) != 0 || i == 1 && !slices.Contains(r.Pushed, itemPrefix+"known") {
 					t.Fatalf("sync %d: %+v, %v", i, r, err)
 				}
+				if i == 0 {
+					gets = dav.objectGets.Load()
+				}
+				if dav.objectGets.Load() != gets || a.syncer.state.IgnoredProfiles[future].Hash != original.Entries[future].Hash {
+					t.Fatalf("unsupported item fetched again after restart: %d -> %d", gets, dav.objectGets.Load())
+				}
 				m, err := peer.Manifest(t.Context())
 				if err != nil {
 					t.Fatal(err)
@@ -105,6 +116,21 @@ func TestUnknownSyncEntriesSurviveRestartAndKnownEdits(t *testing.T) {
 						t.Fatalf("sync %d claimed or changed %q: %+v", i, p, r)
 					}
 				}
+			}
+			conditional := dav.conditionalGets.Load()
+			if _, err := a.syncer.run(t.Context()); err != nil || dav.objectGets.Load() != gets || dav.conditionalGets.Load() == conditional {
+				t.Fatal("ignored entry prevents idle sync", err)
+			}
+			delete(files, pathOrder)
+			files[future] = cloudsync.Item{Data: canonical(itemFile{Meta: profiles.Profile{UID: "future", Type: profiles.TypeLocal, Name: "supported now"}, Content: []byte("proxies: []")})}
+			if _, err := peer.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.syncer.run(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := a.profiles.Get("future"); err != nil || got.Name != "supported now" || len(a.syncer.state.IgnoredProfiles) != 0 {
+				t.Fatal("changed hash kept stale unsupported marker", err)
 			}
 		})
 	}

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -1339,6 +1340,13 @@ func (s *Store) RequestSystemProxy(on bool) (old, cur Settings, err error) {
 	return old, cur, err
 }
 
+// TunRevision fences the result of a slow, out-of-lock service probe.
+func (s *Store) TunRevision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.routes.Tun
+}
+
 func (s *Store) NoteTunRetry() {
 	s.mu.Lock()
 	s.routes.Tun++
@@ -1357,10 +1365,10 @@ func (s *Store) updateLocked(fn func(*Settings) error) (old, cur Settings, err e
 	if err := s.save(next); err != nil {
 		return old, old, err
 	}
-	if old.Tun.Enabled != next.Tun.Enabled || old.CoreMode != next.CoreMode {
+	if !reflect.DeepEqual(old.Tun, next.Tun) || old.CoreMode != next.CoreMode || old.Clash.IPv6 != next.Clash.IPv6 {
 		s.routes.Tun++
 	}
-	if old.SystemProxy.Enabled != next.SystemProxy.Enabled {
+	if old.SystemProxy != next.SystemProxy || old.Clash.MixedPort != next.Clash.MixedPort {
 		s.routes.Proxy++
 	}
 	s.cur = next

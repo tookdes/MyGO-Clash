@@ -2,6 +2,14 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.11
+
+- 系统代理守卫在写入期间也会记住唤醒请求。切换接管方式时，旧请求不再覆盖后来修改的代理地址、绕过列表、端口或 TUN 参数。/ Queue wake checks even during system proxy writes. A pending handoff no longer overrides newer proxy addresses, bypass lists, ports or TUN settings.
+- 后台刷新、同步和监听修复共用全量重载上限。暂停后保留重试提示，低频核对迟到的回执或端口释放，不影响代理守卫。/ Share the full reload limit across refresh, sync and listener recovery. Keep the retry prompt visible while paused and check for late commits or released ports at long intervals without stopping the proxy guard.
+- 修复自动分组在清理失效引用时被误拒的问题。各模式使用相同的订阅准入规则，切回规则模式时避免静默直连。远程订阅不能替换本机的局域网认证设置。/ Accept valid automatic groups when removing stale references. Validate feeds consistently across modes and prevent silent direct fallback on return to rule mode. Remote feeds can no longer replace local LAN authentication.
+- WebDAV 同步不再因未启用的新订阅冻结整个排序。已同步的备用订阅可接收远端改名和删除，未确认的下载内容仍留在本机。减少重复下载未知类型和部分同步失败后的伪冲突。/ Keep profile ordering in sync while new feeds await activation. Previously synced inactive feeds can receive renames and deletions without uploading pending downloads. Avoid repeated downloads of unknown types and false conflicts after partial sync failures.
+- 修复通配地址的 DNS 自检，区分收发失败和端口占用，DNS 与控制器重绑分别退避。已安装特权服务的用户请在网络设置中手动更新至 Revision 12。/ Fix DNS wildcard checks and distinguish failed round trips from port conflicts. Back off DNS and controller rebinds independently. If the privileged helper is installed, update it manually to revision 12 in Network settings.
+
 ## 1.2.5-test.10
 
 - 仅使用系统代理时，唤醒会主动复查代理。外部反复关闭、替换代理或启用 PAC 时，守卫持续恢复并保留原始设置；在应用内关闭后不再接管。/ Recheck the guarded system proxy on wake, even without TUN. Keep restoring it after external changes or PAC takeovers without losing the original settings. Turning it off in the app stops the guard.

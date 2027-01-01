@@ -44,6 +44,8 @@ type applyRecovery struct {
 	bindID      string // private availability check for an explicitly rejected apply
 	conflicts   int    // full attempts rejected for bind conflicts
 	failures    int    // all failed full attempts, never lightweight checks
+	sawBusy     bool   // while paused, require a real busy -> free transition
+	receiptOnly bool   // a late acknowledgement must never authorize a new POST
 	timer       *time.Timer
 }
 
@@ -185,7 +187,84 @@ func (a *App) retireApplyRetry(p *applyRecovery) {
 	}
 }
 
+// Called with applyMu held. Clearing the pointer also fences callbacks
+// which have already left the timer and are waiting for an IPC response.
+func (a *App) clearApplyPause() {
+	if a.applyPaused == nil {
+		return
+	}
+	if p := a.pausedProbe; p != nil && p.timer != nil {
+		p.timer.Stop()
+	}
+	a.applyPaused, a.pausedProbe = nil, nil
+	a.updateState(func(s *AppState) { s.ApplyPaused = false })
+}
+
+const pausedProbeInterval = 15 * time.Minute
+
+func (a *App) armPausedProbe(p *applyRecovery) {
+	a.pausedProbe = p
+	p.timer = time.AfterFunc(pausedProbeInterval, func() { a.probePausedApply(p) })
+}
+
+// A green health endpoint is not evidence that a failed apply recovered.
+// Only resume on a verified late receipt (read-only) or a port observed
+// occupied *and then* released. Carry the spent budget across that attempt.
+func (a *App) probePausedApply(p *applyRecovery) {
+	current := func() bool {
+		return a.pausedProbe == p && a.applyPaused == p.client && !a.stopping() && a.core.Control() == p.client && p.epoch == a.tunEpoch.Load()
+	}
+	a.applyMu.Lock()
+	live := current()
+	a.applyMu.Unlock()
+	if !live {
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
+	defer cancel()
+	var checked, free, receipt bool
+	switch {
+	case p.bindID != "":
+		ok, err := p.client.BindAvailable(ctx, p.bindID)
+		checked, free = err == nil, ok
+	case p.busyPort != 0:
+		free = mixedPortAvailable(ctx, p.busyPort)
+		checked = ctx.Err() == nil && a.settings.Get().Clash.MixedPort == p.busyPort
+	case p.id != "":
+		h, err := p.client.ApplyStatus(ctx, p.id)
+		state := a.core.State()
+		receipt = err == nil && h.PID > 0 && h.PID == state.PID && h.StartedAt.Equal(state.StartedAt) && h.Stage == "" && h.Receipt != nil && h.Receipt.ID == p.id
+	}
+	a.applyMu.Lock()
+	if !current() {
+		a.applyMu.Unlock()
+		return
+	}
+	if checked && !free {
+		p.sawBusy = true
+	}
+	if !receipt && !(checked && free && p.sawBusy) {
+		a.armPausedProbe(p)
+		a.applyMu.Unlock()
+		return
+	}
+	p.receiptOnly = receipt
+	a.pausedProbe, a.applyRetry = nil, p
+	a.applyMu.Unlock()
+	applyCtx, stop := context.WithTimeout(a.ctx, 3*time.Minute)
+	defer stop()
+	if err := a.runApply(applyCtx, nil, false, nil, 0, p); err != nil && !errors.Is(err, context.Canceled) && !a.rollbackRejectedApply(err) {
+		log.Printf("core: recovering paused configuration: %v", err)
+	}
+}
+
 func (a *App) scheduleApplyRecovery(p *applyRecovery) {
+	if a.applyPaused == p.client && p.client != nil {
+		return
+	}
+	if a.applyRetry != nil && a.applyRetry != p {
+		return
+	}
 	if a.stopping() || a.core.Control() != p.client || p.epoch != a.tunEpoch.Load() {
 		a.retireApplyRetry(p)
 		return
@@ -193,6 +272,10 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	if p.conflicts >= 5 || p.failures >= maxApplyFailures {
 		a.retireApplyRetry(p)
 		a.applyPaused = p.client
+		a.updateState(func(s *AppState) { s.ApplyPaused = true })
+		if p.bindID != "" || p.busyPort != 0 || p.id != "" {
+			a.armPausedProbe(p)
+		}
 		log.Printf("core: automatic configuration retries paused after %d failures (%d conflicts); reload or edit to retry", p.failures, p.conflicts)
 		a.notify(Notice{Level: "warning", Message: tr(a, "applyFailed"), Detail: locales.HotkeyReactivateProfile(), Page: "profiles"})
 		return
@@ -258,6 +341,12 @@ func (a *App) sendApply(ctx context.Context, req coreapi.ApplyRequest, p *applyR
 		if res != nil {
 			return *res, nil
 		}
+	}
+	if p.receiptOnly {
+		// No point in regenerating the current profile every fifteen
+		// minutes for a receipt that can no longer satisfy this intent.
+		p.id = ""
+		return coreapi.ApplyResponse{}, errors.New("late core receipt no longer matches the pending configuration")
 	}
 	p.id = ""
 	req.ID = rand.Text()

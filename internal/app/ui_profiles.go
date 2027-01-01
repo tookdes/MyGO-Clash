@@ -310,8 +310,8 @@ func (m *mainUI) profilesView() {
 	})
 
 	ui.ScrollView().Key("profiles").TrackScroll(m.keepScroll("profiles")).Style(style.Grow(1), style.Gap(14), style.Padding(4, 22, 22)).Children(func() {
-		ui.Show(func() bool { return m.stateRead().ConfigError != "" }, func() {
-			m.banner("danger", func() string { return m.stateRead().ConfigError }, nil)
+		ui.Show(func() bool { return m.stateRead().configProblem() != "" }, func() {
+			m.banner("danger", func() string { return m.stateRead().configProblem() }, nil)
 		})
 		// Importing: a URL, a file, a new profile, or Sub-Store.
 		ui.Row().Style(style.Padding(10), style.Gap(8), style.Radius(tileRadius), style.Background(m.cCard), style.Align(style.Center)).Children(func() {

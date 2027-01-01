@@ -42,6 +42,12 @@ func TestBoundFullApplyRecovery(t *testing.T) {
 				if p == nil || p.failures != i {
 					t.Fatalf("lost retry budget at %d", i)
 				}
+				if err := a.applyTo(t.Context(), nil, false); err != nil || a.applyRetry != p || attempts.Load() != int32(i) {
+					t.Fatal("automatic refresh displaced pending timer", err)
+				}
+				if err := a.applyConfig(from(t.Context(), "sync")); err != nil || a.applyRetry != p || attempts.Load() != int32(i) {
+					t.Fatal("sync spent pending budget", err)
+				}
 				if err := a.runApply(t.Context(), nil, false, nil, 0, p); err == nil {
 					t.Fatal("accepted a failed apply")
 				}
@@ -52,7 +58,20 @@ func TestBoundFullApplyRecovery(t *testing.T) {
 			if err := a.runApply(t.Context(), nil, true, nil, 0, nil); err != nil || a.applyPaused != a.core.Control() || attempts.Load() != maxApplyFailures {
 				t.Fatal("background routes reset the full-retry budget", err)
 			}
-			if err := a.applyConfig(t.Context()); err != nil || !a.snapshot().Ready || attempts.Load() != maxApplyFailures+1 || a.applyPaused != nil {
+			if !a.snapshot().ApplyPaused || a.snapshot().configProblem() == a.snapshot().ConfigError {
+				t.Fatal("pause missing from persistent error")
+			}
+			for range 10 {
+				_ = a.applyTo(t.Context(), nil, false)
+				_ = a.applyConfig(from(t.Context(), "sync"))
+				a.applyMu.Lock()
+				a.scheduleApplyRecovery(&applyRecovery{client: a.core.Control(), epoch: a.tunEpoch.Load()})
+				a.applyMu.Unlock()
+			}
+			if a.applyRetry != nil || attempts.Load() != maxApplyFailures {
+				t.Fatal("automatic source restarted the circuit")
+			}
+			if err := a.applyConfig(t.Context()); err != nil || !a.snapshot().Ready || attempts.Load() != maxApplyFailures+1 || a.applyPaused != nil || a.snapshot().ApplyPaused {
 				t.Fatal("manual retry could not recover", err)
 			}
 		})
@@ -115,4 +134,16 @@ func TestTakeoverRevisionsAtStoreCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(1, 3)
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.PAC = !s.SystemProxy.PAC; s.Tun.MTU = 1440 }); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 4)
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.Clash.MixedPort++; s.Tun.RouteExcludeAddress = []string{"192.0.2.0/24"} }); err != nil {
+		t.Fatal(err)
+	}
+	check(3, 5)
+	if _, _, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Bypass = "example.org"; s.Clash.IPv6 = !s.Clash.IPv6 }); err != nil {
+		t.Fatal(err)
+	}
+	check(4, 6)
 }

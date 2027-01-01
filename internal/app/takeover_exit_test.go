@@ -88,6 +88,42 @@ func TestExclusiveHandoffFailure(t *testing.T) {
 	}
 }
 
+func TestExclusiveHandoffStaleServiceProbe(t *testing.T) {
+	if !serviceSupported() {
+		t.Skip("requires a service-capable platform")
+	}
+	for _, cycle := range []bool{false, true} {
+		a, _ := wakeApp(t)
+		if _, _, err := a.settings.Update(func(s *config.Settings) { s.Tun.Enabled = false; s.SystemProxy.Enabled = true; s.Tun.MTU = 1420 }); err != nil {
+			t.Fatal(err)
+		}
+		a.setSysProxy = func(sysproxy.Proxy) error { return nil }
+		if err := a.core.Start(a.ctx, a.coreLauncher("sidecar")); err != nil {
+			t.Fatal(err)
+		}
+		a.updateState(func(s *AppState) { s.Service = ServiceState{} })
+		called := false
+		a.probeService = func(context.Context, string) (service.Status, error) {
+			called = true
+			// New intent is already durable, its settingsChanged callback has
+			// not yet run. The earlier probe must not undo it, even after ABA.
+			if _, _, err := a.settings.Update(func(s *config.Settings) { s.Tun.MTU = 1430 }); err != nil {
+				t.Fatal(err)
+			}
+			if cycle {
+				if _, _, err := a.settings.Update(func(s *config.Settings) { s.Tun.MTU = 1420 }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return service.Status{}, errors.New("service offline")
+		}
+		_, err := a.switchTakeover(a.ctx, true)
+		if st := a.settings.Get(); !called || err == nil || !st.Tun.Enabled || !st.SystemProxy.Enabled || !a.snapshot().SystemProxy {
+			t.Fatalf("stale probe overwrote the newer route: called=%t cycle=%t tun=%t proxy=%t err=%v", called, cycle, st.Tun.Enabled, st.SystemProxy.Enabled, err)
+		}
+	}
+}
+
 func TestExclusiveHandoffKeepsOrdinaryTunRetry(t *testing.T) {
 	a, l := wakeApp(t)
 	l.failTun.Store(true)

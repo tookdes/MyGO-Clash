@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 )
@@ -35,6 +37,34 @@ func (m *Manager) itemFile(uid string, prev bool) (path, label string) {
 
 func (m *Manager) undoPath(i int) string {
 	return filepath.Join(m.dir, fmt.Sprintf(".mygo-undo-%d", i))
+}
+
+// A crash before the marker or after commit can leave side files behind.
+// Only the store's exact decimal names and sealed, regular files qualify.
+// Never clean up until index authentication and any recovery succeeded.
+func (m *Manager) discardOrphanUndos() {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		n, ok := strings.CutPrefix(entry.Name(), ".mygo-undo-")
+		i, err := strconv.Atoi(n)
+		if !ok || err != nil || i < 0 || n != strconv.Itoa(i) || !entry.Type().IsRegular() {
+			continue
+		}
+		p := m.undoPath(i)
+		file, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		var header [64]byte
+		count, _ := file.Read(header[:])
+		_ = file.Close()
+		if secure.IsSealed(header[:count]) {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 func (m *Manager) discardJournal(j *fileJournal) {

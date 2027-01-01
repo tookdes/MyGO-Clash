@@ -215,6 +215,9 @@ func (h *host) recordRepair(res *coreapi.ApplyResponse) {
 var errMixedBind = errors.New("mixed bind address does not support the required 127.0.0.1 listener")
 
 func preflightStatus(err error) int {
+	if errors.Is(err, errDNSProbe) {
+		return http.StatusServiceUnavailable
+	}
 	if errors.Is(err, errMixedBind) || errors.Is(err, errDNSBind) {
 		return http.StatusUnprocessableEntity
 	}
@@ -298,10 +301,11 @@ type dnsListeners struct {
 }
 
 type dnsEndpoint struct {
-	server  *D.Server
-	probe   string // unique local echo; never forwarded to the upstream resolver
-	service atomic.Pointer[dns.Server]
-	stopped atomic.Bool
+	server   *D.Server
+	probe    string // unique local echo; never forwarded to the upstream resolver
+	writeErr atomic.Pointer[probeWriteError]
+	service  atomic.Pointer[dns.Server]
+	stopped  atomic.Bool
 }
 
 func (e *dnsEndpoint) alive() bool { return e != nil && !e.stopped.Load() }
