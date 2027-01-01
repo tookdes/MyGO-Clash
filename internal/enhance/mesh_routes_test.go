@@ -9,6 +9,32 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
+func TestSystemMeshColdDNSIsAuthoritative(t *testing.T) {
+	et := EasyTier{Mode: "system", MagicDNS: true}
+	for _, cold := range []bool{true, false} {
+		if !cold {
+			et.Routes = []string{"10.5.0.0/24", "192.0.2.1/32"}
+			et.MagicHosts = map[string]netip.Addr{
+				"nas.et.net":    netip.MustParseAddr("10.5.0.3"),
+				"public.et.net": netip.MustParseAddr("192.0.2.1"),
+				"other.et.net":  netip.MustParseAddr("10.6.0.1"),
+			}
+		}
+		hosts, err := MeshDNSHosts(nil, et)
+		if err != nil || cold && len(hosts) != 0 || !cold && (len(hosts) != 1 || hosts["nas.et.net"] != et.MagicHosts["nas.et.net"]) {
+			t.Fatal(hosts, err)
+		}
+		d := yamlx.MapOf("nameserver-policy", yamlx.MapOf("example.org, NAS.ET.NET. ", "system"))
+		if _, err := ApplyMesh(yamlx.MapOf("dns", d), nil, et); err != nil {
+			t.Fatal(err)
+		}
+		p := d.Map("nameserver-policy")
+		if p.String("+.et.net") != "et://"+MeshDNSName || p.String("example.org") != "system" || p.Has("example.org, NAS.ET.NET. ") {
+			t.Fatal(p.ToStd())
+		}
+	}
+}
+
 func TestMeshConflictIsExplicit(t *testing.T) {
 	ts := &Tailnet{Mode: "system"}
 	et := EasyTier{Mode: "external", Routes: []string{"100.110.1.0/24"}, MagicDNS: true}

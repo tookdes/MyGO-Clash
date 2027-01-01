@@ -84,8 +84,7 @@ func (h *host) reopenTun(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
-	port := h.reopenPort(rev)
-	if port == 0 {
+	if h.reopenPort(rev) == 0 {
 		writeError(w, http.StatusConflict, errors.New("TUN configuration changed"))
 		return
 	}
@@ -98,7 +97,7 @@ func (h *host) reopenTun(w mhttp.ResponseWriter, r *mhttp.Request) {
 		refreshListener(listener.LastTunConf, listener.GetTunConf().Enable, func(conf lc.Tun) {
 			listener.ReCreateTun(conf, tunnel.Tunnel)
 		})
-		res = h.liveListeners().verify(h.life, port)
+		res = h.liveListeners().tunSnapshot(h.life, *h.receipt)
 	})
 	if err != nil {
 		writeError(w, http.StatusRequestTimeout, err)

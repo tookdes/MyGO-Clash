@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"testing"
@@ -62,16 +63,18 @@ func TestLaunchOwnerPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid := peerOf(connContext(ctx, c)).PID
+	s := new(server)
+	peer := peerOf(s.bindPeer(ctx, c))
+	owner := peer.monitor.acquire()
 	_ = c.Close()
-	if pid != cmd.Process.Pid {
-		t.Fatalf("peer PID %d, want client %d", pid, cmd.Process.Pid)
-	}
-	owner, err := trackPeer(pid)
-	if err != nil {
-		t.Fatal(err)
+	s.peerState(c, http.StateClosed)
+	if owner == nil {
+		t.Fatal("pipe peer not pinned at connection time")
 	}
 	defer owner.release()
+	if peer.PID != cmd.Process.Pid {
+		t.Fatalf("peer PID %d, want client %d", peer.PID, cmd.Process.Pid)
+	}
 	if owner.exited() {
 		t.Fatal("RPC disconnect was treated as GUI exit")
 	}

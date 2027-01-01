@@ -164,6 +164,12 @@ func (l liveListeners) snapshot(ctx context.Context, want int, err error) coreap
 	} else {
 		res.MixedPort, res.MixedChecked = want, true
 	}
+	return l.tunSnapshot(ctx, res)
+}
+
+// TUN recovery must never probe, bless or close Mixed. Carry forward its
+// last receipt, including an outstanding repair, until its own check runs.
+func (l liveListeners) tunSnapshot(ctx context.Context, res coreapi.ApplyResponse) coreapi.ApplyResponse {
 	actual := l.tun()
 	res.TunEnabled, res.TunState = &actual.Enable, tunExpectation(actual)
 	device := ""
@@ -221,7 +227,8 @@ func preflightListeners(ctx context.Context, cfg *config.Config, live *listener.
 	g := cfg.General
 	host := "127.0.0.1"
 	if g.AllowLan {
-		host = g.BindAddress
+		host = strings.TrimSpace(g.BindAddress)
+		g.BindAddress = host
 		// v1.19.36 listener.genAddr uses fmt.Sprintf("%s:%d"), NOT
 		// net.JoinHostPort. Brackets belong in the value passed to mihomo,
 		// but not in the host we pass to net.JoinHostPort for preflight.
@@ -292,6 +299,7 @@ type dnsListeners struct {
 
 type dnsEndpoint struct {
 	server  *D.Server
+	probe   string // unique local echo; never forwarded to the upstream resolver
 	service atomic.Pointer[dns.Server]
 	stopped atomic.Bool
 }
@@ -299,8 +307,12 @@ type dnsEndpoint struct {
 func (e *dnsEndpoint) alive() bool { return e != nil && !e.stopped.Load() }
 
 func (e *dnsEndpoint) ServeDNS(w D.ResponseWriter, r *D.Msg) {
+	if e.answerProbe(w, r) {
+		return
+	}
 	s := e.service.Load()
 	if s == nil { // reserved, not committed; never serve the previous resolver
+		_ = w.WriteMsg(new(D.Msg).SetRcode(r, D.RcodeRefused))
 		return
 	}
 	if e.server.Listener != nil {
@@ -311,7 +323,7 @@ func (e *dnsEndpoint) ServeDNS(w D.ResponseWriter, r *D.Msg) {
 }
 
 func startDNS(s *D.Server) (*dnsEndpoint, error) {
-	e := &dnsEndpoint{server: s}
+	e := &dnsEndpoint{server: s, probe: dnsProbeName()}
 	s.Handler = e
 	ready := make(chan error, 1)
 	s.NotifyStartedFunc = func() { ready <- nil }
@@ -374,12 +386,16 @@ func (d dnsListeners) prepare(ctx context.Context, cfg *config.DNS) (dnsListener
 	if !next.udp.alive() {
 		p, err := lc.ListenPacket(ctx, "udp", addr)
 		if err == nil {
-			next.udp, err = startDNS(&D.Server{Addr: addr, PacketConn: p})
+			next.udp, err = startDNS(&D.Server{Addr: addr, PacketConn: dnsPacketConn(p)})
 		}
 		if err != nil {
 			next.closeExcept(d)
 			return dnsListeners{}, &bindConflict{network: "udp", address: addr, mark: next.mark, err: fmt.Errorf("DNS UDP: %w", err)}
 		}
+	}
+	if err := next.checkSockets(ctx); err != nil {
+		next.closeExcept(d)
+		return dnsListeners{}, err
 	}
 	return next, nil
 }
@@ -387,18 +403,25 @@ func (d dnsListeners) prepare(ctx context.Context, cfg *config.DNS) (dnsListener
 func (h *host) publishDNS(next dnsListeners, service resolver.Service) error {
 	h.dns.closeExcept(next)
 	h.dns = next
+	h.dnsService = service
 	if next.addr == "" {
+		h.dnsService = nil
 		return nil
 	}
-	if !next.tcp.alive() || !next.udp.alive() || service == nil {
+	if service == nil {
 		next.closeExcept(dnsListeners{})
-		h.dns = dnsListeners{}
-		return fmt.Errorf("DNS TCP/UDP listener unavailable at %s", next.addr)
+		return fmt.Errorf("DNS resolver unavailable at %s", next.addr)
 	}
 	s := new(dns.Server)
 	s.SetService(service)
-	next.tcp.service.Store(s)
-	next.udp.service.Store(s)
+	for _, e := range []*dnsEndpoint{next.tcp, next.udp} {
+		if e.alive() {
+			e.service.Store(s)
+		}
+	}
+	if !next.tcp.alive() || !next.udp.alive() {
+		return fmt.Errorf("DNS TCP/UDP listener unavailable at %s", next.addr)
+	}
 	return nil
 }
 

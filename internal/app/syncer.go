@@ -389,15 +389,16 @@ func (s *syncer) engine() (*cloudsync.Engine, error) {
 	if ident != nil {
 		self.PubKey = ident.Public()
 	}
-	src := appSource{a: s.a, held: make(map[string]bool)}
+	src := appSource{a: s.a, held: make(map[string]bool), ignored: make(map[string]bool)}
+	src.syncCats = src.categories()
 	return &cloudsync.Engine{
 		Client: c, Dir: st.Sync.Dir, Keys: keys, Source: src,
 		Policy: st.Sync.ConflictPolicy, DeviceName: s.deviceName(),
 		Mergeable: func(p string) bool {
 			return p == "settings" || p == "dns" || p == "tailscale" || strings.HasPrefix(p, itemPrefix)
 		},
-		Wanted: src.wanted,
-		Self:   self, Identity: ident, Label: syncLabel, OnKeys: s.keepKeys,
+		Wanted: src.wanted, InspectItem: src.inspectItem,
+		Self: self, Identity: ident, Label: syncLabel, OnKeys: s.keepKeys,
 	}, nil
 }
 
@@ -589,8 +590,10 @@ func (s *syncer) removed(by string) error {
 // appSource is the app's data, as sync sees it: settings, the DNS
 // override, Tailscale's settings, and each profile and extension.
 type appSource struct {
-	a    *App
-	held map[string]bool // per-engine snapshot, shared with Wanted; not used for backups
+	a        *App
+	held     map[string]bool // snapshot holds, shared with Wanted; not used for backups
+	ignored  map[string]bool // unsupported remote items survive local rechecks
+	syncCats map[string]bool // never enable a category absent from the snapshot
 }
 
 const (
@@ -614,13 +617,60 @@ func (it itemFile) valid(uid string) bool {
 	if uid == "" || it.Meta.UID != uid || (it.Meta.Size != 0 && it.Meta.Size != len(it.Content)) {
 		return false
 	}
-	switch it.Meta.Type {
-	case profiles.TypeLocal, profiles.TypeRemote:
+	if it.Meta.Type == profiles.TypeLocal || it.Meta.Type == profiles.TypeRemote {
 		return len(bytes.TrimSpace(it.Content)) > 0
-	case profiles.TypeMerge, profiles.TypeScript, profiles.TypeRules, profiles.TypeGroups, profiles.TypeProxies:
+	}
+	return knownItemType(it.Meta.Type)
+}
+
+func knownItemType(kind string) bool {
+	switch kind {
+	case profiles.TypeLocal, profiles.TypeRemote, profiles.TypeMerge, profiles.TypeScript, profiles.TypeRules, profiles.TypeGroups, profiles.TypeProxies:
 		return true
 	}
 	return false
+}
+
+func globalSyncItem(uid string) bool {
+	return uid == profiles.GlobalMerge || uid == profiles.GlobalRules || uid == profiles.GlobalScript
+}
+
+// Use the store's portable filename and reserved-name checks without
+// depending on which items are already installed on this device.
+func syncItemUID(uid string) bool {
+	return globalSyncItem(uid) || profiles.ValidSyncUID(uid)
+}
+
+// Item paths sort before profiles/order. A client unable to materialize a
+// future kind must not publish its own incomplete ordering either.
+func (s appSource) inspectItem(path string, local, remote []byte) bool {
+	uid := strings.TrimPrefix(path, itemPrefix)
+	// A future kind need not use today's encoding for the content field.
+	var r struct {
+		Meta struct {
+			UID  string `json:"uid"`
+			Type string `json:"type"`
+		} `json:"meta"`
+	}
+	if json.Unmarshal(remote, &r) != nil || r.Meta.UID != uid {
+		return false // malformed known items still fail normal validation
+	}
+	if r.Meta.Type != "" && !knownItemType(r.Meta.Type) {
+		s.ignored[path], s.ignored[pathOrder] = true, true
+		return false
+	}
+	// profiles.Open stamps each built-in template at installation time.
+	// Adopt an otherwise byte-identical peer on first contact, including
+	// legacy vaults, without suppressing edits or changing backup metadata.
+	if !globalSyncItem(uid) || local == nil {
+		return false
+	}
+	var l, peer itemFile
+	if json.Unmarshal(local, &l) != nil || json.Unmarshal(remote, &peer) != nil || !peer.valid(uid) {
+		return false
+	}
+	l.Meta.Updated = peer.Meta.Updated
+	return bytes.Equal(canonical(l), remote)
 }
 
 func canonical(v any) []byte {
@@ -632,6 +682,9 @@ func canonical(v any) []byte {
 }
 
 func (s appSource) categories() map[string]bool {
+	if s.syncCats != nil {
+		return s.syncCats
+	}
 	out := map[string]bool{}
 	for _, c := range s.a.settings.Get().Sync.Categories {
 		out[c] = true
@@ -641,7 +694,7 @@ func (s appSource) categories() map[string]bool {
 
 // wanted reports whether the categories of the settings include path.
 func (s appSource) wanted(path string) bool {
-	if s.held[path] {
+	if s.held[path] || s.ignored[path] {
 		return false
 	}
 	cats := s.categories()
@@ -652,10 +705,17 @@ func (s appSource) wanted(path string) bool {
 		return cats["dns"]
 	case path == pathTailscale || path == pathTSKey:
 		return cats["tailscale"]
+	case path == pathOrder:
+		return cats["profiles"]
+	case strings.HasPrefix(path, itemPrefix):
+		return cats["profiles"] && syncItemUID(strings.TrimPrefix(path, itemPrefix))
 	case strings.HasPrefix(path, usagePrefix):
-		return cats["stats"]
+		id := strings.TrimPrefix(path, usagePrefix)
+		return cats["stats"] && len(id) <= 250 && validateRemoteUsage(id, nil) == nil && strings.IndexFunc(id, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+		}) < 0
 	}
-	return cats["profiles"] // the order, the profiles and their extensions
+	return false
 }
 
 func (s appSource) Snapshot(ctx context.Context) (map[string]cloudsync.Item, error) {
@@ -700,9 +760,18 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 		if s.held != nil {
 			var pending []string
 			b, pending, err = s.a.profiles.ExportForSync()
-			clear(s.held)
+			// A recheck before Apply must not enroll a previously held item
+			// that was released after planning. Each run gets a new engine.
+			if s.syncCats == nil {
+				clear(s.held)
+			}
 			for _, uid := range pending {
-				s.held[itemPrefix+uid], s.held[pathOrder] = true, true
+				s.held[itemPrefix+uid] = true
+				// Existing subscriptions retain their place. A background
+				// refresh must not freeze ordering for all other profiles.
+				if len(base[itemPrefix+uid]) == 0 {
+					s.held[pathOrder] = true
+				}
 			}
 		} else {
 			b, err = s.a.profiles.Export()
@@ -712,7 +781,13 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 		}
 		var order []string
 		for _, p := range b.Index.Items {
+			if s.held != nil && p.Type != "" && !knownItemType(p.Type) {
+				s.held[itemPrefix+p.UID], s.held[pathOrder] = true, true
+			}
 			if s.held[itemPrefix+p.UID] {
+				if !s.held[pathOrder] {
+					order = append(order, p.UID)
+				}
 				continue
 			}
 			order = append(order, p.UID)
@@ -785,7 +860,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 			}
 			// Reject a legacy empty or ambiguous subscription before it
 			// overwrites the live file or displaces a same-URL sibling.
-			if it.Meta.Type == profiles.TypeRemote && (len(it.Content) > profiles.MaxSubscription || profiles.Check(it.Meta.Type, it.Content) != nil) {
+			if it.Meta.Type == profiles.TypeRemote && profiles.CheckRemote(it.Content, it.Meta.URL) != nil {
 				return errors.New("invalid subscription in sync or backup")
 			}
 			items[uid] = it
@@ -927,6 +1002,9 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 	}
 	for _, d := range duplicates {
 		// Another item in this batch may itself have replaced the loser.
+		if s.held[itemPrefix+d.UID] {
+			continue // never deduplicate away a local, unconfirmed edit
+		}
 		if current, err := s.a.profiles.Get(d.UID); err != nil || current.URL != d.URL || current.Updated != d.Updated {
 			continue
 		}

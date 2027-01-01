@@ -68,7 +68,8 @@ type Tun struct {
 var controlKeys = []string{
 	"external-controller", "external-controller-cors", "secret",
 	"mixed-port", "socks-port", "port", "redir-port", "tproxy-port",
-	"mode", "allow-lan", "log-level", "ipv6", "unified-delay", "tcp-concurrent",
+	"mode", "allow-lan", "bind-address", "authentication", "skip-auth-prefixes",
+	"log-level", "ipv6", "unified-delay", "tcp-concurrent",
 	"geo-auto-update", "geo-update-interval", "geox-url",
 }
 

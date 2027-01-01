@@ -74,13 +74,27 @@ var errTunDNS = errors.New("TUN system DNS resolver is missing")
 // the prefix lengths here, so don't require both families. A scoped-only
 // entry is not a catch-all, and unrecognised output isn't proof of loss.
 func checkTunResolvers(report string, addresses []netip.Addr) error {
-	global, _, _ := strings.Cut(report, "DNS configuration (for scoped queries)")
-	if !strings.HasPrefix(strings.TrimSpace(global), "DNS configuration\n") || len(addresses) == 0 {
+	report = strings.ReplaceAll(report, "\r\n", "\n")
+	if len(addresses) == 0 {
 		return errTunProbe
 	}
-	seen := false
+	if strings.TrimSpace(report) == "No DNS configuration available" {
+		return errTunDNS
+	}
+	global, _, scoped := strings.Cut(report, "DNS configuration (for scoped queries)")
+	if !strings.HasPrefix(strings.TrimLeft(global, " \n\t"), "DNS configuration\n") {
+		return errTunProbe
+	}
+	seen, resolver := false, false
 	for line := range strings.Lines(global) {
-		if !strings.HasPrefix(strings.TrimSpace(line), "nameserver[") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "resolver #") {
+			resolver = true
+		}
+		if !strings.HasPrefix(line, "nameserver[") {
+			if strings.HasPrefix(line, "nameserver") {
+				return errTunProbe
+			}
 			continue
 		}
 		_, raw, ok := strings.Cut(line, ":")
@@ -95,7 +109,9 @@ func checkTunResolvers(report string, addresses []netip.Addr) error {
 			}
 		}
 	}
-	if !seen {
+	// Only an explicit empty answer, or a complete global section
+	// followed by the scoped section, is conclusive without an address.
+	if !seen && !(scoped && (resolver || strings.TrimSpace(global) == "DNS configuration")) {
 		return errTunProbe
 	}
 	return errTunDNS

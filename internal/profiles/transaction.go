@@ -10,7 +10,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -53,6 +52,12 @@ func validateUIDs(old, next []Profile) error {
 		}
 	}
 	return nil
+}
+
+// ValidSyncUID marks names this client can represent on disk. Global
+// extension names are handled separately by the sync protocol.
+func ValidSyncUID(uid string) bool {
+	return len(uid) <= 251 && validUID(uid) && !globalItem(uid)
 }
 
 // ValidateSync checks the whole incoming set before a single item is
@@ -105,46 +110,36 @@ type itemWrite struct {
 	prev bool
 }
 
-// commitLocked publishes the new index only after all writes succeed. Keep
-// the original file bytes (including legacy formats) for in-process rollback.
+// commitLocked publishes the new index only after all writes succeed.
 func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) {
+	if m.recoveryErr != nil {
+		return m.recoveryErr
+	}
 	if err := validateUIDs(m.index.Items, next.Items); err != nil {
 		return err
 	}
 	if next.Current != "" && !slices.ContainsFunc(next.Items, func(p Profile) bool { return p.UID == next.Current && p.IsProfile() }) {
 		return errors.New("invalid current profile UID")
 	}
-	var undo []func() error
-	defer func() {
-		if err != nil {
-			for _, restore := range slices.Backward(undo) {
-				if e := restore(); e != nil {
-					err = errors.Join(err, fmt.Errorf("restore profile file: %w", e))
-				}
+	if len(writes) != 0 {
+		journal, prepErr := m.prepareJournal(writes)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer func() {
+			if err == nil {
+				m.discardJournal(journal)
+			} else if e := m.restoreJournal(journal); e != nil {
+				m.recoveryErr = fmt.Errorf("profile recovery required on reopen: %w", e)
+				err = errors.Join(err, m.recoveryErr)
+			}
+		}()
+		for _, w := range writes {
+			path, label := m.itemFile(w.uid, w.prev)
+			if err := m.sealer.WriteFile(path, w.data, label); err != nil {
+				return err
 			}
 		}
-	}()
-	for _, w := range writes {
-		if !validUID(w.uid) {
-			return fmt.Errorf("invalid item %q", w.uid)
-		}
-		path, label := m.contentPath(w.uid), contentLabel(w.uid)
-		if w.prev {
-			path, label = m.prevPath(w.uid), prevLabel(w.uid)
-		}
-		old, readErr := os.ReadFile(path)
-		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-			return readErr
-		}
-		if err := m.sealer.WriteFile(path, w.data, label); err != nil {
-			return err
-		}
-		undo = append(undo, func() error {
-			if readErr != nil {
-				return os.Remove(path)
-			}
-			return secure.WriteFileAtomic(path, old, 0o600)
-		})
 	}
 	// Removing an item releases its hold. Edits of a held item, including
 	// a rollback, must be confirmed for the new bytes, never the old hash.
@@ -174,7 +169,9 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 	}
 	if u := m.pending; u != nil {
 		i := m.find(u.profile.UID)
-		if i < 0 || next.Current != u.profile.UID || !next.Items[i].SameSyncProperties(u.profile) {
+		// Name and description do not affect the bytes applied by the core.
+		if i < 0 || next.Current != u.profile.UID || next.Items[i].Type != u.profile.Type ||
+			next.Items[i].URL != u.profile.URL || next.Items[i].Option != u.profile.Option {
 			m.pending = nil
 		}
 	}
@@ -188,6 +185,9 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 		if flight := m.updating[w.uid]; flight != nil {
 			flight.stale = true
 		}
+	}
+	if m.pending == nil {
+		m.resetPendingLocked()
 	}
 	return nil
 }

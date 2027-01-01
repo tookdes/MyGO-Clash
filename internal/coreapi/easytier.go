@@ -14,6 +14,9 @@ type EasyTierDNS struct {
 	Name     string                `json:"name"`
 	Revision uint64                `json:"revision"`
 	Hosts    map[string]netip.Addr `json:"hosts,omitempty"`
+	// No trustworthy system peer table yet. Do not give a cacheable
+	// negative answer or consult a different resolver for private names.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 func (c *Client) UpdateEasyTierDNS(ctx context.Context, snapshot *EasyTierDNS) error {

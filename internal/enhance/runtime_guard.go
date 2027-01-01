@@ -23,14 +23,24 @@ func GuardRuntime(cfg *yamlx.Map) []LogEntry {
 // Only the app's DNS override can authorize a DNS listener.
 func GuardRuntimeWithDNS(cfg, applied *yamlx.Map) []LogEntry {
 	var logs []LogEntry
-	// Extensions run after top-level key normalization. Only the canonical
-	// geox-url restored from the app-owned snapshot may survive.
-	for _, key := range slices.Clone(cfg.Keys()) {
-		if key != "tls" && strings.EqualFold(key, "tls") || key != "geox-url" && strings.EqualFold(key, "geox-url") {
-			cfg.Delete(key)
-			logs = append(logs, LogEntry{"warn", key + " is disabled for the embedded core"})
+	// The core can fold option spellings that literal map lookups miss.
+	// Only strip aliases of reserved options, not user-defined map keys.
+	strip := func(m *yamlx.Map, prefix string, reserved []string) {
+		for _, key := range slices.Clone(m.Keys()) {
+			alias := strings.ReplaceAll(key, "_", "-")
+			for _, want := range reserved {
+				if key != want && strings.EqualFold(alias, want) {
+					m.Delete(key)
+					logs = append(logs, LogEntry{"warn", prefix + key + " is disabled for the embedded core"})
+					break
+				}
+			}
 		}
 	}
+	strip(cfg, "", slices.Concat(controlKeys, blockedRuntimeKeys, []string{"tun", "dns", "iptables", "ntp"}))
+	strip(cfg.Map("tun"), "tun.", tunKeys)
+	strip(cfg.Map("iptables"), "iptables.", []string{"enable"})
+	strip(cfg.Map("ntp"), "ntp.", []string{"write-to-system"})
 	for _, key := range blockedRuntimeKeys {
 		if cfg.Has(key) {
 			cfg.Delete(key)
@@ -38,11 +48,7 @@ func GuardRuntimeWithDNS(cfg, applied *yamlx.Map) []LogEntry {
 		}
 	}
 	dns := cfg.Map("dns")
-	for _, key := range slices.Clone(dns.Keys()) {
-		if strings.EqualFold(key, "listen") && key != "listen" {
-			dns.Delete(key)
-		}
-	}
+	strip(dns, "dns.", slices.Concat(applied.Map("dns").Keys(), []string{"listen", "enable", "ipv6", "enhanced-mode", "fake-ip-range", "fake-ip-range6"}))
 	if listen, ok := applied.Map("dns").Get("listen"); ok {
 		cfg.EnsureMap("dns").Set("listen", yamlx.CloneValue(listen))
 	} else if dns.Has("listen") {
@@ -80,11 +86,11 @@ func guardEmptyGroup(g *yamlx.Map) {
 				fallback = key
 			}
 		case "use":
-			dynamic = dynamic || len(g.Slice(key)) > 0
+			dynamic = dynamic || len(g.Slice(key)) > 0 || g.String(key) != ""
 		case "include-all", "include-all-providers", "include-all-proxies":
 			on, _ := g.Bool(key)
 			n, _ := g.Int(key)
-			dynamic = dynamic || on || n != 0
+			dynamic = dynamic || on || n != 0 || strings.EqualFold(g.String(key), "true") || g.String(key) == "1"
 		case "exclude-filter", "exclude-type":
 			dynamic = dynamic || g.String(key) != ""
 		}

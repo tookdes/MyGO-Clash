@@ -2,6 +2,7 @@ package profiles
 
 import (
 	"net/netip"
+	"strings"
 
 	rule "github.com/metacubex/mihomo/rules/common"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -12,11 +13,17 @@ import (
 type dependencies map[string][]string
 
 func (d dependencies) valid(names map[string]bool) bool {
+	_, ok := d.order(names)
+	return ok
+}
+
+// Parents precede their dependencies. Walk backwards to resolve child exits.
+func (d dependencies) order(names map[string]bool) ([]string, bool) {
 	incoming := make(map[string]int, len(d))
 	for _, targets := range d {
 		for _, target := range targets {
 			if !names[target] {
-				return false
+				return nil, false
 			}
 			if _, internal := d[target]; internal {
 				incoming[target]++
@@ -39,7 +46,34 @@ func (d dependencies) valid(names map[string]bool) bool {
 			}
 		}
 	}
-	return len(ready) == len(d)
+	return ready, len(ready) == len(d)
+}
+
+// Only the effective top-level rules count. A MATCH in a sub-rule does
+// not cover other traffic, and PASS continues scanning. Node feeds have
+// no routing policy of their own: keep local quick rules and fail closed
+// for unmatched traffic instead of choosing an arbitrary exit or DIRECT.
+func guardRemoteRules(cfg *yamlx.Map, source *groupMembers) bool {
+	mode := cfg.String("mode")
+	// Mode can be patched without reloading the YAML. A later switch to
+	// rule mode must not silently expose a feed loaded in global/direct.
+	ruleMode := !strings.EqualFold(mode, "global") && !strings.EqualFold(mode, "direct")
+	rules := cfg.Slice("rules")
+	pass := false
+	for _, raw := range rules {
+		kind, _, target, _ := rule.ParseRulePayload(raw.(string), true)
+		if kind == "MATCH" {
+			if target != "PASS" && target != "PASS-RULE" {
+				return true
+			}
+			pass = true
+		}
+	}
+	if ruleMode && (pass || source != nil && source.hadRules || source == nil && cfg.Has("rules")) {
+		return false
+	}
+	cfg.Set("rules", append(rules, "MATCH,REJECT"))
+	return true
 }
 
 func validRules(cfg *yamlx.Map, policies map[string]bool) bool {

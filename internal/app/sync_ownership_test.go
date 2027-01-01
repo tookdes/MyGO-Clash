@@ -1,0 +1,111 @@
+package app
+
+import (
+	"context"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/mygo-clash/mygo-clash/internal/cloudsync"
+	"github.com/mygo-clash/mygo-clash/internal/profiles"
+)
+
+func TestSyncPathOwnership(t *testing.T) {
+	s := appSource{syncCats: map[string]bool{"settings": true, "dns": true, "tailscale": true, "profiles": true, "stats": true}}
+	for _, p := range []string{pathSettings, pathDNS, pathTailscale, pathTSKey, pathOrder, itemPrefix + "a-b_1", itemPrefix + profiles.GlobalRules, usagePrefix + "a-b_1"} {
+		if !s.wanted(p) {
+			t.Errorf("missing supported path %q", p)
+		}
+	}
+	for _, p := range []string{"", "future", pathLocalRouting, "settings/new", "dns/extra", "tailscale/new", "profiles", "profiles/new", "profiles/order/x", itemPrefix, itemPrefix + "a/b", itemPrefix + `a\b`, itemPrefix + "bad.uid", itemPrefix + "index", itemPrefix + "rules", itemPrefix + "CON", usagePrefix, usagePrefix + "a/b", usagePrefix + `a\b`, usagePrefix + "..", usagePrefix + "a:b", usagePrefix + "a\x00b"} {
+		if s.wanted(p) {
+			t.Errorf("claimed unsupported path %q", p)
+		}
+	}
+}
+
+func TestBootstrapOnlyIgnoresGlobalTimestamp(t *testing.T) {
+	s := appSource{}
+	g := itemFile{Meta: profiles.Profile{UID: profiles.GlobalRules, Type: profiles.TypeRules, Updated: 10}, Content: []byte("rules")}
+	local := canonical(g)
+	g.Meta.Updated++
+	if !s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g)) {
+		t.Fatal("identical template treated as a conflict")
+	}
+	g.Meta.Name = "edited"
+	if s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g)) {
+		t.Fatal("different metadata silently accepted")
+	}
+	g.Meta.Name, g.Content = "", []byte("edited")
+	if s.inspectItem(itemPrefix+g.Meta.UID, local, canonical(g)) {
+		t.Fatal("different rules silently accepted")
+	}
+}
+
+type futureSyncSource struct {
+	cloudsync.Source
+	files map[string]cloudsync.Item
+}
+
+func (s futureSyncSource) Snapshot(context.Context) (map[string]cloudsync.Item, error) {
+	return s.files, nil
+}
+
+func TestUnknownSyncEntriesSurviveRestartAndKnownEdits(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "new", true: "legacy-base"}[legacy], func(t *testing.T) {
+			a, _ := newSyncTestApp(t)
+			peer, err := a.syncer.engine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Client.CloseIdleConnections()
+			const future = itemPrefix + "future"
+			files := map[string]cloudsync.Item{
+				"new/data":             {Data: []byte("unknown")},
+				"profiles/v2":          {Data: []byte("unknown profile path")},
+				itemPrefix + "bad/uid": {Data: []byte("nested")},
+				future:                 {Data: canonical(itemFile{Meta: profiles.Profile{UID: "future", Type: "future-kind"}, Content: []byte("untouched")})},
+				pathOrder:              {Data: canonical([]string{"future"})},
+			}
+			peer.Source = futureSyncSource{Source: peer.Source, files: files}
+			peer.State = &cloudsync.State{DeviceID: "future-device"}
+			peer.Wanted, peer.InspectItem = nil, nil
+			if _, err := peer.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			original := peer.Current()
+			if legacy {
+				state := cloneState(a.syncer.state)
+				state.Base, state.KeyID = original.Entries, peer.Keys.ID
+				state.BaseData = map[string][]byte{future: files[future].Data}
+				if err := a.syncer.commitLocked(state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range 3 {
+				a.syncer = newSyncer(a)
+				if i == 1 {
+					p := profiles.Profile{UID: "known", Type: profiles.TypeLocal, Name: "known"}
+					if err := a.profiles.UpsertItem(&p, p.UID, []byte("known data")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r, err := a.syncer.run(t.Context())
+				if err != nil || len(r.Conflicts) != 0 || i == 1 && !slices.Contains(r.Pushed, itemPrefix+"known") {
+					t.Fatalf("sync %d: %+v, %v", i, r, err)
+				}
+				m, err := peer.Manifest(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for p, en := range original.Entries {
+					_, tracked := a.syncer.state.Base[p]
+					if !reflect.DeepEqual(en, m.Entries[p]) || tracked != legacy || slices.Contains(r.Pulled, p) || slices.Contains(r.Pushed, p) {
+						t.Fatalf("sync %d claimed or changed %q: %+v", i, p, r)
+					}
+				}
+			}
+		})
+	}
+}

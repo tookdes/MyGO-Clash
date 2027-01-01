@@ -2,6 +2,14 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.10
+
+- 仅使用系统代理时，唤醒会主动复查代理。外部反复关闭、替换代理或启用 PAC 时，守卫持续恢复并保留原始设置；在应用内关闭后不再接管。/ Recheck the guarded system proxy on wake, even without TUN. Keep restoring it after external changes or PAC takeovers without losing the original settings. Turning it off in the app stops the guard.
+- 修复订阅刷新误拒嵌套和过滤策略组的问题。仅含节点的订阅在规则模式下拒绝未匹配流量；已有规则的订阅可由本地扩展补足兜底规则。移除内核已不支持的 relay 创建选项。/ Accept valid nested and filtered groups on refresh. Reject unmatched traffic for node-only feeds in rule mode and allow local extensions to supply a missing final rule. Remove the unsupported relay creation option.
+- 订阅正文、上一版和索引写入中断后可在重启时恢复。新导入或内容变更的远程订阅，要在本机选用并成功应用后才同步新内容。WebDAV 保留未知条目，按分类确认删除，不再因关闭统计同步而阻塞其他分类的清理。/ Recover interrupted profile writes on restart. Newly imported or changed remote feeds sync only after a successful local activation. Preserve unknown WebDAV items and track deletions per category so disabled statistics do not block other categories.
+- EasyTier 系统模式启动时先读取可用的名称和路由。节点表暂不可用时不再把私有名称误报为不存在；路由刷新失败后按实际生效状态重试。/ Read available system EasyTier names and routes at startup. Treat an unavailable peer table as temporary rather than reporting names as nonexistent. Retry route changes until actually applied.
+- TUN 重建不再重置混合端口，DNS 与控制器可独立恢复。连续全量重载失败后暂停自动重载，修改配置或手动重载可重试，不影响代理守卫。特权服务协议升至 11，已安装服务的用户请在网络设置中手动更新。/ Rebuilding TUN no longer resets Mixed. Recover DNS and the controller separately. Repeated full reload failures pause automatic reloads, not proxy protection; edit or reload to retry. The helper protocol is now revision 11. Manually update an installed helper in Network settings.
+
 ## 1.2.5-test.9
 
 - 特权服务协议升级至 10。已安装服务的用户请在网络设置中手动更新服务。桌面进程异常退出后，服务会回收旧内核，不会因单次连接中断而停止仍在使用的内核。/ The helper protocol is now revision 10. If installed, update the helper manually in Network settings. It reclaims the core after the desktop process exits, not when a connection drops.

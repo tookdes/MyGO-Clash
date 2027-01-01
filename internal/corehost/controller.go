@@ -68,10 +68,22 @@ func dashboardConfig(c *config.Controller) controller {
 	return controller{Addr: c.ExternalController, Secret: c.Secret, Origins: c.Cors.AllowOrigins, Private: c.Cors.AllowPrivateNetwork}
 }
 
+func (h *host) controllerAlive() bool {
+	if h.stopTCP == nil {
+		return false
+	}
+	select {
+	case <-h.controllerDone:
+		return false
+	default:
+		return true
+	}
+}
+
 // Hold the real listener across ApplyConfig. Never leave the previous
 // controller open with stale credentials after committing a change.
 func (h *host) prepareTCP(ctx context.Context, c controller) (net.Listener, error) {
-	if c.Addr == "" || c.Addr == h.ctrl.Addr {
+	if c.Addr == "" || c.Addr == h.ctrl.Addr && h.controllerAlive() {
 		return nil, nil
 	}
 	return inbound.NewListenConfig().Listen(ctx, "tcp", c.Addr)
@@ -80,13 +92,15 @@ func (h *host) prepareTCP(ctx context.Context, c controller) (net.Listener, erro
 // Serialized by applyMu. ReCreateServer also tears down unix/pipe servers,
 // so only call it once at bootstrap; own the optional TCP listener here.
 func (h *host) updateTCP(c controller, l net.Listener) error {
-	if c.Addr == h.ctrl.Addr && c.Secret == h.ctrl.Secret && slices.Equal(c.Origins, h.ctrl.Origins) && c.Private == h.ctrl.Private {
+	if c.Addr == h.ctrl.Addr && c.Secret == h.ctrl.Secret && slices.Equal(c.Origins, h.ctrl.Origins) && c.Private == h.ctrl.Private && (c.Addr == "" || h.controllerAlive()) {
 		return nil
 	}
 	if h.stopTCP != nil {
 		h.stopTCP()
-		h.stopTCP, h.ctrl = nil, controller{}
+		h.stopTCP, h.controllerDone = nil, nil
 	}
+	// Keep the committed intent even if the same-address rebind fails.
+	h.ctrl = c
 	if c.Addr == "" {
 		return nil
 	}
@@ -117,13 +131,16 @@ func (h *host) updateTCP(c controller, l net.Listener) error {
 			api.ServeHTTP(w, r)
 		}),
 	}
-	h.ctrl = c
+	done := make(chan struct{})
+	h.controllerDone = done
 	h.stopTCP = func() {
 		cancel()
 		_ = l.Close()
 		_ = s.Close()
 	}
 	go func() {
+		defer close(done)
+		defer cancel()
 		if err := s.Serve(l); err != nil && !errors.Is(err, mhttp.ErrServerClosed) && ctx.Err() == nil {
 			log.Errorln("External controller serve error: %s", err)
 		}

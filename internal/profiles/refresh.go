@@ -33,6 +33,19 @@ func validateSource(cfg *yamlx.Map) error {
 			return bad
 		}
 	}
+	for _, raw := range cfg.Slice("proxy-groups") {
+		g, _ := raw.(*yamlx.Map)
+		if !groupFields.unique(g, false) {
+			return bad
+		}
+	}
+	if rules := cfg.Map("rule-providers"); rules != nil {
+		for _, name := range rules.Keys() {
+			if !ruleProviderFields.unique(rules.Map(name), false) {
+				return bad
+			}
+		}
+	}
 	hasExit, valid := subscriptionNodes(cfg.Slice("proxies"))
 	if !valid {
 		return bad
@@ -41,9 +54,23 @@ func validateSource(cfg *yamlx.Map) error {
 	if providers == nil && cfg.Value("proxy-providers") != nil {
 		return bad
 	}
+	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
 	for _, key := range providers.Keys() {
 		p := providers.Map(key)
-		if p == nil || strings.TrimSpace(key) == "" || key == provider.ReservedName {
+		if p == nil || strings.TrimSpace(key) == "" || key == provider.ReservedName || !proxyProviderFields.unique(p, false) {
+			return bad
+		}
+		var opt struct {
+			Filter        string `provider:"filter,omitempty"`
+			ExcludeFilter string `provider:"exclude-filter,omitempty"`
+		}
+		if decoder.Decode(p.ToStd(), &opt) != nil {
+			return bad
+		}
+		if _, ok := compileFilters(opt.Filter); !ok {
+			return bad
+		}
+		if _, ok := compileFilters(opt.ExcludeFilter); !ok {
 			return bad
 		}
 		switch field(p, "type") {
@@ -74,12 +101,15 @@ func validateSource(cfg *yamlx.Map) error {
 	return nil
 }
 
-type groupMembers map[[2]string]bool
+type groupMembers struct {
+	members  map[[2]string]bool
+	hadRules bool
+}
 
 // Snapshot before merge/script can change the source lists in place. A
 // dangling reference supplied by the subscription itself is never optional.
-func sourceMembers(cfg *yamlx.Map) groupMembers {
-	members := groupMembers{}
+func sourceMembers(cfg *yamlx.Map) *groupMembers {
+	members := map[[2]string]bool{}
 	for _, raw := range cfg.Slice("proxy-groups") {
 		g, _ := raw.(*yamlx.Map)
 		for _, key := range g.Keys() {
@@ -90,7 +120,7 @@ func sourceMembers(cfg *yamlx.Map) groupMembers {
 			}
 		}
 	}
-	return members
+	return &groupMembers{members: members, hadRules: cfg.Has("rules")}
 }
 
 func validateRefresh(cfg *yamlx.Map) error {
@@ -99,37 +129,49 @@ func validateRefresh(cfg *yamlx.Map) error {
 
 // Decode options, not adapters: constructing a live mihomo configuration
 // here could download providers, load GeoData or change process globals.
-func validateEffective(cfg *yamlx.Map, source groupMembers, warn func(enhance.LogEntry)) error {
+func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.LogEntry)) error {
 	bad := errInvalidSubscription
 	if err := validateSource(cfg); err != nil {
 		return err
 	}
 	names := make(map[string]bool)
+	kinds := make(map[string]string)
 	for _, name := range enhance.BuiltinPolicies {
 		names[name] = true
+		kinds[name] = adapterKind(name)
 	}
 	dialers := dependencies{}
 	exits := map[string]bool{}
 	for _, raw := range cfg.Slice("proxies") {
 		p := raw.(*yamlx.Map) // checked by subscriptionNodes
 		name := nodeName(p.Value("name"))
-		if names[name] {
+		// A custom GLOBAL group is supported; a node would be silently
+		// overwritten by the synthetic selector.
+		if names[name] || name == "GLOBAL" {
 			return bad
 		}
 		names[name] = true
+		kinds[name] = adapterKind(field(p, "type"))
 		exits[name] = !policyAdapter(p)
-		if via := p.String("dialer-proxy"); via != "" {
-			dialers[name] = []string{via}
+		for _, key := range p.Keys() {
+			if strings.EqualFold(structure.DefaultKeyReplacer.Replace(key), "dialer-proxy") && p.String(key) != "" {
+				dialers[name] = []string{p.String(key)}
+			}
 		}
 	}
 	providers := cfg.Map("proxy-providers")
 	groups := dependencies{}
-	filtered := map[string]bool{}
+	guards := map[string]*groupGuard{}
+	cleaned := false
 	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
 	for _, raw := range cfg.Slice("proxy-groups") {
 		g, _ := raw.(*yamlx.Map)
 		var opt outboundgroup.GroupCommonOption
-		if field(g, "name") == "" || decoder.Decode(g.ToStd(), &opt) != nil || names[opt.Name] {
+		if field(g, "name") == "" {
+			return bad
+		}
+		mapping := g.ToStd()
+		if decoder.Decode(mapping, &opt) != nil || names[opt.Name] {
 			return bad
 		}
 		if _, duplicate := groups[opt.Name]; duplicate {
@@ -158,9 +200,20 @@ func validateEffective(cfg *yamlx.Map, source groupMembers, warn func(enhance.Lo
 		if len(opt.Proxies) > 0 && providers.Has(opt.Name) || opt.EmptyFallback != "" && !names[opt.EmptyFallback] {
 			return bad
 		}
+		guard, ok := newGroupGuard(opt, uses)
+		if !ok {
+			return bad
+		}
+		if opt.Type == "select" {
+			var selector outboundgroup.SelectorOption
+			if decoder.Decode(mapping, &selector) != nil {
+				return bad
+			}
+			guard.selected = selector.DefaultSelected
+		}
+		guards[opt.Name] = guard
+		kinds[opt.Name] = adapterKind(opt.Type)
 		groups[opt.Name] = opt.Proxies
-		// A filter may discard even the first surviving exit at runtime.
-		filtered[opt.Name] = opt.ExcludeFilter != "" || opt.ExcludeType != "" || opt.Filter != ""
 	}
 	for name := range groups {
 		names[name] = true
@@ -179,39 +232,46 @@ func validateEffective(cfg *yamlx.Map, source groupMembers, warn func(enhance.Lo
 			g := raw.(*yamlx.Map)
 			name := g.String("name")
 			members := groups[name]
-			values := g.Slice("proxies")
+			memberKey := "proxies"
+			for _, key := range g.Keys() {
+				if strings.EqualFold(key, memberKey) {
+					memberKey = key
+					break
+				}
+			}
+			values := g.Slice(memberKey)
 			kept := members[:0]
 			for i, member := range members {
 				if names[member] {
 					kept = append(kept, member)
 					continue
 				}
-				if member == "" || inline[member] || source[[2]string{name, member}] || len(values) != len(members) || nodeName(values[i]) != member {
+				if member == "" || inline[member] || source.members[[2]string{name, member}] || len(values) != len(members) || nodeName(values[i]) != member {
 					return bad
 				}
-				warn(enhance.LogEntry{Level: "warn", Message: fmt.Sprintf("group %q lists the missing proxy %q", name, member)})
+				if warn != nil {
+					warn(enhance.LogEntry{Level: "warn", Message: fmt.Sprintf("group %q lists the missing proxy %q", name, member)})
+				}
 			}
 			if len(kept) != len(members) {
-				// Never turn a stale extension into a DIRECT (including a
-				// renamed direct adapter), empty or dynamic fallback selector.
-				if len(kept) == 0 || !exits[kept[0]] || filtered[name] {
-					return bad
-				}
+				cleaned = true
+				guards[name].cleaned = true
 				groups[name] = kept
 				list := make([]any, len(kept))
 				for i, member := range kept {
 					list[i] = member
 				}
-				g.Set("proxies", list)
+				g.Set(memberKey, list)
 			}
 		}
 	}
-	if !groups.valid(names) {
+	order, ok := groups.order(names)
+	if !ok || cleaned && !safeCleanup(order, groups, guards, kinds, exits) {
 		return bad
 	}
 	// The synthetic GLOBAL is constructed after groups, before rules.
 	names["GLOBAL"] = true
-	if !dialers.valid(names) || !validRules(cfg, names) {
+	if !dialers.valid(names) || !validRules(cfg, names) || !guardRemoteRules(cfg, source) {
 		return bad
 	}
 	return nil
@@ -252,7 +312,7 @@ func policyAdapter(p *yamlx.Map) bool {
 func subscriptionNodes(nodes []any) (hasExit, valid bool) {
 	for _, v := range nodes {
 		p, _ := v.(*yamlx.Map)
-		if p == nil || nodeName(p.Value("name")) == "" {
+		if p == nil || nodeName(p.Value("name")) == "" || !proxyFields[field(p, "type")].unique(p, true) {
 			return false, false
 		}
 		// Mirror mihomo's adapter types without constructing live adapters.

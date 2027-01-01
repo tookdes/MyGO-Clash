@@ -9,6 +9,47 @@ import (
 	"time"
 )
 
+func TestGuardWakeWithoutTunOrNotification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := new(Guard)
+		want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
+		writes := 0
+		g.watchWith(want, time.Hour, func() (Proxy, error) {
+			return Proxy{Enabled: true, Host: "127.0.0.1", Port: 9999}, nil
+		}, func(got Proxy) error {
+			if !want.Matches(got) {
+				t.Error("restored the competing proxy")
+			}
+			writes++
+			return nil
+		}, nil)
+		defer g.Stop()
+		for range 5 {
+			g.CheckOnWake()
+		}
+		synctest.Wait()
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if writes != 1 {
+			t.Fatal("missed resume or failed to coalesce", writes)
+		}
+		g.CheckOnWake()
+		synctest.Wait()
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if writes != 1 {
+			t.Fatal("resume bypassed cooldown")
+		}
+		g.Stop()
+		g.CheckOnWake()
+		time.Sleep(2 * time.Hour)
+		synctest.Wait()
+		if writes != 1 {
+			t.Fatal("resume revived disabled guard")
+		}
+	})
+}
+
 func TestGuardRetryRecoveryAndStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		want := Proxy{Enabled: true, Host: "localhost", Port: 7897, Bypass: []string{"local"}}
@@ -70,7 +111,7 @@ func TestGuardLongSessionWithoutTun(t *testing.T) {
 		changes := make(chan struct{}, 1)
 		current := want
 		replacements := []Proxy{{}, {Enabled: true, Host: "localhost", Port: 9999}, {Enabled: true, PAC: "http://example.invalid/other.pac"}}
-		var guard Guard
+		guard := Guard{OnContention: func() { t.Error("isolated hourly repairs reported as contention") }}
 		writes, reads := 0, 0
 		guard.watchWith(want, 5*time.Second, func() (Proxy, error) { reads++; return current, nil }, func(p Proxy) error { current = p; writes++; return nil }, func(context.Context) <-chan struct{} { return changes })
 		defer guard.Stop()
@@ -98,6 +139,45 @@ func TestGuardLongSessionWithoutTun(t *testing.T) {
 		synctest.Wait()
 		if reads != before || current.Enabled {
 			t.Fatal("guard re-enabled a manually disabled proxy")
+		}
+	})
+}
+
+func TestGuardSlowContentionKeepsRepairing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := Proxy{Enabled: true, Host: "localhost", Port: 7897}
+		cur := want
+		changes := make(chan struct{}, 1)
+		writes, warnings := 0, 0
+		g := Guard{OnContention: func() { warnings++ }}
+		defer g.Stop()
+		g.watchWith(want, 5*time.Second, func() (Proxy, error) { return cur, nil }, func(p Proxy) error {
+			writes++
+			cur = p
+			changes <- struct{}{} // healthy self-notification
+			return nil
+		}, func(context.Context) <-chan struct{} { return changes })
+		synctest.Wait()
+		others := []Proxy{{}, {Enabled: true, Host: "other", Port: 8080}, {Enabled: true, PAC: "http://other/pac"}}
+		for i := range 16 {
+			cur = others[i%len(others)]
+			changes <- struct{}{}
+			time.Sleep(250 * time.Millisecond)
+			synctest.Wait()
+			// At 31s intervals the fifth repair warns, then the fifteenth.
+			if writes != i+1 || !want.Matches(cur) || warnings != (i+6)/10 {
+				t.Fatalf("repair %d: writes=%d warnings=%d current=%+v", i+1, writes, warnings, cur)
+			}
+			time.Sleep(31*time.Second - 250*time.Millisecond)
+			synctest.Wait()
+		}
+		g.Stop()
+		cur = Proxy{}
+		changes <- struct{}{}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if writes != 16 || cur.Enabled {
+			t.Fatal("guard continued after Stop")
 		}
 	})
 }

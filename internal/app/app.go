@@ -103,8 +103,6 @@ type App struct {
 	backupMu      sync.Mutex         // serialize local backup naming and retention
 	activateMu    sync.Mutex         // select, apply and possibly restore the previous profile
 	takeoverMu    sync.Mutex         // serialize the dashboard's two-stage handoffs
-	tunRequest    atomic.Uint64      // ordinary switches supersede a dashboard handoff
-	proxyRequest  atomic.Uint64      // track each route separately, including explicit retries
 	startMu       sync.Mutex         // includes launcher selection, fallback and deferred recovery
 	stopCoreRetry context.CancelFunc // guarded by startMu
 	tunEpoch      atomic.Uint64      // invalidate deferred restarts even on off/on cycles
@@ -113,16 +111,17 @@ type App struct {
 		timer   *time.Timer
 		profile bool
 	}
-	lastRoutes   appliedRoutes  // guarded by applyMu
-	applyRetry   *applyRecovery // guarded by applyMu
-	mixedID      string         // last locally probed commit; guarded by applyMu
-	mixedPort    int            // revision-bound repair target, never an advertised listener
-	mixedRetry   *mixedOutage   // independent from profile retries; guarded by applyMu
-	meshResumeAt time.Time      // rate limit reloads if mesh starts keep failing; guarded by applyMu
-	applyMu      sync.Mutex     // one configuration at a time
-	sysproxyMu   sync.Mutex     // one system proxy switch at a time
-	sysApplying  atomic.Int32   // in-flight system proxy applies; tray keeps expected state until 0
-	tunApplying  atomic.Int32   // in-flight TUN applies/restarts; tray keeps expected state until 0
+	lastRoutes   appliedRoutes   // guarded by applyMu
+	applyRetry   *applyRecovery  // guarded by applyMu
+	applyPaused  *coreapi.Client // exhausted full-reload budget, cleared by explicit changes
+	mixedID      string          // last locally probed commit; guarded by applyMu
+	mixedPort    int             // revision-bound repair target, never an advertised listener
+	mixedRetry   *mixedOutage    // independent from profile retries; guarded by applyMu
+	meshResumeAt time.Time       // rate limit reloads if mesh starts keep failing; guarded by applyMu
+	applyMu      sync.Mutex      // one configuration at a time
+	sysproxyMu   sync.Mutex      // one system proxy switch at a time
+	sysApplying  atomic.Int32    // in-flight system proxy applies; tray keeps expected state until 0
+	tunApplying  atomic.Int32    // in-flight TUN applies/restarts; tray keeps expected state until 0
 
 	quitRestore    chan struct{} // macOS: cleanup joins the early restore
 	quitDeadline   time.Time     // current macOS restore phase, guarded by mu
@@ -884,6 +883,9 @@ func (a *App) scheduleWake() {
 	}
 	epoch := a.tunEpoch.Load()
 	a.wakeTimer = time.AfterFunc(3*time.Second, func() {
+		// Proxy-only users may have missed OS notifications during sleep.
+		// Wake the existing guard without waiting for a TUN or a service.
+		a.guard.CheckOnWake()
 		// Do not tear down a functioning TUN while the physical interface
 		// is still associating or acquiring its first address.
 		if before != nil && a.settings.Get().Tun.Enabled && !a.awaitWakeLink(id, epoch, uplinkReady) {

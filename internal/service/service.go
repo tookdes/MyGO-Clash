@@ -68,7 +68,9 @@ const (
 // Revision 10 binds each launch to the authenticated IPC peer's lifetime.
 // A distinct Start route prevents a downgraded helper from interpreting a
 // conditional launch as an unconditional replacement.
-const Revision = 10
+// Revision 11 pins the launch owner at connection time and distinguishes
+// an unavailable EasyTier system resolver from an authoritative negative.
+const Revision = 11
 
 // Status describes the service.
 type Status struct {

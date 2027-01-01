@@ -32,8 +32,9 @@ type Index struct {
 type diskIndex struct {
 	Index
 	Retries map[string]retryState `json:"retries,omitempty"`
-	// Never export an active subscription refresh before the running core
-	// has accepted these bytes. This survives an exit during the apply.
+	Journal *fileJournal          `json:"journal,omitempty"`
+	// Do not export a local subscription candidate before a running core
+	// accepts it. An inactive refresh can remain held across restarts.
 	Unconfirmed map[string][32]byte `json:"unconfirmed,omitempty"`
 }
 
@@ -47,8 +48,9 @@ type Manager struct {
 	dir    string
 	sealer *secure.Sealer
 
-	mu    sync.Mutex
-	index diskIndex
+	mu          sync.Mutex
+	index       diskIndex
+	recoveryErr error // preserve a failed undo for the next Open
 
 	// ProxyAddr returns the address of the core's mixed proxy, for
 	// downloads through it ("" when the core is not running).
@@ -67,7 +69,7 @@ type Manager struct {
 
 	updating          map[string]*updateFlight // guarded by mu
 	extensionRevision uint64
-	pending           *pendingUpdate // only a changed, unconfirmed current subscription
+	pending           *pendingUpdate // identity of the held current subscription
 }
 
 // Pointer identity distinguishes repeated bodies and same-second updates.
@@ -75,7 +77,7 @@ type Manager struct {
 type pendingUpdate struct {
 	profile Profile
 	hash    [32]byte
-	at      time.Time
+	at      time.Time // zero for confirmation-only generations (no automatic rollback)
 	// The manual undo slot always tracks the immediately preceding edit.
 	// During overlapping refreshes only, automatic recovery has to reach
 	// further back than that slot. Never deserialize this authority.
@@ -132,6 +134,11 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 	if err := validateUIDs(nil, m.index.Items); err != nil {
 		return nil, fmt.Errorf("read the profiles: %w", err)
 	}
+	if j := m.index.Journal; j != nil {
+		if err := m.restoreJournal(j); err != nil {
+			return nil, fmt.Errorf("restore interrupted profile transaction: %w", err)
+		}
+	}
 	changed := false
 	if i := m.find(m.index.Current); m.index.Current != "" && (i < 0 || !m.index.Items[i].IsProfile()) {
 		m.index.Current = ""
@@ -140,6 +147,14 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 	for i := range m.index.Items {
 		p := &m.index.Items[i]
 		p.Home = safeHome(p.Home)
+		// A crash between the body and index replacements may leave the
+		// hold pointing at the other version. Never release it on recovery.
+		if hash, held := m.index.Unconfirmed[p.UID]; held {
+			if body, err := m.readContent(p.UID); err == nil && sha256.Sum256(body) != hash {
+				m.index.hold(p.UID, body)
+				changed = true
+			}
+		}
 		if p.Prev != nil {
 			if _, err := os.Stat(m.prevPath(p.UID)); errors.Is(err, os.ErrNotExist) {
 				p.Prev = nil
@@ -161,7 +176,20 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 			return nil, err
 		}
 	}
+	m.resetPendingLocked()
 	return m, nil
+}
+
+// Even a held version without rollback authority needs a fresh identity:
+// an old success for identical bytes must not confirm a restart or undo.
+func (m *Manager) resetPendingLocked() {
+	m.pending = nil
+	uid := m.index.Current
+	if hash, held := m.index.Unconfirmed[uid]; held {
+		if i := m.find(uid); i >= 0 {
+			m.pending = &pendingUpdate{profile: m.index.Items[i], hash: hash}
+		}
+	}
 }
 
 func (m *Manager) indexPath() string             { return filepath.Join(m.dir, "index.bin") }
@@ -172,7 +200,14 @@ func (m *Manager) find(uid string) int {
 }
 
 func (m *Manager) saveIndex() error {
-	data, err := json.Marshal(m.index)
+	return m.writeIndex(m.index)
+}
+
+func (m *Manager) writeIndex(idx diskIndex) error {
+	if m.recoveryErr != nil {
+		return m.recoveryErr
+	}
+	data, err := json.Marshal(idx)
 	if err != nil {
 		return err
 	}
@@ -212,7 +247,7 @@ func (m *Manager) RollbackFailed(ctx context.Context, uid string, hash [32]byte,
 	u := m.pending
 	generation, _ := ctx.Value(rollbackKey{}).(*pendingUpdate)
 	if ctx.Err() != nil || u == nil || generation != u || u.profile.UID != uid ||
-		m.index.Current != uid || u.hash != hash || time.Since(u.at) > window {
+		m.index.Current != uid || u.hash != hash || u.at.IsZero() || time.Since(u.at) > window {
 		m.mu.Unlock()
 		return Profile{}, false, nil
 	}
@@ -259,6 +294,9 @@ func (m *Manager) rollbackLocked(uid string, expected *pendingUpdate) (Profile, 
 	it.Prev = old
 	it.LastError = ""
 	delete(next.Retries, uid)
+	if p.Type == TypeRemote && !bytes.Equal(cur, prev) {
+		next.hold(uid, prev)
+	}
 	err = m.commitLocked(next, itemWrite{uid: uid, data: cur, prev: true}, itemWrite{uid: uid, data: prev})
 	return *it, !bytes.Equal(cur, prev), err
 }
@@ -346,6 +384,9 @@ func (m *Manager) Content(uid string) ([]byte, error) {
 }
 
 func (m *Manager) readContent(uid string) ([]byte, error) {
+	if m.recoveryErr != nil {
+		return nil, m.recoveryErr
+	}
 	data, err := m.sealer.ReadFile(m.contentPath(uid), contentLabel(uid))
 	if errors.Is(err, secure.ErrNotSealed) {
 		return data, nil
@@ -456,9 +497,9 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 	first := next.Current == ""
 	if first {
 		next.Current = p.UID
-		if p.Type == TypeRemote {
-			next.hold(p.UID, content)
-		}
+	}
+	if p.Type == TypeRemote {
+		next.hold(p.UID, content)
 	}
 	err := m.commitLocked(next, itemWrite{uid: p.UID, data: content})
 	m.mu.Unlock()
@@ -591,6 +632,8 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		} else if prior := m.pending; prior != nil && prior.profile.UID == uid && prior.hash == sha256.Sum256(old) {
 			fallback = prior.fallback
 		}
+	}
+	if bodyChanged {
 		next.hold(uid, f.Content)
 	}
 	var writes []itemWrite
@@ -598,13 +641,21 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		writes = append(writes, itemWrite{uid: uid, data: old, prev: true})
 		it.Prev = it.version()
 	}
-	writes = append(writes, itemWrite{uid: uid, data: f.Content})
+	if bodyChanged {
+		writes = append(writes, itemWrite{uid: uid, data: f.Content})
+	}
 	applyFetched(it, f)
 	delete(next.Retries, uid)
 	p = *it
 	err = m.commitLocked(next, writes...)
-	if err == nil && next.Current == uid && bodyChanged && len(old) > 0 && readErr == nil {
-		m.pending = &pendingUpdate{profile: p, hash: sha256.Sum256(f.Content), at: time.Now(), fallback: fallback}
+	if err == nil && next.Current == uid {
+		if bodyChanged && len(old) > 0 && readErr == nil {
+			m.pending = &pendingUpdate{profile: p, hash: sha256.Sum256(f.Content), at: time.Now(), fallback: fallback}
+		} else if u := m.pending; !bodyChanged && u != nil && u.fallback == nil {
+			// A provisional undo slot without an accepted baseline is only
+			// eligible on the original refresh. Keep its confirmation identity.
+			u.at = time.Time{}
+		}
 	}
 	m.mu.Unlock()
 	if err != nil {
@@ -766,12 +817,17 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := Check(p.Type, content); err != nil {
+	if p.Type == TypeRemote {
+		err = CheckRemote(content, p.URL)
+	} else {
+		err = Check(p.Type, content)
+	}
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	i := m.find(uid)
-	if i < 0 || m.index.Items[i].Type != p.Type {
+	if i < 0 || m.index.Items[i].Type != p.Type || m.index.Items[i].URL != p.URL {
 		m.mu.Unlock()
 		return ErrNotFound
 	}
@@ -786,7 +842,7 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 			it.Proxies, it.Groups = countOf(cfg)
 		}
 	}
-	if it.Type == TypeRemote && next.Current == uid && (readErr != nil || !bytes.Equal(old, content)) {
+	if it.Type == TypeRemote && (readErr != nil || !bytes.Equal(old, content)) {
 		next.hold(uid, content)
 	}
 	err = m.commitLocked(next, itemWrite{uid: uid, data: content})
@@ -1029,7 +1085,7 @@ func (m *Manager) setCurrent(uid string, schedule bool) error {
 	if err != nil {
 		m.index.Current = prev
 	} else if prev != uid {
-		m.pending = nil
+		m.resetPendingLocked()
 	}
 	m.mu.Unlock()
 	if err == nil {

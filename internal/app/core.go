@@ -15,6 +15,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
+	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/paths"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
@@ -411,8 +412,16 @@ func (a *App) onCoreState(s coremgr.State) {
 	}
 }
 
+func (a *App) rollbackRejectedApply(err error) bool {
+	var rejected *profileApplyError
+	return errors.As(err, &rejected) && a.rollbackFailedProfile(rejected.ctx, rejected.err, rejected.uid, rejected.hash)
+}
+
 func (a *App) onCoreReady(ctx context.Context, c *coreapi.Client) {
-	if err := a.applyTo(ctx, c, false); err != nil && !errors.Is(err, context.Canceled) {
+	if a.et != nil {
+		a.et.primeSystem(ctx, c, new(easynet.SystemObserver).Status)
+	}
+	if err := a.applyTo(ctx, c, false); err != nil && !errors.Is(err, context.Canceled) && !a.rollbackRejectedApply(err) {
 		a.notifyErr("profiles", tr(a, "applyFailed"), err)
 	}
 }
@@ -526,11 +535,16 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 	}
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+	c := a.core.Control()
+	if p := a.applyRetry; p != nil && (p.client != c || p.epoch != a.tunEpoch.Load()) {
+		a.retireApplyRetry(p)
+	}
 	if ctx.Err() != nil {
+		a.retireApplyRetry(retry)
 		return ctx.Err()
 	}
-	c := a.core.Control()
-	if retry != nil && (retry != a.applyRetry || c != retry.client || retry.epoch != a.tunEpoch.Load() || a.stopping()) {
+	if retry != nil && (retry != a.applyRetry || a.stopping()) {
+		a.retireApplyRetry(retry)
 		return nil
 	}
 	if initial != nil && (initial != c || a.core.Client() == c) {
@@ -546,18 +560,21 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 			return nil
 		}
 	}
+	if c != nil && a.applyPaused == c && (routesOnly || retrySession != nil) {
+		return nil // background route/slow TUN ticks cannot reset a spent budget
+	}
 	if a.applyRetry != nil {
 		// A route refresh must not silently consume a pending profile retry.
 		if routesOnly {
 			return nil
 		}
-		a.applyRetry.timer.Stop()
-		a.applyRetry = nil
+		a.retireApplyRetry(a.applyRetry)
 	}
+	a.applyPaused = nil
 	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load()}
 	if retry != nil {
 		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
-		pending.conflicts = retry.conflicts
+		pending.conflicts, pending.failures = retry.conflicts, retry.failures
 	}
 	st := a.settings.Get()
 	var failed *profiles.Runtime
@@ -887,8 +904,7 @@ func (a *App) queueApply(routesOnly bool) {
 		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
 		defer cancel()
 		if err := a.applyTo(ctx, nil, only); err != nil && !errors.Is(err, context.Canceled) {
-			var rejected *profileApplyError
-			if !only && errors.As(err, &rejected) && a.rollbackFailedProfile(rejected.ctx, rejected.err, rejected.uid, rejected.hash) {
+			if !only && a.rollbackRejectedApply(err) {
 				return
 			}
 			a.notifyErr("profiles", tr(a, "applyFailed"), err)

@@ -268,6 +268,10 @@ func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy, repair bool) 
 		}
 	}
 	bindingsChanged := false
+	// A bypass edit alone is independent. Only a displaced leased route
+	// on the same service is evidence of a competing configuration.
+	replaced := make(map[target]bool)
+	var editedDomains []int
 	for n, k := range keys {
 		var cur value
 		if mac {
@@ -316,11 +320,17 @@ func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy, repair bool) 
 				if cur != want {
 					c.Prior = &cur
 				}
-			} else if repair && cur != want && k.Field != domains {
-				// Keep the first route, but never claim an external value as
-				// Prior: a crash before the write must leave it untouched.
-				// Standalone bypass keys remain independently editable.
-				c.Original = old[i].Original
+			} else if repair && cur != want {
+				// Never claim an external value as Prior: a crash before
+				// the write must leave it untouched.
+				if k.Field == domains {
+					editedDomains = append(editedDomains, i)
+				} else {
+					c.Original = old[i].Original
+					key := k.identity()
+					key.Field = domains
+					replaced[key] = true
+				}
 			}
 			next[i] = c
 		} else if cur != want {
@@ -328,6 +338,13 @@ func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy, repair bool) 
 		}
 		if cur != want {
 			steps = append(steps, step{key: k, from: cur, to: want})
+		}
+	}
+	// Linux plans mode last, after domains. Decide only once all route
+	// keys have been checked; new targets keep their own first snapshot.
+	for _, i := range editedDomains {
+		if replaced[next[i].Target.identity()] {
+			next[i].Original = old[i].Original
 		}
 	}
 	if len(steps) == 0 && !bindingsChanged {

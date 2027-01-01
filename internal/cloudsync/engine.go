@@ -29,6 +29,7 @@
 package cloudsync
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -129,6 +130,9 @@ type Device struct {
 	// Acknowledges applied deletions, not merely a read of the manifest.
 	// Like LastSync, piggyback on normal writes and the hourly heartbeat.
 	DeletesThrough uint64 `json:"deletesThrough,omitempty"`
+	// Only progress beyond the conservative legacy watermark. Older writers
+	// may drop these hints, delaying collection but never authorizing it.
+	CategoryDeletes map[string]uint64 `json:"categoryDeletes,omitempty"`
 	// Label is the name the user gave the device, which wins over Name.
 	Label   string `json:"label,omitempty"`
 	Version string `json:"version,omitempty"`
@@ -376,6 +380,9 @@ type Engine struct {
 	// are left as they are here and on the server, not pulled, and not
 	// pushed as deleted.
 	Wanted func(path string) bool
+	// InspectItem may hold unsupported profile kinds via Wanted. It reports
+	// whether a first-sync difference is only bootstrap metadata.
+	InspectItem func(path string, local, remote []byte) bool
 	// Now is the clock, for tests.
 	Now func() time.Time
 	// Self is what the manifest says of this device, beside its name, OS
@@ -500,12 +507,13 @@ const (
 )
 
 type step struct {
-	path   string
-	act    action
-	local  *Item
-	remote *Entry
-	data   []byte // what to push (push, merge) or what was pulled
-	reused bool   // a pre-existing object could be a GC candidate
+	path     string
+	act      action
+	local    *Item
+	remote   *Entry
+	data     []byte // what to push (push, merge) or what was pulled
+	copyData []byte // inspected remote bytes for KeepBoth, never pushed here
+	reused   bool   // a pre-existing object could be a GC candidate
 }
 
 // A 304 is an idle-sync optimization, not a safe basis for writes. Some
@@ -833,8 +841,37 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		localChanged := lExists != bLive || (lExists && bLive && hashes[p] != b.Hash)
 		remoteChanged := hasRemote && (!hasBase || r.Deleted != b.Deleted || !r.Clock.Equal(b.Clock))
 		s := step{path: p, local: lp, remote: rp}
+		// A future profile kind can share a known path. Inspect before even a
+		// local-wins decision or a deletion based on a legacy baseline. Reuse
+		// verified base bytes and avoid refetching an unchanged conflict.
+		var inspected []byte
+		equivalent := false
+		c, pending := previous[p]
+		_, hasMergeBase := e.State.BaseData[p]
+		cachedConflict := pending && lExists && localChanged && remoteChanged && hasMergeBase && e.mergeable(p) &&
+			e.State.Resolutions[p] == "" && c.RemoteHash == r.Hash && c.LocalHash == e.conflictHash(lp, false)
+		if e.InspectItem != nil && strings.HasPrefix(p, "profiles/item/") && rLive && hashes[p] != r.Hash && !cachedConflict {
+			inspected = e.State.BaseData[p]
+			if inspected == nil || e.Keys.Hash(inspected) != r.Hash {
+				if r.Size > remaining {
+					return nil, errors.New("too much data to download in one sync")
+				}
+				remaining -= r.Size
+				var err error
+				inspected, err = e.download(ctx, r)
+				if err != nil {
+					return nil, err
+				}
+			}
+			equivalent = e.InspectItem(p, it.Data, inspected)
+			if e.Wanted != nil && !e.Wanted(p) {
+				continue
+			}
+		}
 
 		switch {
+		case !hasBase && equivalent:
+			s.act = actPull // adopt the exact remote representation
 		case !localChanged && !remoteChanged:
 			if lExists && !hasRemote {
 				s.act = actPush // the server lost it (a reset vault): restore it
@@ -872,7 +909,12 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			s.act = actConflict
 			conflicts = append(conflicts, c)
 		}
-		if rLive && (s.act == actPull || s.act == actMerge || s.act == actCopy) {
+		if s.act == actPull {
+			s.data = inspected
+		} else if s.act == actCopy {
+			s.copyData = inspected
+		}
+		if inspected == nil && rLive && (s.act == actPull || s.act == actMerge || s.act == actCopy) {
 			if r.Size > remaining {
 				return nil, errors.New("too much data to download in one sync")
 			}
@@ -880,9 +922,13 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		}
 		if s.act == actMerge {
 			// Merge needs both versions and the base.
-			data, err := e.download(ctx, r)
-			if err != nil {
-				return nil, err
+			data := inspected
+			if data == nil {
+				var err error
+				data, err = e.download(ctx, r)
+				if err != nil {
+					return nil, err
+				}
 			}
 			preferRemote := r.Modified.After(lp.Modified)
 			if e.Policy == KeepRemote {
@@ -1107,6 +1153,23 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 	return next, nil
 }
 
+// Keep the set bounded and stable across clients, independent of their
+// enabled categories. Unknown namespaces share a conservative fallback.
+func deleteCategory(p string) string {
+	switch {
+	case strings.HasPrefix(p, "usage/"):
+		return "stats"
+	case strings.HasPrefix(p, "profiles/"):
+		return "profiles"
+	case p == "tailscale" || p == "tailscale/authkey":
+		return "tailscale"
+	case p == "settings", p == "dns":
+		return p
+	default:
+		return "other"
+	}
+}
+
 // The manifest is committed BEFORE applyLocal. Only a matching base from
 // a previous successful sync plus absence in this snapshot can confirm a
 // deletion. Stop at the first gap, including a disabled or held category.
@@ -1114,41 +1177,68 @@ func (e *Engine) acknowledgeDeletes(next *Manifest, hashes map[string]string, kn
 	if next.Seq == 0 {
 		return
 	}
-	through := min(e.State.LastSeq, next.Seq-1)
+	limit := min(e.State.LastSeq, next.Seq-1)
 	if !known {
-		through = 0
+		limit = 0
 	}
+	through := limit
+	progress := make(map[string]uint64)
 	for p, en := range next.Entries {
 		if !en.Deleted {
 			continue
 		}
+		cat := deleteCategory(p)
+		if _, ok := progress[cat]; !ok {
+			progress[cat] = limit
+		}
+		wanted := e.Wanted == nil || e.Wanted(p)
 		if en.DeletedSeq == 0 || en.DeletedSeq >= next.Seq {
+			if !wanted {
+				// No identity and outside our scope: leave it untouched.
+				through, progress[cat] = 0, 0
+				continue
+			}
 			en.DeletedSeq = next.Seq
 			next.Entries[p] = en
 		}
-		if en.DeletedSeq > through {
+		if en.DeletedSeq > progress[cat] {
 			continue
 		}
 		b := e.State.Base[p]
 		_, present := hashes[p]
 		if present || !b.Deleted || b.DeletedSeq != en.DeletedSeq || !b.Clock.Equal(en.Clock) ||
-			b.Device != en.Device || !b.Modified.Equal(en.Modified) || (e.Wanted != nil && !e.Wanted(p)) {
-			through = en.DeletedSeq - 1
+			b.Device != en.Device || !b.Modified.Equal(en.Modified) || !wanted {
+			progress[cat] = en.DeletedSeq - 1
+			through = min(through, progress[cat])
 		}
 	}
 	me := next.Devices[e.State.DeviceID]
-	me.DeletesThrough = through
+	me.DeletesThrough, me.CategoryDeletes = through, nil
+	for cat, seq := range progress {
+		if seq > through {
+			if me.CategoryDeletes == nil {
+				me.CategoryDeletes = make(map[string]uint64)
+			}
+			me.CategoryDeletes[cat] = seq
+		}
+	}
 	next.Devices[e.State.DeviceID] = me
 	// Count every enrolled device, even long-offline and legacy clients.
-	// Missing progress blocks collection; a fast wall clock is not an ack.
+	// Missing category progress falls back only to a valid global ack.
 	for _, d := range next.Devices {
-		if d.DeletesThrough == 0 || d.DeletesThrough >= next.Seq {
-			return
+		for cat, seq := range progress {
+			ack, ok := d.CategoryDeletes[cat]
+			if !ok {
+				ack = d.DeletesThrough
+			}
+			if ack >= next.Seq || d.DeletesThrough >= next.Seq {
+				ack = 0
+			}
+			progress[cat] = min(seq, ack)
 		}
-		through = min(through, d.DeletesThrough)
 	}
 	for p, en := range next.Entries {
-		if en.Deleted && en.DeletedSeq <= through && !en.Modified.IsZero() && next.Updated.Sub(en.Modified) >= 180*24*time.Hour {
+		if en.Deleted && en.DeletedSeq != 0 && en.DeletedSeq <= progress[deleteCategory(p)] && !en.Modified.IsZero() && next.Updated.Sub(en.Modified) >= 180*24*time.Hour {
 			delete(next.Entries, p)
 		}
 	}
@@ -1185,6 +1275,12 @@ func (m Manifest) clone() Manifest {
 	out := m
 	out.Entries = maps.Clone(m.Entries)
 	out.Devices = maps.Clone(m.Devices)
+	for id, d := range out.Devices {
+		if d.CategoryDeletes != nil {
+			d.CategoryDeletes = maps.Clone(d.CategoryDeletes)
+			out.Devices[id] = d
+		}
+	}
 	out.Removed = maps.Clone(m.Removed)
 	out.Activity = slices.Clone(m.Activity)
 	if out.Entries == nil {
@@ -1349,12 +1445,14 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 			if s.remote == nil || s.remote.Deleted {
 				changes[s.path] = nil
 			} else {
-				data, err := e.download(ctx, *s.remote)
-				if err != nil {
-					return err
+				if s.data == nil {
+					data, err := e.download(ctx, *s.remote)
+					if err != nil {
+						return err
+					}
+					s.data = data
 				}
-				changes[s.path] = data
-				s.data = data
+				changes[s.path] = s.data
 			}
 			rep.Pulled = append(rep.Pulled, s.path)
 		case actMerge:
@@ -1366,6 +1464,22 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 	}
 	if len(changes) == 0 {
 		return nil
+	}
+	// Downloads can take minutes. Recheck only destinations, so unrelated
+	// edits can still be published on the next run. Leave the old base on
+	// mismatch and let the next plan reconcile both versions.
+	fresh, err := e.Source.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range steps {
+		if s.act != actPull && s.act != actMerge {
+			continue
+		}
+		it, exists := fresh[s.path]
+		if exists != (s.local != nil) || (exists && !bytes.Equal(it.Data, s.local.Data)) || (e.Wanted != nil && !e.Wanted(s.path)) {
+			return fmt.Errorf("local data changed during sync: %s; retry sync", s.path)
+		}
 	}
 	return e.Source.Apply(ctx, changes)
 }

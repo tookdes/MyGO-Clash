@@ -104,11 +104,13 @@ type host struct {
 	shareMixed              bool                   // active tailnet forwards to Mixed; guarded by applyMu
 	wantTS, wantET, wantTun bool                   // committed requirements, not last observed listener state
 	dns                     dnsListeners           // actual owned sockets, guarded by applyMu
+	dnsService              resolver.Service       // last committed handler, for socket-only repairs
 	tsName                  string
 	unregDNS                func()
 	ctrl                    controller
 	public                  []chi.Route // mihomo routes captured before registering /mygo
 	stopTCP                 func()
+	controllerDone          <-chan struct{}
 	trust                   tunTrust
 
 	life     context.Context
@@ -167,6 +169,7 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		shutdown: shutdown,
 	}
 	go h.autoGeo(life)
+	go h.watchSockets(life)
 	log.Infoln("[Core] mode=%s home=%s privileged=%t %s", boot.Mode, boot.Home, isPrivileged(), processIdentity())
 	// Embed mode keeps the API from replacing the configuration, the
 	// binary (upgrade) or the process (restart) behind the app's back.

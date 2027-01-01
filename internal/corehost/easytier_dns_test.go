@@ -64,6 +64,20 @@ func TestEasyTierInMemoryDNS(t *testing.T) {
 			}
 		}
 	}
+	client.bind(&coreapi.EasyTierDNS{Name: enhance.MeshDNSName, Unavailable: true})
+	// Until a trusted system table arrives, none of the three resolver
+	// paths may cache NXDOMAIN or return an answer from a default server.
+	for _, r := range []*dns.Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver} {
+		q := new(D.Msg).SetQuestion("NAS.et.net.", D.TypeA)
+		if msg, err := client.ExchangeContext(t.Context(), q); err != nil || msg.Authoritative || msg.Rcode != D.RcodeServerFailure {
+			t.Fatalf("false authoritative negative: %v %v", msg, err)
+		}
+		if msg, err := r.ExchangeContext(t.Context(), q); err == nil {
+			t.Fatalf("missing table fell through to another DNS server: %v", msg)
+		}
+	}
+	update(1, "10.5.2.1", 204)
+	check("NAS.et.net.", D.TypeA, D.RcodeSuccess, "10.5.2.1")
 	client.bind(&coreapi.EasyTierDNS{Name: enhance.MeshDNSName})
 	check("NAS.et.net.", D.TypeA, D.RcodeNameError, "")
 	for i, ip := range []string{"10.5.2.2", "10.5.2.3"} {

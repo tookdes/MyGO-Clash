@@ -32,17 +32,22 @@ func TestUnconfirmedCoreExit(t *testing.T) {
 				}
 				return killErr
 			}
+			monitor := &peerMonitor{refs: 1, owner: &launchOwner{exited: func() bool { return false }, release: func() {}}}
+			defer monitor.release()
 			for _, handler := range []http.HandlerFunc{s.handleStop, s.handleStart} {
 				w := httptest.NewRecorder()
 				start := time.Now()
 				r := httptest.NewRequest(http.MethodPost, "/?pid=42&coreId=old", strings.NewReader(`{"nonce":"new","previousId":"old"}`))
-				handler(w, r.WithContext(context.WithValue(r.Context(), peerKey{}, Peer{PID: os.Getpid()})))
+				handler(w, r.WithContext(context.WithValue(r.Context(), peerKey{}, Peer{PID: os.Getpid(), monitor: monitor})))
 				if w.Code != http.StatusInternalServerError || time.Since(start) > 7*time.Second || s.core != cmd || s.coreDone != done || !s.status().CoreRunning {
 					t.Fatalf("unconfirmed stop: %d %s, status=%+v", w.Code, w.Body, s.status())
 				}
 				if killErr != nil && !strings.Contains(w.Body.String(), killErr.Error()) {
 					t.Fatalf("missing Kill error: %s", w.Body)
 				}
+			}
+			if monitor.refs != 1 {
+				t.Fatal("failed replacement leaked its GUI reference")
 			}
 			close(done)
 			if err := s.stopCore(); err != nil || s.core != nil || kills != 2 || s.status().CoreRunning {

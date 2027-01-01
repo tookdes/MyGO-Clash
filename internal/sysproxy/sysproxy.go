@@ -241,12 +241,13 @@ func Get() (Proxy, error) { return get() }
 type Guard struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	wake   chan struct{}
 	// OnFail fires once per streak of five or more failed checks.
 	// OnRepair receives the previous OS setting after a successful repair.
 	OnRepair func(Proxy)
 	OnFail   func(error)
-	// OnContention fires once per burst of repeated successful repairs.
-	// The guard slows down but keeps watching until explicitly stopped.
+	// OnContention reports bursts and sustained slower takeovers.
+	// Only bursts slow repairs; neither kind stops the guard.
 	OnContention func()
 }
 
@@ -270,7 +271,8 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 	if g.cancel != nil {
 		g.cancel()
 	}
-	g.cancel = cancel
+	wake := make(chan struct{}, 1)
+	g.cancel, g.wake = cancel, wake
 	onFail, onRepair, onContention := g.OnFail, g.OnRepair, g.OnContention
 	g.mu.Unlock()
 	go func() {
@@ -287,10 +289,23 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 		var lastRepair, notBefore time.Time
 		var cooldown time.Duration
 		repairs := 0
+		// Keep warning history separate from the short write cooldown.
+		const warningWindow = 5 * time.Minute
+		var recent [warnAfter]time.Time
+		var lastWarning time.Time
+		warnedInBurst := false
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-wake:
+				// Treat resume like a change notification, not a new watch.
+				// Preserve contention history and failed-write backoff.
+				if !pending && failures == 0 {
+					pending = true
+					t.Reset(max(250*time.Millisecond, time.Until(notBefore)))
+				}
+				continue
 			case _, open := <-changes:
 				if !open {
 					// Observer shutdown must not create a hot loop or disable
@@ -337,15 +352,21 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 					now := time.Now()
 					if now.Sub(lastRepair) >= 30*time.Second {
 						repairs = 0
+						warnedInBurst = false
 						cooldown = min(time.Second, interval)
 					}
 					lastRepair = now
 					repairs++
 					if repairs >= warnAfter {
 						cooldown = min(2*max(time.Second, cooldown), 15*time.Second)
-						if repairs == warnAfter && onContention != nil {
-							onContention()
-						}
+					}
+					copy(recent[:], recent[1:])
+					recent[warnAfter-1] = now
+					sustained := now.Sub(recent[0]) <= warningWindow && now.Sub(lastWarning) >= warningWindow
+					if !warnedInBurst && (repairs == warnAfter || sustained) && onContention != nil {
+						warnedInBurst = true
+						lastWarning = now
+						onContention()
 					}
 					notBefore = now.Add(cooldown)
 					if onRepair != nil {
@@ -375,13 +396,26 @@ func (g *Guard) reconcile(ctx context.Context, want Proxy, read func() (Proxy, e
 	return cur, err == nil, err
 }
 
+// CheckOnWake nudges only the current guard. A disabled guard stays off;
+// a repair already in progress needs no second write.
+func (g *Guard) CheckOnWake() {
+	if !g.mu.TryLock() {
+		return
+	}
+	defer g.mu.Unlock()
+	select {
+	case g.wake <- struct{}{}:
+	default:
+	}
+}
+
 // Stop stops guarding.
 func (g *Guard) Stop() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.cancel != nil {
 		g.cancel()
-		g.cancel = nil
+		g.cancel, g.wake = nil, nil
 	}
 }
 

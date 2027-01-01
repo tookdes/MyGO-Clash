@@ -152,6 +152,9 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*Fetched, err
 	if err := validateSource(cfg); err != nil {
 		return nil, err
 	}
+	if err := checkFeedTargets(cfg, rawURL); err != nil {
+		return nil, err
+	}
 	f.Proxies, f.Groups = countOf(cfg)
 	f.cfg = cfg
 	return f, nil

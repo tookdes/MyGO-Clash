@@ -230,8 +230,16 @@ func (m *Manager) Start(ctx context.Context, launcher Launcher) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if m.stopErr != nil && !exited(m.proc) && !m.mayRetryServiceStop(launcher) {
-		return m.stopErr
+	if m.stopErr != nil && !exited(m.proc) {
+		if _, sidecar := m.proc.(*sidecarProc); sidecar {
+			// Retry through the original child handle before canceling its
+			// supervisor. Another failed restart must not strand the child.
+			if err := m.stopProcess(ctx); err != nil {
+				return err
+			}
+		} else if !m.mayRetryServiceStop(launcher) {
+			return m.stopErr
+		}
 	}
 	if err := m.stopLocked(ctx); err != nil {
 		if m.mayRetryServiceStop(launcher) {
@@ -421,8 +429,12 @@ func waitHealthy(ctx context.Context, c *coreapi.Client, proc Process) (coreapi.
 
 // supervise restarts the core when it dies, with a growing delay.
 func (m *Manager) supervise(ctx context.Context, gen int) {
-	// A failed launch may leave an unowned guard. Retry cleanup only after
-	// health succeeded or the service identified our exact launch.
+	m.superviseWithHealth(ctx, gen, (*coreapi.Client).Health)
+}
+
+func (m *Manager) superviseWithHealth(ctx context.Context, gen int, probe func(*coreapi.Client, context.Context) (coreapi.Health, error)) {
+	// The child handle is ours even if bootstrap failed. A service guard
+	// instead needs health or proof of the exact launch before retrying.
 	var retryDone <-chan struct{}
 	stopFailures := 0
 	for {
@@ -437,6 +449,7 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 		if proc != nil {
 			done = proc.Done()
 		}
+		_, sidecar := proc.(*sidecarProc)
 		p, service := proc.(*serviceProc)
 		if service {
 			revoked = p.revoked
@@ -467,13 +480,13 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 				}
 				m.mu.Unlock()
 				if c == nil {
-					if proc == nil || (retryDone != nil && done == retryDone) || (service && p.verifiedLaunch()) {
+					if proc == nil || sidecar || (retryDone != nil && done == retryDone) || (service && p.verifiedLaunch()) {
 						break watch // never started, or retry one bounded Stop per tick
 					}
 					continue
 				}
 				hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				h, err := c.Health(hctx)
+				h, err := probe(c, hctx)
 				cancel()
 				if err == nil && proc != nil && ((proc.PID() > 0 && h.PID != proc.PID()) ||
 					(!started.IsZero() && !started.Equal(h.StartedAt))) {
@@ -534,12 +547,14 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			p.revokeLocked()
 			p.mu.Unlock()
 		}
+		// A mismatched endpoint revokes service control, not ownership of
+		// our child. Stop the latter via its pipe/handle, never the socket.
 		var stopErr error
-		if !wrongCore && !(service && p.lostOwnership()) {
+		if !service || (!wrongCore && !p.lostOwnership()) {
 			stopErr = m.stopProcess(ctx)
 		}
 		// Stop itself can be the first observer of an external stop.
-		if wrongCore || (service && p.lostOwnership()) {
+		if service && (wrongCore || p.lostOwnership()) {
 			// Neither Stop nor a later Start may claim the replacement.
 			// Retain the guard for an explicit launch after confirmed idle.
 			m.setState(func(s *State) {

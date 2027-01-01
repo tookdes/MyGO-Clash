@@ -53,8 +53,11 @@ func (a *App) watchTun(session context.Context, c *coreapi.Client) {
 		case <-session.Done():
 			return
 		case now := <-tick.C:
-			if epoch != a.tunEpoch.Load() {
-				return
+			// A rejected settings change can advance the epoch without
+			// replacing the checks session. Discard old retry timing, not
+			// the only watcher for a still-live privileged core.
+			if current := a.tunEpoch.Load(); current != epoch {
+				epoch, next = current, now.Add(tunSlowRetry)
 			}
 			if a.startMu.TryLock() {
 				next = a.pollTunLocked(session, c, epoch, now, next)

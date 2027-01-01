@@ -17,6 +17,61 @@ func (b *captureRepair) write(k target, v value) error {
 	return b.fakeOS.write(k, v)
 }
 
+type repairDesktop struct{ *fakeOS }
+
+func (*repairDesktop) plan(k target, cur value, p Proxy) (value, error) {
+	return (&desktopBackend{}).plan(k, cur, p)
+}
+
+func TestLeaseRepairDomainsFollowOnlyDisplacedLeasedRoute(t *testing.T) {
+	l, b := fakeLease(t)
+	l.os = &repairDesktop{b}
+	list := target{Service: kde, Field: domains}
+	mode := target{Service: kde, Field: "mode"}
+	independent := target{Service: gnome, Field: domains}
+	newList := target{Service: "new", Field: domains}
+	newRoute := target{Service: "new", Field: web}
+	b.keys = []target{list, mode, independent}
+	original := value{Server: "office"}
+	b.current[list] = original
+	b.current[mode] = value{Server: "0"}
+	p := Proxy{Enabled: true, Host: "localhost", Port: 7897, Bypass: []string{"local"}}
+	if err := l.Set(p); err != nil {
+		t.Fatal(err)
+	}
+	// A bypass-only edit survives even a subsequent full takeover.
+	edited := value{Server: "edited"}
+	b.current[list] = edited
+	if err := l.Repair(p); err != nil {
+		t.Fatal(err)
+	}
+	b.keys = append(b.keys, newList, newRoute)
+	other := value{Server: "competitor"}
+	b.current[list], b.current[mode] = other, value{Server: "2"}
+	b.current[independent], b.current[newList], b.current[newRoute] = other, other, other
+	if err := l.Repair(p); err != nil || b.current[list].Server != "local" || b.current[mode].Server != "1" {
+		t.Fatal("repair", err, b.current)
+	}
+	reopened := &Lease{path: l.path, sealer: l.sealer, os: l.os}
+	if err := reopened.Restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if b.current[list] != edited || b.current[mode].Server != "0" || b.current[independent] != other || b.current[newList] != other || b.current[newRoute] != other {
+		t.Fatal("wrong restoration point", b.current)
+	}
+}
+
+func TestLeaseRepairInvalidJournalDoesNotTakeOverNewTargets(t *testing.T) {
+	l, b := fakeLease(t)
+	if err := l.sealer.WriteFile(l.path, []byte("[]"), leaseLabel); err != nil {
+		t.Fatal(err)
+	}
+	p := Proxy{Enabled: true, Host: "localhost", Port: 7897}
+	if err := l.Repair(p); err == nil || b.writes != 0 {
+		t.Fatalf("invalid journal: err=%v writes=%d", err, b.writes)
+	}
+}
+
 func TestLeaseCrashDuringGuardRepair(t *testing.T) {
 	l, b := fakeLease(t)
 	k := target{Field: "LAN"}

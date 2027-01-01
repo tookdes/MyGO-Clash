@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 	"go4.org/netipx"
 )
@@ -41,7 +42,7 @@ func MeshDNSHosts(t *Tailnet, e EasyTier) (map[string]netip.Addr, error) {
 	}
 	hosts := make(map[string]netip.Addr)
 	for name, ip := range e.MagicHosts {
-		if ip.Is4() && allowed.Contains(ip) && ValidMeshHost(name) && strings.HasSuffix(name, ".et.net") {
+		if easynet.IsOverlayIPv4(ip) && allowed.Contains(ip) && ValidMeshHost(name) && strings.HasSuffix(name, ".et.net") {
 			hosts[name] = ip
 		}
 	}
@@ -256,7 +257,7 @@ func meshDNSPolicy(d *yamlx.Map, zone, server string) {
 			if !strings.HasPrefix(lower, "geosite:") && !strings.HasPrefix(lower, "rule-set:") {
 				var keep []string
 				for part := range strings.SplitSeq(k, ",") {
-					host := strings.TrimSuffix(strings.ToLower(part), ".")
+					host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(part)), ".")
 					if host != zone && !strings.HasSuffix(host, "."+zone) {
 						keep = append(keep, part)
 					}

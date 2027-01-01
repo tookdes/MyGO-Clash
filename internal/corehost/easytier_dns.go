@@ -46,7 +46,10 @@ func (c *meshDNSClient) ExchangeContext(_ context.Context, req *D.Msg) (*D.Msg, 
 	msg := new(D.Msg).SetReply(req)
 	msg.Authoritative = true
 	records := c.current.Load()
-	if records == nil || !strings.HasSuffix(name, ".et.net") || !easynet.IsOverlayIPv4(records.Hosts[name]) {
+	if records != nil && records.Unavailable {
+		msg.Authoritative = false
+		msg.Rcode = D.RcodeServerFailure
+	} else if records == nil || !strings.HasSuffix(name, ".et.net") || !easynet.IsOverlayIPv4(records.Hosts[name]) {
 		msg.Rcode = D.RcodeNameError
 	} else if q.Qclass == D.ClassINET && (q.Qtype == D.TypeA || q.Qtype == D.TypeANY) {
 		// Zero TTL: mihomo otherwise serves stale answers while refreshing

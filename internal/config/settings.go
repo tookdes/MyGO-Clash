@@ -1129,6 +1129,14 @@ type Store struct {
 	path   string
 	cur    Settings
 	sealer *secure.Sealer
+	routes RouteRevision
+}
+
+// RouteRevision is local to this store. A handoff must distinguish an
+// intervening off/on cycle from an unrelated edit, even before the caller
+// that saved it gets to run any of its network side effects.
+type RouteRevision struct {
+	Tun, Proxy uint64
 }
 
 // Only diskSettings holds encrypted profile contents. Keeping them alongside
@@ -1308,6 +1316,36 @@ func (s *Store) Update(fn func(*Settings)) (old, cur Settings, err error) {
 func (s *Store) update(fn func(*Settings) error) (old, cur Settings, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.updateLocked(fn)
+}
+
+// UpdateTakeover compares the revisions under the same lock as the write
+// and returns the revisions that the successful write established.
+func (s *Store) UpdateTakeover(fn func(*Settings, RouteRevision)) (old, cur Settings, revision RouteRevision, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, cur, err = s.updateLocked(func(next *Settings) error { fn(next, s.routes); return nil })
+	return old, cur, s.routes, err
+}
+
+// RequestSystemProxy also counts an explicit retry of an unchanged setting.
+func (s *Store) RequestSystemProxy(on bool) (old, cur Settings, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, cur, err = s.updateLocked(func(next *Settings) error { next.SystemProxy.Enabled = on; return nil })
+	if err == nil && old.SystemProxy.Enabled == on {
+		s.routes.Proxy++
+	}
+	return old, cur, err
+}
+
+func (s *Store) NoteTunRetry() {
+	s.mu.Lock()
+	s.routes.Tun++
+	s.mu.Unlock()
+}
+
+func (s *Store) updateLocked(fn func(*Settings) error) (old, cur Settings, err error) {
 	old = s.cur.Clone()
 	next := s.cur.Clone()
 	if err := fn(&next); err != nil {
@@ -1318,6 +1356,12 @@ func (s *Store) update(fn func(*Settings) error) (old, cur Settings, err error) 
 	}
 	if err := s.save(next); err != nil {
 		return old, old, err
+	}
+	if old.Tun.Enabled != next.Tun.Enabled || old.CoreMode != next.CoreMode {
+		s.routes.Tun++
+	}
+	if old.SystemProxy.Enabled != next.SystemProxy.Enabled {
+		s.routes.Proxy++
 	}
 	s.cur = next
 	return old, next.Clone(), nil

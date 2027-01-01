@@ -49,12 +49,6 @@ func (a *App) updateSettings(ctx context.Context, fn func(*config.Settings)) (co
 // settingsChanged applies the differences between two settings: as little
 // as needed, a mode switch never reloads the configuration.
 func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) error {
-	if old.Tun.Enabled != cur.Tun.Enabled || old.CoreMode != cur.CoreMode {
-		a.tunRequest.Add(1)
-	}
-	if old.SystemProxy.Enabled != cur.SystemProxy.Enabled {
-		a.proxyRequest.Add(1)
-	}
 	return a.applySettingsChange(ctx, old, cur, false)
 }
 
@@ -357,14 +351,13 @@ func (a *App) setMode(source, mode string) {
 
 // requestSystemProxy applies an explicit switch, including a retry.
 func (a *App) requestSystemProxy(ctx context.Context, on bool) (config.Settings, error) {
-	old, cur, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Enabled = on })
+	old, cur, err := a.settings.RequestSystemProxy(on)
 	if err != nil {
 		return old, err
 	}
 	if old.SystemProxy.Enabled == on {
 		// A failed OS write left the preference saved. Explicit retries must
 		// not depend on another preference change (in either direction).
-		a.proxyRequest.Add(1)
 		return cur, a.applySystemProxyRequest(cur, true)
 	}
 	return cur, a.settingsChanged(ctx, old, cur)
@@ -398,9 +391,7 @@ func (a *App) switchTakeover(ctx context.Context, tun bool) (config.Settings, er
 	}
 	// Start with both routes requested. Only undo a preference introduced
 	// here: an ordinary, already pending TUN request retains its retries.
-	var tunID, proxyID uint64
-	old, staged, err := a.settings.Update(func(s *config.Settings) {
-		tunID, proxyID = a.tunRequest.Load(), a.proxyRequest.Load()
+	old, staged, stagedRev, err := a.settings.UpdateTakeover(func(s *config.Settings, _ config.RouteRevision) {
 		if tun {
 			s.Tun.Enabled = true
 		} else {
@@ -431,9 +422,9 @@ func (a *App) switchTakeover(ctx context.Context, tun bool) (config.Settings, er
 	// Compare and finish under the store lock. A concurrent tray, Wi-Fi
 	// or control request wins, even if the switches cycled back. Preserve
 	// unrelated settings edits made during service startup or an OS write.
-	before, after, saveErr := a.settings.Update(func(s *config.Settings) {
-		ownTun := tunID == a.tunRequest.Load() && s.CoreMode == staged.CoreMode && s.Tun.Enabled == staged.Tun.Enabled
-		ownProxy := proxyID == a.proxyRequest.Load() && s.SystemProxy.Enabled == staged.SystemProxy.Enabled
+	before, after, _, saveErr := a.settings.UpdateTakeover(func(s *config.Settings, rev config.RouteRevision) {
+		ownTun := stagedRev.Tun == rev.Tun && s.CoreMode == staged.CoreMode && s.Tun.Enabled == staged.Tun.Enabled
+		ownProxy := stagedRev.Proxy == rev.Proxy && s.SystemProxy.Enabled == staged.SystemProxy.Enabled
 		if err == nil {
 			if ownTun && ownProxy {
 				s.Tun.Enabled, s.SystemProxy.Enabled = tun, !tun
@@ -486,7 +477,7 @@ func (a *App) retryMissingTun() bool {
 // running. Reapplying to that sidecar cannot enable TUN. Serialize an
 // explicit retry with the background recovery and recheck who won.
 func (a *App) retryTun(ctx context.Context) error {
-	a.tunRequest.Add(1)
+	a.settings.NoteTunRetry()
 	return a.retryTunRequest(ctx)
 }
 

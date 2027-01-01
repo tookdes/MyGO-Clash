@@ -3,6 +3,7 @@ package sysproxy
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -187,7 +188,9 @@ func TestLeaseUnconfirmedServiceDoesNotBlockOthers(t *testing.T) {
 			if reason == "lookup failed" {
 				other.Target.ServiceID = ""
 			} // legacy exact name
-			restored := false
+			// The two services restore concurrently. Disabling LAN must not
+			// change what the renamed Wi-Fi service returns on its re-read.
+			var lanRestored atomic.Bool
 			l.os = &networkBackend{
 				identities: func() (serviceNames, error) {
 					if reason == "lookup failed" {
@@ -209,9 +212,9 @@ func TestLeaseUnconfirmedServiceDoesNotBlockOthers(t *testing.T) {
 						if args[1] != "LAN" {
 							t.Fatal(args)
 						}
-						restored = true
+						lanRestored.Store(true)
 					}
-					if restored {
+					if args[1] == "LAN" && lanRestored.Load() {
 						return "Enabled: No\nAuthenticated Proxy Enabled: 0", nil
 					}
 					return "Enabled: Yes\nServer: localhost\nPort: 7897\nAuthenticated Proxy Enabled: 0", nil
@@ -220,8 +223,8 @@ func TestLeaseUnconfirmedServiceDoesNotBlockOthers(t *testing.T) {
 			if err := l.save([]change{lost, other}); err != nil {
 				t.Fatal(err)
 			}
-			if err := l.Set(Proxy{}); !errors.Is(err, errServiceIdentity) || !restored {
-				t.Fatal(err, restored)
+			if err := l.Set(Proxy{}); !errors.Is(err, errServiceIdentity) || !lanRestored.Load() {
+				t.Fatal(err, lanRestored.Load())
 			}
 			pending, err := l.load()
 			if err != nil || len(pending) != 1 || pending[0] != lost {

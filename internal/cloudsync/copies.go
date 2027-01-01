@@ -30,9 +30,13 @@ func (e *Engine) prepareCopies(ctx context.Context, steps []step, local map[stri
 			// Snapshot failed before we could record the transformed bytes.
 			// Ask the source to verify/reuse its deterministic copy again.
 		}
-		data, err := e.download(ctx, *s.remote)
-		if err != nil {
-			return false, err
+		data := s.copyData
+		if data == nil {
+			var err error
+			data, err = e.download(ctx, *s.remote)
+			if err != nil {
+				return false, err
+			}
 		}
 		p, err := e.Source.KeepBoth(ctx, s.path, data, e.deviceName(s.remote.Device))
 		if err != nil {

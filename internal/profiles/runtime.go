@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -58,20 +59,22 @@ func (rt *Runtime) RollbackContext(ctx context.Context) context.Context {
 // ConfirmApplied retires just the generation accepted by the core.
 func (m *Manager) ConfirmApplied(rt *Runtime) error {
 	m.mu.Lock()
-	if m.pending != nil && m.pending == rt.pending {
-		m.pending.fallback = nil // the published runtime only needs its identity
-		m.pending = nil
-	}
 	uid := rt.ProfileUID
 	hash, held := m.index.Unconfirmed[uid]
-	if !held || m.index.Current != uid || rt.ContentHash != hash || (m.pending != nil && m.pending != rt.pending) {
+	if !held || m.index.Current != uid || rt.ContentHash != hash || m.pending == nil || m.pending != rt.pending {
 		m.mu.Unlock()
 		return nil
 	}
 	delete(m.index.Unconfirmed, uid)
 	err := m.saveIndex()
+	// A successful apply revokes rollback even if saving the release
+	// fails. Keep the identity on failure so a stale receipt cannot retry it.
+	m.pending.at = time.Time{}
+	m.pending.fallback = nil
 	if err != nil {
 		m.index.Unconfirmed[uid] = hash
+	} else {
+		m.pending = nil
 	}
 	m.mu.Unlock()
 	// An earlier sync may have skipped this item while Apply was in flight.
@@ -187,6 +190,9 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 		// A legacy index or a synced item may predate download validation.
 		// Never let an empty subscription become an implicit DIRECT route.
 		err = validateSource(cfg)
+		if err == nil {
+			err = checkFeedTargets(cfg, cur.URL)
+		}
 	}
 	if err != nil {
 		return rt, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
@@ -202,7 +208,7 @@ func (rt *Runtime) enhance(ctx context.Context, in Inputs, cur Profile, files ma
 		}
 	}
 	remote := candidate || cur.Type == TypeRemote
-	var source groupMembers
+	var source *groupMembers
 	if remote {
 		source = sourceMembers(cfg)
 	}
@@ -228,6 +234,19 @@ func (rt *Runtime) enhance(ctx context.Context, in Inputs, cur Profile, files ma
 		}
 	}
 
+	// A remote subscription cannot choose the local interface on which
+	// the app shares its proxy. Only the user's AllowLAN switch opts in.
+	// Keep local profiles' deliberate interface restrictions intact.
+	if remote {
+		bind := "127.0.0.1"
+		if in.Base.AllowLAN {
+			bind = "*"
+		}
+		if cfg.Has("bind-address") && cfg.String("bind-address") != bind {
+			logf("cleanup", enhance.DiscardedNotes([]string{"bind-address"})...)
+		}
+		cfg.Set("bind-address", bind)
+	}
 	// The app's settings, which extensions cannot override.
 	enhance.ApplyBase(cfg, in.Base)
 	if in.Builtin {
@@ -304,8 +323,12 @@ func (rt *Runtime) enhance(ctx context.Context, in Inputs, cur Profile, files ma
 		logf("tailscale", enhance.ApplyTailscale(cfg, *in.Tailnet)...)
 	}
 	if remote {
+		ruleCount := len(cfg.Slice("rules"))
 		if err := validateEffective(cfg, source, func(entry enhance.LogEntry) { logf("cleanup", entry) }); err != nil {
 			return rt, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
+		}
+		if len(cfg.Slice("rules")) > ruleCount {
+			logf("cleanup", enhance.LogEntry{Level: "warn", Message: "No final routing rule; unmatched traffic will be rejected in rule mode"})
 		}
 		if candidate {
 			return nil, nil

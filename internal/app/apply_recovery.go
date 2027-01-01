@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
 )
@@ -41,7 +42,8 @@ type applyRecovery struct {
 	delay       time.Duration
 	busyPort    int    // compatibility fallback for pre-probe helpers
 	bindID      string // private availability check for an explicitly rejected apply
-	conflicts   int    // consecutive full attempts, never lightweight checks
+	conflicts   int    // full attempts rejected for bind conflicts
+	failures    int    // all failed full attempts, never lightweight checks
 	timer       *time.Timer
 }
 
@@ -105,6 +107,7 @@ func transientApplyError(err error) bool {
 }
 
 func (a *App) prepareApplyRetry(p *applyRecovery, err error, port int) {
+	p.failures++
 	var api *coreapi.APIError
 	if !errors.As(err, &api) || api.Status != http.StatusConflict {
 		return
@@ -166,17 +169,32 @@ func (a *App) retryBindReady(ctx context.Context, p *applyRecovery) bool {
 	return p.busyPort == 0 || a.settings.Get().Clash.MixedPort != p.busyPort || mixedPortAvailable(ctx, p.busyPort)
 }
 
-// Called under applyMu. One pending retry per app, superseded by any
-// newer apply. In particular, never restore the previous profile's YAML.
+// Only expensive configuration replays are budgeted. Socket checks and
+// the user's proxy guard have separate lifetimes. Editing or manually
+// reloading the profile (or a new core) starts a fresh series.
+const maxApplyFailures = 8
+
+// Called under applyMu. An expired timer must not indefinitely block
+// routesOnly or listener checks, nor clear a newer timer.
+func (a *App) retireApplyRetry(p *applyRecovery) {
+	if p != nil && a.applyRetry == p {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		a.applyRetry = nil
+	}
+}
+
 func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	if a.stopping() || a.core.Control() != p.client || p.epoch != a.tunEpoch.Load() {
+		a.retireApplyRetry(p)
 		return
 	}
-	// A legacy helper cannot probe every bind. Also bound repeated false
-	// positives (e.g. two listeners collide within the same candidate).
-	// A manual reload or config edit starts a new series.
-	if p.conflicts >= 5 {
-		log.Printf("core: repeated listener conflicts; waiting for a settings change or manual retry")
+	if p.conflicts >= 5 || p.failures >= maxApplyFailures {
+		a.retireApplyRetry(p)
+		a.applyPaused = p.client
+		log.Printf("core: automatic configuration retries paused after %d failures (%d conflicts); reload or edit to retry", p.failures, p.conflicts)
+		a.notify(Notice{Level: "warning", Message: tr(a, "applyFailed"), Detail: locales.HotkeyReactivateProfile(), Page: "profiles"})
 		return
 	}
 	p.delay = recoveryDelay(p.delay, p.busyPort != 0 || p.bindID != "")
@@ -184,7 +202,10 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	p.timer = time.AfterFunc(p.delay, func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Minute)
 		defer cancel()
-		if a.stopping() || a.core.Control() != p.client {
+		if a.stopping() || a.core.Control() != p.client || a.tunEpoch.Load() != p.epoch {
+			a.applyMu.Lock()
+			a.retireApplyRetry(p)
+			a.applyMu.Unlock()
 			return
 		}
 		if !a.retryBindReady(ctx, p) {
@@ -195,7 +216,7 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 			a.applyMu.Unlock()
 			return
 		}
-		if err := a.runApply(ctx, nil, false, nil, 0, p); err != nil && !errors.Is(err, context.Canceled) {
+		if err := a.runApply(ctx, nil, false, nil, 0, p); err != nil && !errors.Is(err, context.Canceled) && !a.rollbackRejectedApply(err) {
 			log.Printf("core: retrying configuration: %v", err)
 		}
 	})

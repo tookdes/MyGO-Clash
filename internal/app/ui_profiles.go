@@ -256,7 +256,7 @@ var ruleTypes = []string{"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-RE
 
 var noResolveTypes = []string{"IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "GEOIP", "RULE-SET"}
 
-var groupKinds = []string{"select", "url-test", "fallback", "load-balance", "relay"}
+var groupKinds = []string{"select", "url-test", "fallback", "load-balance"}
 
 func (m *mainUI) profilesView() {
 	s, a := &m.profs, m.a
@@ -1735,6 +1735,9 @@ func (m *mainUI) groupForm(add func(...any)) {
 			return strings.TrimSpace(s.groupName.Get()) == "" || len(s.members) == 0
 		}).OnClick(func() {
 			kind := s.groupKind.Peek()
+			if !slices.Contains(groupKinds, kind) {
+				return
+			}
 			g := map[string]any{"name": strings.TrimSpace(s.groupName.Peek()), "type": kind, "proxies": slices.Clone(s.members)}
 			if kind == "url-test" || kind == "fallback" || kind == "load-balance" {
 				g["url"], g["interval"] = s.groupURL.Peek(), 300

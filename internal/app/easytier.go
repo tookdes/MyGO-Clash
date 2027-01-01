@@ -28,9 +28,15 @@ type easyTierManager struct {
 	profile, iface string
 	network        [32]byte // invalidates records even if an edited profile keeps its ID
 	snapshot       coreapi.EasyTierStatus
+	expires        time.Time
 	dns            peerDNSCache
 	owner          *coreapi.Client // external observations belong to one core
-	dnsRevision    uint64          // guarded by a.applyMu
+	// Guarded by a.applyMu. Backoff survives ready-session replacement
+	// after a rejected apply on the same client.
+	dnsRevision uint64
+	dnsDirty    *coreapi.Client
+	observation uint64
+	retry       meshRouteRetry
 }
 
 func etSecret(id string, web bool) string {
@@ -105,7 +111,10 @@ func (m *easyTierManager) dnsSnapshot(routes appliedRoutes) (*coreapi.EasyTierDN
 		return nil, err
 	}
 	m.dnsRevision++
-	return &coreapi.EasyTierDNS{Name: enhance.MeshDNSName, Revision: m.dnsRevision, Hosts: hosts}, nil
+	return &coreapi.EasyTierDNS{
+		Name: enhance.MeshDNSName, Revision: m.dnsRevision, Hosts: hosts,
+		Unavailable: routes.easyTier.Mode == "system" && len(hosts) == 0,
+	}, nil
 }
 
 func (m *easyTierManager) coreConfig(e config.EasyTier, routes appliedRoutes) (*coreapi.EasyTierConfig, error) {
@@ -309,7 +318,7 @@ func (m *easyTierManager) routesWithDNS(e config.EasyTier, refresh context.Conte
 	}
 	m.mu.RLock()
 	st, owner := m.snapshot, m.owner
-	if m.profile != e.Active || m.iface != e.Interface || owner != nil && m.network != meshNetwork(e) {
+	if m.profile != e.Active || m.iface != e.Interface || owner != nil && m.network != meshNetwork(e) || !m.expires.IsZero() && !time.Now().Before(m.expires) {
 		st = coreapi.EasyTierStatus{}
 	}
 	m.mu.RUnlock()
@@ -334,99 +343,179 @@ func sameMeshRoutes(a, b *enhance.EasyTier) bool {
 	return reflect.DeepEqual(left, right)
 }
 
-// Update only an already committed route set. Failed IPC is retried on the
-// next poll, not via an expensive full apply. A revision protects against
-// delayed requests reaching the host after an intervening commit.
-func (m *easyTierManager) publishDNS(ctx context.Context, owner *coreapi.Client, e config.EasyTier, after *enhance.EasyTier) bool {
-	m.a.applyMu.Lock()
-	defer m.a.applyMu.Unlock()
-	if ctx.Err() != nil || owner != m.a.core.Control() || !reflect.DeepEqual(e, m.a.settings.Get().EasyTier) {
+type meshRouteRetry struct {
+	owner *coreapi.Client
+	next  time.Time
+	delay time.Duration
+}
+
+// Queueing is not a commit. Only convergence with lastRoutes clears the
+// backoff. Changing advertisements must not bypass it on every poll.
+func (r *meshRouteRetry) due(owner *coreapi.Client, now time.Time) bool {
+	if r.owner != owner {
+		*r = meshRouteRetry{owner: owner}
+	}
+	if now.Before(r.next) {
 		return false
 	}
-	routes := m.a.lastRoutes
-	if !sameMeshRoutes(routes.easyTier, after) {
-		return false
-	}
-	routes.easyTier = after
-	dns, err := m.dnsSnapshot(routes)
-	if err != nil || dns == nil {
-		return false
-	}
-	job, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if err := owner.UpdateEasyTierDNS(job, dns); err != nil {
-		return false
-	}
-	m.a.lastRoutes.easyTier = after
+	r.delay = min(time.Minute, max(5*time.Second, 2*r.delay))
+	r.next = now.Add(r.delay)
 	return true
 }
 
-// Only watch after the host has applied the initial configuration. On
-// restart its cancellation also invalidates samples waiting to be published.
+// reconcile runs under applyMu except for the IPC itself. A concurrent full
+// commit invalidates both the sampled base and the reserved DNS revision.
+func (m *easyTierManager) reconcile(ctx context.Context, owner *coreapi.Client, current func() bool, after *enhance.EasyTier, now time.Time) {
+	a := m.a
+	if a.applyRetry != nil || a.applyPaused == owner || ctx.Err() != nil {
+		return
+	}
+	a.reapply.Lock()
+	pending := a.reapply.profile
+	a.reapply.Unlock()
+	if pending {
+		return
+	}
+	routes := a.lastRoutes
+	if !sameMeshRoutes(routes.easyTier, after) {
+		if m.retry.due(owner, now) {
+			a.scheduleRoutes()
+		}
+		return
+	}
+	m.retry = meshRouteRetry{}
+	if after == nil || !after.MagicDNS || m.dnsDirty != owner && reflect.DeepEqual(routes.easyTier, after) {
+		return
+	}
+	routes.easyTier = after
+	dns, err := m.dnsSnapshot(routes)
+	if err != nil {
+		return
+	}
+	// A lost response may mean the host committed. Republish even if the
+	// names return to their old values before the next observation.
+	m.dnsDirty = owner
+	a.applyMu.Unlock()
+	job, cancel := context.WithTimeout(ctx, time.Second)
+	err = owner.UpdateEasyTierDNS(job, dns)
+	cancel()
+	a.applyMu.Lock()
+	if err == nil && m.dnsRevision == dns.Revision && a.applyRetry == nil && current() {
+		a.lastRoutes.easyTier = after
+		m.dnsDirty = nil
+	}
+}
+
+// The normal observer needs a ready session. Sample system mode before the
+// first apply so a working CLI can supply names and routes in that commit.
+// Never hold applyMu while invoking a command or let it overwrite a newer
+// observer, a different interface, or another core's ready session.
+func (m *easyTierManager) primeSystem(ctx context.Context, owner *coreapi.Client, sample func(context.Context, string, string) coreapi.EasyTierStatus) {
+	a := m.a
+	e, _ := a.effectiveEasyTier(a.settings.Get())
+	if e.Mode != "system" || !e.MagicDNS || ctx.Err() != nil || owner != a.core.Control() || a.core.Client() != nil {
+		return
+	}
+	a.applyMu.Lock()
+	m.observation++
+	ticket := m.observation
+	a.applyMu.Unlock()
+	st := sample(ctx, e.Interface, a.dirs.Core)
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	latest, _ := a.effectiveEasyTier(a.settings.Get())
+	if ctx.Err() != nil || ticket != m.observation || owner != a.core.Control() || a.core.Client() != nil || !reflect.DeepEqual(e, latest) {
+		return
+	}
+	m.mu.Lock()
+	m.profile, m.iface, m.snapshot, m.owner = e.Active, e.Interface, st, owner
+	m.network, m.expires = meshNetwork(e), time.Now().Add(30*time.Second)
+	m.mu.Unlock()
+}
+
+// Only watch after the initial commit. No app lock spans a CLI, endpoint
+// lookup or IPC. Re-read the cache after refresh, not the pre-lookup copy.
 func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	// Compare consecutive observations, not two cache reads in the same tick:
-	// a concurrent runtime preview may already have refreshed the cache.
-	m.a.applyMu.Lock()
-	previous := m.a.lastRoutes.easyTier
-	var retryDNS bool
-	m.a.applyMu.Unlock()
+	var system easynet.SystemObserver
 	for ctx.Err() == nil {
-		settings := m.a.settings.Get()
-		e, blocked := m.a.effectiveEasyTier(settings)
-		st := coreapi.EasyTierStatus{Source: "off", BackendState: "Stopped"}
-		if blocked != nil {
-			st.Source, st.Error = settings.EasyTier.Mode, blocked.Message
-		}
-		observed := true
-		switch e.Mode {
-		case "system":
-			st = easynet.SystemStatus(ctx, e.Interface)
-		case "external":
-			job, cancel := context.WithTimeout(ctx, 3*time.Second)
-			got, err := owner.EasyTierStatus(job)
-			cancel()
-			// A failed status request says nothing about OS routes. Removing
-			// and then re-adding them would recreate the Clash TUN twice.
-			observed = err == nil && got.Source == e.Mode
-			st = got
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if !reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) {
-			continue
-		}
-		if observed {
-			m.mu.Lock()
-			if ctx.Err() != nil {
-				m.mu.Unlock()
-				return
-			}
-			m.profile, m.iface, m.snapshot, m.owner = e.Active, e.Interface, st, owner
-			m.network = meshNetwork(e)
-			m.mu.Unlock()
-		}
-		// DNS recovery is independent of transient status RPC failures.
-		after := m.routesWithDNS(e, ctx)
-		if ctx.Err() == nil && reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) && (retryDNS || !reflect.DeepEqual(previous, after)) {
-			if !sameMeshRoutes(previous, after) {
-				m.a.scheduleRoutes()
-				retryDNS = false
-			} else {
-				// A lost response can mean the host did commit. Republish the
-				// next sample even if the records returned to their old values.
-				retryDNS = !m.publishDNS(ctx, owner, e, after)
-			}
-			previous = after
-		}
+		m.observe(ctx, owner, &system)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+func (m *easyTierManager) observe(ctx context.Context, owner *coreapi.Client, system *easynet.SystemObserver) {
+	a := m.a
+	a.applyMu.Lock()
+	if ctx.Err() != nil || owner == nil || owner != a.core.Client() {
+		a.applyMu.Unlock()
+		return
+	}
+	settings := a.settings.Get()
+	e, blocked := a.effectiveEasyTier(settings)
+	base, revision := a.lastRoutes.easyTier, m.dnsRevision
+	m.observation++
+	ticket := m.observation
+	a.applyMu.Unlock()
+
+	st := coreapi.EasyTierStatus{Source: "off", BackendState: "Stopped"}
+	if blocked != nil {
+		st.Source, st.Error = settings.EasyTier.Mode, blocked.Message
+	}
+	observed := true
+	var sample easynet.SystemObserver
+	switch e.Mode {
+	case "system":
+		// A superseded observation cannot seed the next poll's fallback.
+		sample = *system
+		st = sample.Status(ctx, e.Interface, a.dirs.Core)
+	case "external":
+		job, cancel := context.WithTimeout(ctx, 3*time.Second)
+		got, err := owner.EasyTierStatus(job)
+		cancel()
+		observed = err == nil && got.Source == e.Mode
+		st = got
+		m.routesWithDNS(e, ctx)
+	}
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	current := func() bool {
+		if ctx.Err() != nil || ticket != m.observation || base != a.lastRoutes.easyTier || owner != a.core.Client() {
+			return false
+		}
+		latest := a.settings.Get()
+		effective, _ := a.effectiveEasyTier(latest)
+		return reflect.DeepEqual(settings.EasyTier, latest.EasyTier) && reflect.DeepEqual(e, effective)
+	}
+	if revision != m.dnsRevision || !current() {
+		return
+	}
+	*system = sample
+	now := time.Now()
+	if observed {
+		m.mu.Lock()
+		m.profile, m.iface, m.snapshot, m.owner = e.Active, e.Interface, st, owner
+		m.network, m.expires = meshNetwork(e), now.Add(30*time.Second)
+		m.mu.Unlock()
+	}
+	after := m.cachedRoutes(e)
+	if e.Mode == "system" && e.MagicDNS && after != nil {
+		hosts, err := enhance.MeshDNSHosts(a.lastRoutes.tailnet, *after)
+		if err == nil && len(hosts) == 0 {
+			m.mu.Lock()
+			if m.snapshot.Error != "" {
+				m.snapshot.Error += "; "
+			}
+			m.snapshot.Error += "Magic DNS: no usable et.net records; check easytier-cli and the selected interface (no public fallback)"
+			m.mu.Unlock()
+		}
+	}
+	m.reconcile(ctx, owner, current, after, now)
 }
 
 func (a *App) saveEasyTier(ctx context.Context, next config.EasyTier) error {

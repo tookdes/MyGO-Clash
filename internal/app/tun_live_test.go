@@ -116,9 +116,16 @@ func TestWakeTunResolvers(t *testing.T) {
 		{"nameserver[0] : 192.0.2.1\nDNS configuration (for scoped queries)\nnameserver[0] : fd00::2", errTunDNS},
 		{"nameserver[0] : <unknown>", errTunProbe},
 		{"No DNS configuration available", errTunProbe},
+		{"flags : Request A records\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 198.18.0.2", errTunDNS},
+		{"nameserver(?) : unknown\nDNS configuration (for scoped queries)", errTunProbe},
 	} {
 		if err := checkTunResolvers("DNS configuration\n\nresolver #1\n  "+tc.data+"\n", addresses); !errors.Is(err, tc.want) {
 			t.Errorf("%q: got %v, want %v", tc.data, err, tc.want)
+		}
+	}
+	for _, report := range []string{"No DNS configuration available\n", "DNS configuration\r\n\r\nDNS configuration (for scoped queries)\r\n"} {
+		if !errors.Is(checkTunResolvers(report, addresses), errTunDNS) || !errors.Is(checkTunResolvers(report, nil), errTunProbe) {
+			t.Fatalf("expected confirmed loss only for a known TUN: %q", report)
 		}
 	}
 }

@@ -51,6 +51,7 @@ type server struct {
 	updating  sync.Mutex // one update at a time
 	staged    *[32]byte  // only this service's successfully verified executable
 	lifecycle sync.Mutex // serialize whole stop/start pairs, not just assignment of the PID
+	peers     sync.Map   // net.Conn -> *peerMonitor; closed even on malformed HTTP
 	owner     *launchOwner
 
 	mu       sync.Mutex
@@ -119,6 +120,31 @@ func Run(ctx context.Context, cfg Config) error {
 	return s.serve(ctx, ln, s.authorize(mux))
 }
 
+// Bind before reading headers/body or queuing behind lifecycle. Never
+// reopen a possibly recycled PID when Start finally runs.
+func (s *server) bindPeer(ctx context.Context, c net.Conn) context.Context {
+	ctx = connContext(ctx, c)
+	peer := peerOf(ctx)
+	if peer.PID <= 0 || allowed(ctx, s.cfg.Owner) != nil {
+		return ctx
+	}
+	owner, err := trackConnection(c, peer.PID)
+	if err != nil {
+		return ctx // status etc. still work; Start fails closed
+	}
+	peer.monitor = &peerMonitor{owner: owner, refs: 1}
+	s.peers.Store(c, peer.monitor)
+	return context.WithValue(ctx, peerKey{}, peer)
+}
+
+func (s *server) peerState(c net.Conn, state http.ConnState) {
+	if state == http.StateClosed || state == http.StateHijacked {
+		if m, ok := s.peers.LoadAndDelete(c); ok {
+			m.(*peerMonitor).release()
+		}
+	}
+}
+
 func (s *server) serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
 	ctx, cancelRequests := context.WithCancel(ctx)
 	srv := &http.Server{
@@ -127,7 +153,8 @@ func (s *server) serve(ctx context.Context, ln net.Listener, handler http.Handle
 		ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 		IdleTimeout:       60 * time.Second,
-		ConnContext:       connContext,
+		ConnContext:       s.bindPeer,
+		ConnState:         s.peerState,
 	}
 	// Shutdown closes the listener before waiting for handlers, so Serve
 	// returns and starts core cleanup concurrently with HTTP draining.
@@ -231,14 +258,17 @@ func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("service core already running"))
 		return
 	}
-	pid := peerOf(r.Context()).PID
-	if pid <= 0 || req.Nonce == "" {
+	peer := peerOf(r.Context())
+	if peer.PID <= 0 || req.Nonce == "" {
 		writeError(w, http.StatusBadRequest, errors.New("missing GUI or launch identity"))
 		return
 	}
-	owner, err := trackPeer(pid)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("cannot monitor GUI: %w", err))
+	owner := peer.monitor.acquire()
+	if owner == nil || owner.exited() {
+		if owner != nil {
+			owner.release()
+		}
+		writeError(w, http.StatusServiceUnavailable, errors.New("GUI exited or cannot be monitored"))
 		return
 	}
 	if err := s.stopCoreLocked(); err != nil {
@@ -248,9 +278,10 @@ func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Context().Err() != nil || owner.exited() {
 		owner.release()
+		writeError(w, http.StatusServiceUnavailable, errors.New("GUI exited or request canceled"))
 		return
 	}
-	err = s.startCore(req)
+	err := s.startCore(req)
 	// A bootstrap write failure can leave an unconfirmed process behind.
 	if s.core != nil {
 		s.owner = owner
@@ -494,9 +525,40 @@ type peerKey struct{}
 
 // Peer is who is on the other side of a connection to the service.
 type Peer struct {
-	PID   int
-	UID   int
-	Known bool
+	PID     int
+	UID     int
+	Known   bool
+	monitor *peerMonitor
+}
+
+// A keep-alive connection owns one reference. Each launch needs a distinct
+// fence and its own reference, which survives RPC cancellation/disconnect.
+type peerMonitor struct {
+	mu    sync.Mutex
+	owner *launchOwner
+	refs  int
+}
+
+func (m *peerMonitor) acquire() *launchOwner {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refs == 0 {
+		return nil
+	}
+	m.refs++
+	return &launchOwner{exited: m.owner.exited, release: m.release}
+}
+
+func (m *peerMonitor) release() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refs--
+	if m.refs == 0 {
+		m.owner.release()
+	}
 }
 
 func peerOf(ctx context.Context) Peer {

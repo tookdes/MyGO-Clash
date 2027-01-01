@@ -42,11 +42,30 @@ func TestSubscriptionDeleteVersusRefresh(t *testing.T) {
 				}
 				return r
 			}
+			// Open stamps the three templates independently on each device.
+			// Force a second boundary without sleeping or changing their bodies.
+			for _, uid := range []string{profiles.GlobalMerge, profiles.GlobalRules, profiles.GlobalScript} {
+				g, err := a.profiles.Get(uid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := b.profiles.Content(uid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				g.Updated++
+				if err := b.profiles.UpsertItem(&g, uid, body); err != nil {
+					t.Fatal(err)
+				}
+			}
 			put(a, "base")
 			put(b, "base")
 			run(a)
 			if r := run(b); len(r.Conflicts) != 0 {
 				t.Fatalf("initial sync: %+v", r)
+			}
+			if r := run(b); len(r.Conflicts)+len(r.Pushed)+len(r.Pulled)+len(r.Merged) != 0 {
+				t.Fatalf("bootstrap timestamps did not converge: %+v", r)
 			}
 			if err := a.profiles.DeleteFromSync(p.UID); err != nil {
 				t.Fatal(err)
