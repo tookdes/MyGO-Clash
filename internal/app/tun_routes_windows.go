@@ -15,7 +15,7 @@ func tunRoutes(index, _ int) (map[netip.Prefix]bool, error) {
 	defer windows.FreeMibTable(unsafe.Pointer(table))
 	out := map[netip.Prefix]bool{}
 	for _, row := range table.Rows() {
-		if int(row.InterfaceIndex) != index || row.ValidLifetime == 0 {
+		if int(row.InterfaceIndex) != index || row.ValidLifetime == 0 || row.Loopback != 0 {
 			continue
 		}
 		dst := &row.DestinationPrefix.Prefix

@@ -45,7 +45,7 @@ func TestMeshDNSDoesNotUsePublicFallback(t *testing.T) {
 				continue
 			}
 			p := d.Map(key)
-			if p.String("+.et.net") != "rcode://name_error" || p.String("+.ts.net") != MagicDNSIP || p.Has("PRIVATE.ET.NET,public.invalid") || p.Has("*.ts.net") {
+			if p.String("+.et.net") != "et://"+MeshDNSName || p.String("+.ts.net") != MagicDNSIP || p.Has("PRIVATE.ET.NET,public.invalid") || p.Has("*.ts.net") {
 				t.Fatal(p.ToStd())
 			}
 		}

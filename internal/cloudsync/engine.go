@@ -29,11 +29,9 @@
 package cloudsync
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -98,6 +96,9 @@ type Entry struct {
 	Device   string    `json:"device"`
 	Clock    VClock    `json:"clock"`
 	Deleted  bool      `json:"deleted,omitempty"`
+	// First ordinary sync that published this deletion with an identity.
+	// Legacy entries and admin-only changes start unacknowledged.
+	DeletedSeq uint64 `json:"deletedSeq,omitempty"`
 	// Label names the path for people, such as a profile's name.
 	Label string `json:"label,omitempty"`
 }
@@ -125,6 +126,9 @@ type Device struct {
 	Name     string    `json:"name"`
 	OS       string    `json:"os"`
 	LastSync time.Time `json:"lastSync"`
+	// Acknowledges applied deletions, not merely a read of the manifest.
+	// Like LastSync, piggyback on normal writes and the hourly heartbeat.
+	DeletesThrough uint64 `json:"deletesThrough,omitempty"`
 	// Label is the name the user gave the device, which wins over Name.
 	Label   string `json:"label,omitempty"`
 	Version string `json:"version,omitempty"`
@@ -148,8 +152,7 @@ func (d Device) DisplayName() string {
 	return d.Name
 }
 
-// sameInfo reports whether two entries of a device say the same, but for
-// the time of the last sync.
+// sameInfo compares device metadata, excluding sync progress.
 func (d Device) sameInfo(o Device) bool {
 	return d.Name == o.Name && d.OS == o.OS && d.Label == o.Label && d.Version == o.Version && d.Arch == o.Arch &&
 		d.Machine == o.Machine && string(d.PubKey) == string(o.PubKey) && d.Tailnet == o.Tailnet && d.Joined.Equal(o.Joined)
@@ -196,13 +199,19 @@ var errSealed = errors.New("the manifest does not open with this device's key")
 // follow adopts the key in vault.json when it is not the device's: the copy
 // sealed to the device, when another device replaced the key. It reports
 // whether it adopted one.
-func (e *Engine) follow(ctx context.Context, local map[string]Item) (bool, error) {
+func (e *Engine) follow(ctx context.Context, local map[string]Item, missing bool) (bool, error) {
 	meta, err := ReadVault(ctx, e.Client, e.Dir)
 	if err != nil {
 		return false, err
 	}
+	if meta.Plain() != e.Keys.Plain() {
+		return false, errors.New("vault encryption mode changed")
+	}
 	if meta.KeyID == e.Keys.ID {
 		return false, nil
+	}
+	if missing {
+		return false, errors.New("the vault key changed but the server manifest is missing")
 	}
 	keys, err := meta.OpenMember(e.State.DeviceID, e.Identity)
 	if errors.Is(err, ErrNoMember) {
@@ -216,7 +225,7 @@ func (e *Engine) follow(ctx context.Context, local map[string]Item) (bool, error
 	if err != nil {
 		return false, err
 	}
-	return true, e.adopt(keys, local)
+	return true, e.adoptVerified(ctx, keys, local)
 }
 
 // RemovedError is returned to a device that was removed from the vault.
@@ -255,7 +264,8 @@ type Source interface {
 	// returns false when the path does not merge.
 	Merge(path string, base, local, remote []byte, preferRemote bool) ([]byte, bool)
 	// KeepBoth keeps the remote version of a conflicting path as a copy,
-	// beside the local one, and returns the path of the copy.
+	// beside the local one, and returns the path of the copy. Replaying
+	// the same remote revision must reuse the copy, not overwrite edits.
 	KeepBoth(ctx context.Context, path string, remote []byte, device string) (string, error)
 }
 
@@ -284,19 +294,24 @@ const (
 
 // State is what a device remembers between syncs.
 type State struct {
-	DeviceID string           `json:"deviceId"`
-	KeyID    string           `json:"keyId"`
-	LastSeq  uint64           `json:"lastSeq,omitempty"`
-	Base     map[string]Entry `json:"base"`
+	// Local-only DAV account binding. An interrupted account replacement
+	// must not reuse another vault's device identity or deletion baseline.
+	AccountTarget string           `json:"accountTarget,omitempty"`
+	DeviceID      string           `json:"deviceId"`
+	KeyID         string           `json:"keyId"`
+	LastSeq       uint64           `json:"lastSeq,omitempty"`
+	LastDigest    string           `json:"lastDigest,omitempty"`
+	Base          map[string]Entry `json:"base"`
 	// BaseData keeps the base content of mergeable paths.
 	BaseData  map[string][]byte `json:"baseData"`
 	LastSync  time.Time         `json:"lastSync"`
 	LastError string            `json:"lastError,omitempty"`
 	// RetryAt is the server's cooldown for automatic requests, across restarts.
-	RetryAt     time.Time         `json:"retryAt,omitzero"`
-	Conflicts   []Conflict        `json:"conflicts"`
-	Resolutions map[string]string `json:"resolutions"`
-	LastGC      time.Time         `json:"lastGc"`
+	RetryAt       time.Time              `json:"retryAt,omitzero"`
+	Conflicts     []Conflict             `json:"conflicts"`
+	Resolutions   map[string]string      `json:"resolutions"`
+	PendingCopies map[string]pendingCopy `json:"pendingCopies,omitempty"`
+	LastGC        time.Time              `json:"lastGc"`
 	// Joined is when the device last joined the vault: removals before it
 	// no longer apply.
 	Joined time.Time `json:"joined,omitzero"`
@@ -397,6 +412,22 @@ type remoteManifest struct {
 	digest [sha256.Size]byte
 }
 
+func (e *Engine) remember(seq uint64, digest [sha256.Size]byte) {
+	e.State.LastSeq, e.State.LastDigest = seq, hex.EncodeToString(digest[:])
+}
+
+// Sequence alone cannot distinguish two writers committing from the same
+// parent. Persist the exact verified bytes, independently of the ETag cache.
+func (e *Engine) checkRevision(rm remoteManifest) error {
+	if rm.m.Seq < e.State.LastSeq {
+		return errors.New("the server manifest is older than the last successful sync")
+	}
+	if rm.m.Seq == e.State.LastSeq && e.State.LastDigest != "" && hex.EncodeToString(rm.digest[:]) != e.State.LastDigest {
+		return errors.New("different server manifests have the same sequence number")
+	}
+	return nil
+}
+
 // ManifestCache is a verified in-memory copy, never a substitute for checking
 // the server. In particular, Base is not a valid cache: it omits excluded
 // categories and intentionally retains older versions of conflicting objects.
@@ -474,6 +505,7 @@ type step struct {
 	local  *Item
 	remote *Entry
 	data   []byte // what to push (push, merge) or what was pulled
+	reused bool   // a pre-existing object could be a GC candidate
 }
 
 // A 304 is an idle-sync optimization, not a safe basis for writes. Some
@@ -520,6 +552,18 @@ func (e *Engine) idleManifest(hashes map[string]string) bool {
 	return true
 }
 
+func (e *Engine) snapshot(ctx context.Context) (map[string]Item, map[string]string, error) {
+	local, err := e.Source.Snapshot(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	hashes := make(map[string]string, len(local))
+	for p, it := range local {
+		hashes[p] = e.Keys.Hash(it.Data)
+	}
+	return local, hashes, nil
+}
+
 // Sync runs one sync.
 func (e *Engine) Sync(ctx context.Context) (Report, error) {
 	start := time.Now()
@@ -529,27 +573,23 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 	}
 	if e.State.Base == nil || e.State.KeyID != e.Keys.ID {
 		// A new vault: everything here is new to it.
-		e.State.LastSeq = 0
+		e.State.LastSeq, e.State.LastDigest = 0, ""
 		e.State.Base, e.State.BaseData, e.State.KeyID = map[string]Entry{}, map[string][]byte{}, e.Keys.ID
 	}
 	if e.State.BaseData == nil {
 		e.State.BaseData = map[string][]byte{}
 	}
-	local, err := e.Source.Snapshot(ctx)
+	local, hashes, err := e.snapshot(ctx)
 	if err != nil {
 		return rep, err
-	}
-	hashes := map[string]string{}
-	for p, it := range local {
-		hashes[p] = e.Keys.Hash(it.Data)
 	}
 
 	for attempt := 0; attempt < 4; attempt++ {
 		rep = Report{Retries: attempt}
 		rm, err := e.readManifest(ctx, attempt == 0 && e.idleManifest(hashes))
-		if errors.Is(err, errSealed) || (err == nil && rm.exists && rm.m.KeyID != "" && rm.m.KeyID != e.Keys.ID) || (err == nil && !rm.exists && e.State.LastSeq != 0) {
+		if errors.Is(err, errSealed) || (err == nil && (!rm.exists || (rm.m.KeyID != "" && rm.m.KeyID != e.Keys.ID))) {
 			// Never rebuild a missing manifest under a superseded key.
-			followed, ferr := e.follow(ctx, local)
+			followed, ferr := e.follow(ctx, local, err == nil && !rm.exists)
 			if ferr != nil {
 				return rep, ferr
 			}
@@ -566,11 +606,10 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		if err != nil {
 			return rep, err
 		}
-		// Seq advances across all writes, including rotation. Individual
-		// clocks can legitimately restart after tombstones expire. A missing
-		// manifest still follows the existing restore-from-local path.
-		if rm.exists && rm.m.Seq < e.State.LastSeq {
-			return rep, errors.New("the server manifest is older than the last successful sync")
+		if rm.exists {
+			if err := e.checkRevision(rm); err != nil {
+				return rep, err
+			}
 		}
 		if r, ok := rm.m.Removed[e.State.DeviceID]; ok && !r.At.Before(e.State.Joined) {
 			return rep, e.removedError(rm.m, r)
@@ -588,6 +627,11 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 			}
 		}
 		e.cur = rm.m
+		// Retry mirror cleanup after an interrupted device removal, including
+		// a rotation committed before the local state could be saved.
+		if err := e.applyRemovedUsage(ctx, rm.m, local, hashes); err != nil {
+			return rep, err
+		}
 		// A failed conditional write must not turn a tentative merge into
 		// the next attempt's local hash.
 		planned := maps.Clone(hashes)
@@ -595,9 +639,32 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		if err != nil {
 			return rep, err
 		}
+		created, err := e.prepareCopies(ctx, steps, local)
+		if err != nil {
+			return rep, err
+		}
+		if created {
+			local, hashes, err = e.snapshot(ctx)
+			if err != nil {
+				return rep, err
+			}
+			planned = maps.Clone(hashes)
+			steps, err = e.plan(ctx, local, planned, rm.m, &rep)
+			if err != nil {
+				return rep, err
+			}
+		}
+		if err := e.checkCopies(steps, planned, &rep); err != nil {
+			return rep, err
+		}
 		next, err := e.buildManifest(ctx, rm.m, steps, planned)
 		if err != nil {
 			return rep, err
+		}
+		for _, p := range rep.Copies {
+			if cp, ok := next.Entries[p]; !ok || cp.Deleted || cp.Hash != hashes[p] {
+				return rep, errors.New("cannot publish both versions of the conflict")
+			}
 		}
 		changedRemote := false
 		for _, s := range steps {
@@ -609,7 +676,8 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		_, removed := rm.m.Removed[e.State.DeviceID]
 		stale := !known || removed || !me.sameInfo(next.Devices[e.State.DeviceID]) || e.now().Sub(me.LastSync) > time.Hour
 		if changedRemote || !rm.exists || stale {
-			ok, err := e.writeManifest(ctx, rm, next)
+			e.acknowledgeDeletes(&next, hashes, rm.exists && known && !removed)
+			ok, err := e.writeManifest(ctx, rm, next, steps...)
 			if err != nil {
 				return rep, err
 			}
@@ -618,6 +686,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 			}
 		} else {
 			next = rm.m
+			e.remember(rm.m.Seq, rm.digest)
 		}
 		// The manifest is written: apply what came from the server.
 		if err := e.applyLocal(ctx, steps, &rep); err != nil {
@@ -673,7 +742,20 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 			}
 		}
 		e.cur = next
-		e.State.LastSeq = next.Seq
+		for _, c := range e.State.Conflicts {
+			if e.Wanted != nil && !e.Wanted(c.Path) && e.State.Resolutions[c.Path] != "" {
+				rep.Conflicts = append(rep.Conflicts, c)
+			}
+		}
+		e.State.Conflicts = rep.Conflicts
+		// Consume decisions only once the verified manifest and local apply
+		// both succeeded, including convergence after a lost PUT reply.
+		for p := range e.State.Resolutions {
+			if e.Wanted == nil || e.Wanted(p) {
+				delete(e.State.Resolutions, p)
+				delete(e.State.PendingCopies, p)
+			}
+		}
 		e.State.LastSync, e.State.LastError = e.now(), ""
 		e.State.KeyShared = len(next.Devices[e.State.DeviceID].PubKey) > 0
 		rep.Devices = len(next.Devices)
@@ -686,14 +768,11 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 				}
 			}
 		}
-		e.maybeGC(ctx, next)
-		if len(rep.Copies) > 0 {
-			// The copies kept aside are local data the server lacks: one more
-			// round sends them.
-			more, err := e.Sync(ctx)
-			rep.Pushed = append(rep.Pushed, more.Pushed...)
-			rep.Duration = time.Since(start)
-			return rep, err
+		if rm.exists {
+			e.maybeGC(ctx, next)
+		} else {
+			// A rebuild may omit objects known only to another device.
+			e.State.LastGC = e.now()
 		}
 		return rep, nil
 	}
@@ -734,9 +813,12 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		}
 		b, hasBase := e.State.Base[p]
 		r, hasRemote := remote.Entries[p]
-		// Older clients pruned tombstones after 30 days. A path previously
-		// seen in this manifest lineage is not a fresh local creation.
+		// Older clients pruned tombstones. Membership alone does not prove
+		// deletion: a lost concurrent commit also drops newly created paths.
 		if _, known := remote.Devices[e.State.DeviceID]; known && !hasRemote && hasBase && !b.Deleted {
+			if !remote.recordedDeletion(p) {
+				return nil, fmt.Errorf("server manifest lost %s without a deletion record", p)
+			}
 			r, hasRemote = Entry{Deleted: true}, true
 		}
 		var rp *Entry
@@ -745,6 +827,9 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		}
 		bLive := hasBase && !b.Deleted
 		rLive := hasRemote && !r.Deleted
+		if bLive && rLive && b.Hash != "changed" && b.Hash != r.Hash && b.Clock.Equal(r.Clock) {
+			return nil, fmt.Errorf("server changed %s without advancing its version", p)
+		}
 		localChanged := lExists != bLive || (lExists && bLive && hashes[p] != b.Hash)
 		remoteChanged := hasRemote && (!hasBase || r.Deleted != b.Deleted || !r.Clock.Equal(b.Clock))
 		s := step{path: p, local: lp, remote: rp}
@@ -769,7 +854,13 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			case (lExists && rLive && hashes[p] == r.Hash) || (!lExists && !rLive):
 				s.act = actConverge
 			default:
-				s.act = e.resolve(p, lp, r, &conflicts)
+				c, known := previous[p]
+				if known && e.State.Resolutions[p] != "" && !e.sameConflict(c, lp, r) {
+					// Never apply a decision to a different pair after a retry.
+					s.act = e.conflict(p, lp, r, &conflicts)
+				} else {
+					s.act = e.resolve(p, lp, r, &conflicts)
+				}
 			}
 		}
 		conflictHash := hashes[p]
@@ -804,8 +895,6 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 				// The versions do not merge after all (profile contents that
 				// differ): a conflict, rather than merging again in a loop.
 				s.act = e.conflict(p, lp, r, &conflicts)
-				c := &conflicts[len(conflicts)-1]
-				c.LocalHash, c.RemoteHash = conflictHash, r.Hash
 			} else {
 				s.data = merged
 				hashes[p] = e.Keys.Hash(merged)
@@ -818,7 +907,6 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 			steps = append(steps, s)
 		}
 	}
-	e.State.Conflicts = conflicts
 	rep.Conflicts = conflicts
 	return steps, nil
 }
@@ -826,7 +914,6 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 // resolve decides a path changed differently on both sides.
 func (e *Engine) resolve(p string, lp *Item, r Entry, conflicts *[]Conflict) action {
 	if choice, ok := e.State.Resolutions[p]; ok {
-		delete(e.State.Resolutions, p)
 		switch choice {
 		case KeepLocal:
 			return actPush
@@ -847,17 +934,14 @@ func (e *Engine) resolve(p string, lp *Item, r Entry, conflicts *[]Conflict) act
 			return actMerge
 		}
 	}
-	// A deletion against a change keeps the change: data is never lost to
-	// a conflict.
-	if lp == nil && !r.Deleted {
-		return actPull
-	}
+	// A changed subscription body may be a refresh or a manual edit. Never
+	// silently discard it or undo a deletion just because the body changed.
+	// Metadata-only refreshes already compare equal in the source snapshot.
 	if lp != nil && r.Deleted {
 		if b, known := e.State.Base[p]; !known || b.Hash == "changed" {
 			// No evidence that this copy was edited after the deletion.
 			return e.conflict(p, lp, r, conflicts)
 		}
-		return actPush
 	}
 	switch e.Policy {
 	case KeepLocal:
@@ -865,6 +949,11 @@ func (e *Engine) resolve(p string, lp *Item, r Entry, conflicts *[]Conflict) act
 	case KeepRemote:
 		return actPull
 	case "newest":
+		// A local deletion has no timestamp; a pruned tombstone may
+		// have none either. Don't guess which change came last.
+		if lp == nil || lp.Modified.IsZero() || r.Modified.IsZero() {
+			return e.conflict(p, lp, r, conflicts)
+		}
 		if r.Modified.After(lp.Modified) {
 			return actPull
 		}
@@ -873,11 +962,31 @@ func (e *Engine) resolve(p string, lp *Item, r Entry, conflicts *[]Conflict) act
 	return e.conflict(p, lp, r, conflicts)
 }
 
+func (e *Engine) conflictHash(it *Item, remoteDeleted bool) string {
+	if it == nil {
+		return ""
+	}
+	if it.ConflictContent != nil && !remoteDeleted {
+		return e.Keys.Hash(it.ConflictContent)
+	}
+	return e.Keys.Hash(it.Data)
+}
+
+func (e *Engine) sameConflict(c Conflict, lp *Item, r Entry) bool {
+	return c.RemoteDeleted == r.Deleted && c.LocalDeleted == (lp == nil) &&
+		(c.RemoteHash == "" || c.RemoteHash == r.Hash) && (c.LocalHash == "" || c.LocalHash == e.conflictHash(lp, r.Deleted))
+}
+
 // conflict records a path waiting for the user to choose a side.
 func (e *Engine) conflict(p string, lp *Item, r Entry, conflicts *[]Conflict) action {
+	var modified time.Time
+	if lp != nil {
+		modified = lp.Modified
+	}
 	*conflicts = append(*conflicts, Conflict{
-		Path: p, LocalModified: lp.Modified, RemoteModified: r.Modified, RemoteDevice: r.Device, RemoteName: e.deviceName(r.Device),
+		Path: p, LocalModified: modified, RemoteModified: r.Modified, RemoteDevice: r.Device, RemoteName: e.deviceName(r.Device),
 		LocalDeleted: lp == nil, RemoteDeleted: r.Deleted, Detected: e.now(),
+		LocalHash: e.conflictHash(lp, r.Deleted), RemoteHash: r.Hash,
 	})
 	return actConflict
 }
@@ -912,6 +1021,10 @@ func (e *Engine) download(ctx context.Context, en Entry) ([]byte, error) {
 
 // upload stores an object, unless the server has it.
 func (e *Engine) upload(ctx context.Context, hash string, plain []byte) error {
+	return e.putObject(ctx, hash, plain, nil)
+}
+
+func (e *Engine) putObject(ctx context.Context, hash string, plain []byte, reused *bool) error {
 	sealed, err := e.Keys.Seal(plain, hash)
 	if err != nil {
 		return err
@@ -926,7 +1039,10 @@ func (e *Engine) upload(ctx context.Context, hash string, plain []byte) error {
 		_, err = e.Client.Put(ctx, name, sealed, webdav.Condition{IfNoneMatch: true})
 	}
 	if errors.Is(err, webdav.ErrPrecondition) {
-		return nil // content-addressed: it is the same
+		if reused != nil {
+			*reused = true
+		}
+		return nil
 	}
 	return err
 }
@@ -963,7 +1079,7 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 				if s.local != nil && !s.local.Modified.IsZero() && s.act == actPush {
 					en.Modified = s.local.Modified.UTC()
 				}
-				if err := e.upload(ctx, en.Hash, data); err != nil {
+				if err := e.putObject(ctx, en.Hash, data, &s.reused); err != nil {
 					return Manifest{}, err
 				}
 			}
@@ -974,8 +1090,6 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 	if len(changes) > 0 {
 		next.addActivity(Activity{At: now, Device: e.State.DeviceID, Kind: "sync", Changes: changes})
 	}
-	// No per-path acknowledgements exist. Age or device activity in
-	// another category cannot prove every replica saw a deletion.
 	next.Format, next.KeyID = 1, e.Keys.ID
 	next.Seq++
 	next.Updated, next.Writer = now, e.State.DeviceID
@@ -991,6 +1105,53 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 	}
 	next.pruneRemoved(now)
 	return next, nil
+}
+
+// The manifest is committed BEFORE applyLocal. Only a matching base from
+// a previous successful sync plus absence in this snapshot can confirm a
+// deletion. Stop at the first gap, including a disabled or held category.
+func (e *Engine) acknowledgeDeletes(next *Manifest, hashes map[string]string, known bool) {
+	if next.Seq == 0 {
+		return
+	}
+	through := min(e.State.LastSeq, next.Seq-1)
+	if !known {
+		through = 0
+	}
+	for p, en := range next.Entries {
+		if !en.Deleted {
+			continue
+		}
+		if en.DeletedSeq == 0 || en.DeletedSeq >= next.Seq {
+			en.DeletedSeq = next.Seq
+			next.Entries[p] = en
+		}
+		if en.DeletedSeq > through {
+			continue
+		}
+		b := e.State.Base[p]
+		_, present := hashes[p]
+		if present || !b.Deleted || b.DeletedSeq != en.DeletedSeq || !b.Clock.Equal(en.Clock) ||
+			b.Device != en.Device || !b.Modified.Equal(en.Modified) || (e.Wanted != nil && !e.Wanted(p)) {
+			through = en.DeletedSeq - 1
+		}
+	}
+	me := next.Devices[e.State.DeviceID]
+	me.DeletesThrough = through
+	next.Devices[e.State.DeviceID] = me
+	// Count every enrolled device, even long-offline and legacy clients.
+	// Missing progress blocks collection; a fast wall clock is not an ack.
+	for _, d := range next.Devices {
+		if d.DeletesThrough == 0 || d.DeletesThrough >= next.Seq {
+			return
+		}
+		through = min(through, d.DeletesThrough)
+	}
+	for p, en := range next.Entries {
+		if en.Deleted && en.DeletedSeq <= through && !en.Modified.IsZero() && next.Updated.Sub(en.Modified) >= 180*24*time.Hour {
+			delete(next.Entries, p)
+		}
+	}
 }
 
 // self is this device's entry in the manifest, keeping what the old one
@@ -1054,6 +1215,27 @@ func (e *Engine) label(path string, data []byte) string {
 	return e.Label(path, data)
 }
 
+// A vault envelope alone is not proof of a successful rotation. Never save
+// a replacement key until it opens a non-rollback manifest for that key.
+func (e *Engine) adoptVerified(ctx context.Context, keys *Keys, local map[string]Item) error {
+	probe := Engine{Client: e.Client, Dir: e.Dir, Keys: keys}
+	rm, err := probe.fetchManifest(ctx)
+	if err != nil {
+		return err
+	}
+	if !rm.exists || rm.m.KeyID != keys.ID || keys.Plain() || (rm.m.Seq == e.State.LastSeq && e.State.LastDigest == "") {
+		return errors.New("cannot verify the replacement vault key")
+	}
+	if err := e.checkRevision(rm); err != nil {
+		return err
+	}
+	if err := e.adopt(keys, local); err != nil {
+		return err
+	}
+	e.remember(rm.m.Seq, rm.digest)
+	return nil
+}
+
 // adopt switches to keys another device put in place of the current ones,
 // and carries the base over: a path's base hash names its content under the
 // old naming key; the device that replaced the key kept every content as it
@@ -1086,25 +1268,57 @@ func (e *Engine) adopt(keys *Keys, local map[string]Item) error {
 
 // writeManifest writes next if the server still has what was read. It
 // returns false when it lost a race.
-func (e *Engine) writeManifest(ctx context.Context, rm remoteManifest, next Manifest) (bool, error) {
+func (e *Engine) writeManifest(ctx context.Context, rm remoteManifest, next Manifest, steps ...step) (bool, error) {
 	sealed, err := e.Keys.SealJSON(next, "manifest")
 	if err != nil {
 		return false, err
 	}
 	cond := webdav.Condition{IfMatch: webdav.StrongETag(rm.etag), IfNoneMatch: !rm.exists}
-	var unlock func()
-	if cond.IfMatch == "" {
-		// No strong validator (also on creation): serialize cooperating writers.
-		if unlock, err = e.lock(ctx); err != nil {
+	// Reusing a previously orphaned object also needs exclusion with GC,
+	// even when the manifest itself supports compare-and-swap.
+	if cond.IfMatch == "" || slices.ContainsFunc(steps, func(s step) bool { return s.reused }) {
+		l, err := e.lock(ctx)
+		if err != nil {
 			return false, err
 		}
-		defer unlock()
+		defer l.release()
+		ctx = l.ctx
+		if !rm.exists || !e.Keys.Plain() {
+			meta, _, err := e.lockedVault(l)
+			if err != nil {
+				return false, err
+			}
+			if meta.KeyID != e.Keys.ID || meta.Plain() != e.Keys.Plain() {
+				return false, webdav.ErrPrecondition
+			}
+		}
+		for _, s := range steps {
+			if !s.reused {
+				continue
+			}
+			if _, err := e.download(ctx, next.Entries[s.path]); errors.Is(err, webdav.ErrNotFound) {
+				return false, nil // GC won before the lock: upload again
+			} else if err != nil {
+				return false, err
+			}
+		}
 		cur, err := e.fetchManifest(ctx)
 		if err != nil {
 			return false, err
 		}
 		if cur.exists != rm.exists || cur.digest != rm.digest {
 			return false, nil
+		}
+		if err := l.check(); err != nil {
+			return false, err
+		}
+	} else if !e.Keys.Plain() {
+		meta, err := ReadVault(ctx, e.Client, e.Dir)
+		if err != nil {
+			return false, err
+		}
+		if meta.KeyID != e.Keys.ID || meta.Plain() {
+			return false, webdav.ErrPrecondition
 		}
 	}
 	if _, err := e.Client.Put(ctx, e.p(manifestFile), sealed, cond); errors.Is(err, webdav.ErrPrecondition) {
@@ -1121,57 +1335,11 @@ func (e *Engine) writeManifest(ctx context.Context, rm remoteManifest, next Mani
 	if !check.exists || check.digest != sha256.Sum256(sealed) {
 		return false, nil
 	}
+	e.remember(check.m.Seq, check.digest)
 	return true, nil
 }
 
-type lease struct {
-	Token   string    `json:"token"`
-	Device  string    `json:"device"`
-	Expires time.Time `json:"expires"`
-}
-
-// lock takes the lease of the vault, for servers without ETags.
-func (e *Engine) lock(ctx context.Context) (func(), error) {
-	for i := 0; i < 20; i++ {
-		// Don't overwrite a live lease on DAV servers ignoring If-None-Match.
-		got, tag, err := e.Client.GetLimited(ctx, e.p("lock.json"), 64<<10)
-		var l lease
-		if err == nil && json.Unmarshal(got, &l) == nil && e.now().After(l.Expires) {
-			if err := e.Client.Delete(ctx, e.p("lock.json"), webdav.StrongETag(tag)); err != nil && !errors.Is(err, webdav.ErrPrecondition) {
-				return nil, err
-			}
-			continue
-		}
-		if errors.Is(err, webdav.ErrNotFound) {
-			data, _ := json.Marshal(lease{Token: rand.Text(), Device: e.State.DeviceID, Expires: e.now().Add(time.Minute)})
-			_, err = e.Client.Put(ctx, e.p("lock.json"), data, webdav.Condition{IfNoneMatch: true})
-			if err == nil {
-				got, _, err = e.Client.GetLimited(ctx, e.p("lock.json"), 64<<10)
-			}
-			if err == nil && bytes.Equal(got, data) {
-				return func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					got, tag, err := e.Client.GetLimited(ctx, e.p("lock.json"), 64<<10)
-					if err == nil && bytes.Equal(got, data) {
-						_ = e.Client.Delete(ctx, e.p("lock.json"), webdav.StrongETag(tag))
-					}
-				}, nil
-			}
-		}
-		if err != nil && !errors.Is(err, webdav.ErrPrecondition) {
-			return nil, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(500+100*i) * time.Millisecond):
-		}
-	}
-	return nil, errors.New("another device holds the vault's lock")
-}
-
-// applyLocal writes what was pulled, merged or copied.
+// applyLocal writes what was pulled or merged.
 func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) error {
 	changes := map[string][]byte{}
 	for i := range steps {
@@ -1192,17 +1360,7 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 		case actMerge:
 			changes[s.path] = s.data
 			rep.Merged = append(rep.Merged, s.path)
-		case actCopy:
-			data, err := e.download(ctx, *s.remote)
-			if err != nil {
-				return err
-			}
-			cp, err := e.Source.KeepBoth(ctx, s.path, data, e.deviceName(s.remote.Device))
-			if err != nil {
-				return err
-			}
-			rep.Copies = append(rep.Copies, cp)
-		case actPush:
+		case actCopy, actPush:
 			rep.Pushed = append(rep.Pushed, s.path)
 		}
 	}
@@ -1223,6 +1381,17 @@ func (m Manifest) DeviceName(id string) string {
 		return r.Name
 	}
 	return id
+}
+
+func (m Manifest) recordedDeletion(p string) bool {
+	for i := len(m.Activity) - 1; i >= 0; i-- {
+		for _, ch := range m.Activity[i].Changes {
+			if ch.Path == p {
+				return ch.Deleted
+			}
+		}
+	}
+	return false
 }
 
 // Unknown dates (including a Unix epoch placeholder) are not evidence of age.
@@ -1250,14 +1419,34 @@ func (e *Engine) maybeGC(ctx context.Context, m Manifest) {
 	}
 	// Bound maintenance requests even on very large or hostile listings.
 	budget := 32
+	var l *heldLease
 	for _, info := range infos {
 		if used[info.Name] || !gcCandidate(info, e.now()) || webdav.StrongETag(info.ETag) == "" {
+			continue
+		}
+		if l == nil {
+			l, err = e.lock(ctx)
+			if err != nil {
+				return
+			}
+			defer l.release()
+			ctx = l.ctx
+			if !e.Keys.Plain() {
+				meta, _, err := e.lockedVault(l)
+				if err != nil || meta.KeyID != e.Keys.ID || meta.Plain() {
+					return
+				}
+			}
+		}
+		// A fast client must not collect a new upload still awaiting its
+		// manifest. Compare DAV Last-Modified with DAV Date, not local time.
+		if !gcCandidate(info, l.serverTime) {
 			continue
 		}
 		// Another writer can reuse even an old object. Never rely on a
 		// cached ETag or a listing taken before its manifest was published.
 		fresh, err := e.fetchManifest(ctx)
-		if err != nil || !fresh.exists || fresh.m.KeyID != e.Keys.ID || fresh.m.Seq != m.Seq ||
+		if err != nil || !fresh.exists || webdav.StrongETag(fresh.etag) == "" || e.checkRevision(fresh) != nil || fresh.m.KeyID != e.Keys.ID || fresh.m.Seq != m.Seq ||
 			fresh.m.Writer != m.Writer || !fresh.m.Updated.Equal(m.Updated) {
 			return
 		}
@@ -1265,6 +1454,9 @@ func (e *Engine) maybeGC(ctx context.Context, m Manifest) {
 			if en.Hash+".bin" == info.Name {
 				return
 			}
+		}
+		if l.check() != nil {
+			return
 		}
 		if err := e.Client.Delete(ctx, e.p("objects", info.Name), info.ETag); err != nil {
 			return
@@ -1307,6 +1499,9 @@ func (e *Engine) UpdateManifest(ctx context.Context, fn func(m *Manifest) error)
 		if rm.m.KeyID != "" && rm.m.KeyID != e.Keys.ID {
 			return errors.New("sync first: the vault's key changed")
 		}
+		if err := e.checkRevision(rm); err != nil {
+			return err
+		}
 		next := rm.m.clone()
 		if err := fn(&next); err != nil {
 			return err
@@ -1327,16 +1522,24 @@ func (e *Engine) UpdateManifest(ctx context.Context, fn func(m *Manifest) error)
 // RenameDevice gives a device a name of the user's, "" for its own.
 func (e *Engine) RenameDevice(ctx context.Context, id, label string) error {
 	label = strings.TrimSpace(label)
-	return e.UpdateManifest(ctx, func(m *Manifest) error {
+	unchanged := errors.New("unchanged device label")
+	err := e.UpdateManifest(ctx, func(m *Manifest) error {
 		d, ok := m.Devices[id]
 		if !ok {
 			return errors.New("no such device")
+		}
+		if d.Label == label {
+			return unchanged
 		}
 		d.Label = label
 		m.Devices[id] = d
 		m.addActivity(Activity{At: e.now().UTC(), Device: e.State.DeviceID, Kind: "rename", Target: id, Detail: label})
 		return nil
 	})
+	if err == unchanged {
+		return nil
+	}
+	return err
 }
 
 // RemoveDevice takes devices out of the vault: they leave the list and
@@ -1344,10 +1547,61 @@ func (e *Engine) RenameDevice(ctx context.Context, id, label string) error {
 // such as the data only they wrote. Their copy of the key still opens what
 // they have seen; Rotate takes that away too.
 func (e *Engine) RemoveDevice(ctx context.Context, ids []string, paths []string) error {
-	return e.UpdateManifest(ctx, func(m *Manifest) error {
+	var committed Manifest
+	err := e.UpdateManifest(ctx, func(m *Manifest) error {
 		e.removeFrom(m, ids, paths)
+		committed = *m
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return e.applyRemovedUsage(ctx, committed, nil, nil)
+}
+
+// Other devices' usage files are mirrors, not editable data. A verified
+// removal AND a tombstone authorize deleting the mirror even when the user
+// disabled stats on the device that requested removal. Never acknowledge
+// the tombstone before Apply succeeds: a leftover file would look new.
+func (e *Engine) applyRemovedUsage(ctx context.Context, m Manifest, local map[string]Item, hashes map[string]string) error {
+	var changes map[string][]byte
+	for id, removal := range m.Removed {
+		p := "usage/" + id
+		en := m.Entries[p]
+		if removal.By != e.State.DeviceID || id == e.State.DeviceID || !en.Deleted {
+			continue
+		}
+		b := e.State.Base[p]
+		if _, present := local[p]; !present && b.Deleted && b.Clock.Equal(en.Clock) {
+			continue
+		}
+		if changes == nil {
+			changes = make(map[string][]byte)
+		}
+		changes[p] = nil
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	if err := e.Source.Apply(ctx, changes); err != nil {
+		return err
+	}
+	if e.State.Base == nil {
+		e.State.Base = make(map[string]Entry)
+	}
+	for p := range changes {
+		e.State.Base[p] = m.Entries[p]
+		delete(e.State.BaseData, p)
+		delete(e.State.Resolutions, p)
+		delete(e.State.PendingCopies, p)
+		delete(local, p)
+		delete(hashes, p)
+	}
+	e.State.Conflicts = slices.DeleteFunc(e.State.Conflicts, func(c Conflict) bool {
+		_, removed := changes[c.Path]
+		return removed
+	})
+	return nil
 }
 
 func (e *Engine) removeFrom(m *Manifest, ids []string, paths []string) {
@@ -1363,7 +1617,15 @@ func (e *Engine) removeFrom(m *Manifest, ids []string, paths []string) {
 	}
 	for _, p := range paths {
 		en, ok := m.Entries[p]
-		if !ok || en.Deleted {
+		if !ok {
+			// An explicit device removal also retires its statistics when
+			// this server never saw them (for example after a rebuild).
+			id, usage := strings.CutPrefix(p, "usage/")
+			if !usage || id == e.State.DeviceID || !slices.Contains(ids, id) {
+				continue
+			}
+			en = e.State.Base[p]
+		} else if en.Deleted {
 			continue
 		}
 		m.Entries[p] = Entry{Device: e.State.DeviceID, Clock: en.Clock.Inc(e.State.DeviceID), Modified: now, Deleted: true, Label: en.Label}
@@ -1382,7 +1644,6 @@ func (s *State) Resolve(path, choice string) error {
 		s.Resolutions = map[string]string{}
 	}
 	s.Resolutions[path] = choice
-	s.Conflicts = slices.DeleteFunc(s.Conflicts, func(c Conflict) bool { return c.Path == path })
 	return nil
 }
 

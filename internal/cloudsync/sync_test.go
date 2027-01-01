@@ -265,10 +265,16 @@ func testSync(t *testing.T, etags bool) {
 		t.Fatalf("after keep both: %q / %q", a.src.get("profile/x"), a.src.get("profile/x (conflict)"))
 	}
 
-	// Deleting against a change keeps the change.
+	// Deleting against a change asks before resurrecting the path.
 	a.src.del("profile/y")
 	b.src.set("profile/y", "proxies: [y3]")
 	a.sync(t)
+	if r := b.sync(t); len(r.Conflicts) != 1 || !r.Conflicts[0].RemoteDeleted {
+		t.Fatalf("missing deletion conflict: %+v", r)
+	}
+	if err := b.eng.State.Resolve("profile/y", KeepLocal); err != nil {
+		t.Fatal(err)
+	}
 	b.sync(t)
 	a.sync(t)
 	if a.src.get("profile/y") != "proxies: [y3]" {

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"go4.org/netipx"
 )
 
 // A listener's Enable bit only means it was opened. Inspect the kernel's
@@ -16,18 +17,52 @@ type tunObservation struct {
 	routes    map[netip.Prefix]bool
 }
 
+// Loss reports are comparable so confirmation can distinguish the same
+// missing prefix twice from two different, still changing snapshots.
+type tunLoss string
+
+func (e tunLoss) Error() string { return string(e) }
+
 func (o tunObservation) check(want *coreapi.TunState) error {
 	if !o.up {
-		return fmt.Errorf("TUN interface %s is missing or down", want.Device)
+		return tunLoss(fmt.Sprintf("TUN interface %s is missing or down", want.Device))
 	}
 	for _, ip := range want.Addresses {
 		if !o.addresses[ip.Unmap()] {
-			return fmt.Errorf("TUN interface %s lost address %s", want.Device, ip)
+			return tunLoss(fmt.Sprintf("TUN interface %s lost address %s", want.Device, ip))
 		}
 	}
+	if len(want.Routes) == 0 {
+		return nil
+	}
+	// The expected union already has all exclusions subtracted. A kernel
+	// may coalesce siblings or split a route further, but a default route
+	// spanning a hole is not equivalent. Ignore unrelated connected routes.
+	var expected, observed netipx.IPSetBuilder
 	for _, p := range want.Routes {
-		if !o.routes[p.Masked()] {
-			return fmt.Errorf("TUN interface %s lost route %s", want.Device, p)
+		expected.AddPrefix(p)
+	}
+	ranges, err := expected.IPSet()
+	if err != nil {
+		return errTunProbe
+	}
+	for p, present := range o.routes {
+		if !present || !p.IsValid() {
+			continue
+		}
+		if ranges.ContainsPrefix(p) {
+			observed.AddPrefix(p)
+		} else if ranges.OverlapsPrefix(p) {
+			return tunLoss(fmt.Sprintf("TUN interface %s route %s covers excluded destinations", want.Device, p))
+		}
+	}
+	covered, err := observed.IPSet()
+	if err != nil {
+		return errTunProbe
+	}
+	for _, p := range want.Routes {
+		if !covered.ContainsPrefix(p) {
+			return tunLoss(fmt.Sprintf("TUN interface %s lost route %s", want.Device, p))
 		}
 	}
 	return nil

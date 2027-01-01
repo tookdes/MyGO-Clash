@@ -2,7 +2,6 @@ package cloudsync
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -21,6 +20,8 @@ type vaultRecord struct {
 type rotation struct {
 	Next     VaultMeta         `json:"next"`
 	Manifest [sha256.Size]byte `json:"manifest"`
+	// Only an exact match proves the staged PUT did not take effect.
+	Previous [sha256.Size]byte `json:"previous"`
 }
 
 func vaultEngine(c *webdav.Client, dir string) *Engine {
@@ -28,7 +29,8 @@ func vaultEngine(c *webdav.Client, dir string) *Engine {
 }
 
 // Call under the vault lease, including when only weak tags are available.
-func (e *Engine) replaceVault(ctx context.Context, before, after []byte) error {
+func (e *Engine) replaceVault(l *heldLease, before, after []byte) error {
+	ctx := l.ctx
 	if len(after) > maxVaultBytes {
 		return errors.New("vault metadata too large")
 	}
@@ -39,6 +41,9 @@ func (e *Engine) replaceVault(ctx context.Context, before, after []byte) error {
 	}
 	if !bytes.Equal(cur, before) {
 		return webdav.ErrPrecondition
+	}
+	if err := l.check(); err != nil {
+		return err
 	}
 	if _, err := e.Client.Put(ctx, p, after, webdav.Condition{IfMatch: webdav.StrongETag(tag)}); err != nil {
 		return err
@@ -53,7 +58,8 @@ func (e *Engine) replaceVault(ctx context.Context, before, after []byte) error {
 // Resolve a pending commit under the same lease as Rotate. Never publish
 // the new key to writers before promotion, or they could change the digest.
 // An unrelated manifest or a read error never triggers a rollback PUT.
-func (e *Engine) lockedVault(ctx context.Context) (VaultMeta, []byte, error) {
+func (e *Engine) lockedVault(l *heldLease) (VaultMeta, []byte, error) {
+	ctx := l.ctx
 	data, _, err := e.Client.GetLimited(ctx, e.p("vault.json"), maxVaultBytes)
 	if err != nil {
 		return VaultMeta{}, nil, err
@@ -63,17 +69,29 @@ func (e *Engine) lockedVault(ctx context.Context) (VaultMeta, []byte, error) {
 		return VaultMeta{}, nil, err
 	}
 	if v.Pending != nil {
+		if v.Format != vaultFormat || v.Version != 1 || v.KeyID == "" || v.Pending.Next.Format != vaultFormat || v.Pending.Next.Version != 1 || v.Pending.Next.KeyID == "" || v.Pending.Next.KeyID == v.KeyID {
+			return VaultMeta{}, nil, errors.New("invalid pending vault rotation")
+		}
 		body, _, err := e.Client.Get(ctx, e.p(manifestFile))
+		if errors.Is(err, webdav.ErrNotFound) {
+			return VaultMeta{}, nil, errors.New("pending vault rotation: restore the missing manifest before syncing")
+		}
 		if err != nil {
 			return VaultMeta{}, nil, err
 		}
-		if sha256.Sum256(body) == v.Pending.Manifest {
-			out, _ := json.MarshalIndent(v.Pending.Next, "", "  ")
-			if err := e.replaceVault(ctx, data, out); err != nil {
-				return VaultMeta{}, nil, err
-			}
-			return v.Pending.Next, out, nil
+		switch sha256.Sum256(body) {
+		case v.Pending.Manifest:
+			v.VaultMeta = v.Pending.Next
+		case v.Pending.Previous:
+			// The old manifest is intact; discard only the uncommitted stage.
+		default:
+			return VaultMeta{}, nil, errors.New("pending vault rotation: unrecognized manifest")
 		}
+		out, _ := json.MarshalIndent(v.VaultMeta, "", "  ")
+		if err := e.replaceVault(l, data, out); err != nil {
+			return VaultMeta{}, nil, err
+		}
+		return v.VaultMeta, out, nil
 	}
 	return v.VaultMeta, data, nil
 }

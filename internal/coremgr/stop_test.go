@@ -103,7 +103,9 @@ func (s unavailableService) Status(context.Context) (service.Status, error) {
 	}
 }
 
-func (unavailableService) StopCore(context.Context, int) error { return context.DeadlineExceeded }
+func (unavailableService) StopCoreInstance(context.Context, int, string) error {
+	return context.DeadlineExceeded
+}
 
 func TestServiceLossIsNotExit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -139,7 +141,7 @@ func (s *lostStart) StartCore(context.Context, service.StartRequest) (service.St
 }
 
 func (s *lostStart) Status(context.Context) (service.Status, error) { return s.status, s.err }
-func (*lostStart) StopCore(context.Context, int) error {
+func (*lostStart) StopCoreInstance(context.Context, int, string) error {
 	panic("must not stop an unverified PID")
 }
 
@@ -206,12 +208,14 @@ type recoveringService struct {
 	replace bool
 }
 
-func (s *recoveringService) StartCore(context.Context, service.StartRequest) (service.Status, error) {
+func (s *recoveringService) StartCore(_ context.Context, req service.StartRequest) (service.Status, error) {
+	s.status.CoreID, s.status.Revision = req.CoreID(), service.Revision
+	s.status.UpdateKey, s.status.Updates = service.UpdateKey, service.UpdateKey != ""
 	return s.status, nil
 }
 func (s *recoveringService) Status(context.Context) (service.Status, error) { return s.status, nil }
-func (s *recoveringService) StopCore(_ context.Context, pid int) error {
-	if pid != 42 {
+func (s *recoveringService) StopCoreInstance(_ context.Context, pid int, id string) error {
+	if pid != 42 || id == "" || id != s.status.CoreID {
 		panic("wrong PID")
 	}
 	s.stops++

@@ -1,10 +1,31 @@
 package coreapi
 
+import (
+	"context"
+	"net/http"
+	"net/netip"
+)
+
+const PathEasyTierDNS = "/mygo/easytier/dns"
+
+// EasyTierDNS is an immutable, route-filtered snapshot for the core resolver.
+// Revision is monotonic within the GUI session identified by Name.
+type EasyTierDNS struct {
+	Name     string                `json:"name"`
+	Revision uint64                `json:"revision"`
+	Hosts    map[string]netip.Addr `json:"hosts,omitempty"`
+}
+
+func (c *Client) UpdateEasyTierDNS(ctx context.Context, snapshot *EasyTierDNS) error {
+	return c.do(ctx, http.MethodPost, PathEasyTierDNS, nil, snapshot, nil)
+}
+
 // EasyTierConfig is passed to the core in memory only.
 type EasyTierConfig struct {
-	Enabled  bool   `json:"enabled"`
-	External bool   `json:"external"`
-	ID       string `json:"id"`
+	DNS      *EasyTierDNS `json:"dns,omitempty"`
+	Enabled  bool         `json:"enabled"`
+	External bool         `json:"external"`
+	ID       string       `json:"id"`
 	// ConfigTOML carries the official easytier-core configuration verbatim.
 	// Its private startup file is removed once the instance answers over RPC.
 	ConfigTOML string `json:"configToml,omitempty"`

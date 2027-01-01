@@ -20,8 +20,8 @@ type desktopBackend struct {
 	notifyKDE bool
 }
 
-func (b *desktopBackend) beginOperation() func() {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+func (b *desktopBackend) beginOperation(parent context.Context) func() {
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	b.ctx = ctx
 	return func() {
 		defer cancel()
@@ -241,7 +241,7 @@ func (b *desktopBackend) plan(k target, _ value, p Proxy) (value, error) {
 }
 
 func (b *desktopBackend) get() (Proxy, error) {
-	defer b.beginOperation()()
+	defer b.beginOperation(context.Background())()
 	store, err := b.store()
 	if err != nil {
 		return Proxy{}, err
@@ -299,7 +299,7 @@ func (b *desktopBackend) get() (Proxy, error) {
 
 // Legacy Set has no durable lease, but must still verify every write.
 func (b *desktopBackend) apply(p Proxy) error {
-	defer b.beginOperation()()
+	defer b.beginOperation(context.Background())()
 	keys, err := b.targets(p)
 	if err != nil {
 		return err

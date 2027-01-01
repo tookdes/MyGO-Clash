@@ -206,7 +206,7 @@ func (s AppService) Diagnostics(ctx context.Context) (string, error) {
 	}
 	info, _ := s.Info(ctx)
 	settings, _ := json.MarshalIndent(maskSettings(s.a.settings.Get()), "", "  ")
-	state, _ := json.MarshalIndent(s.a.snapshot(), "", "  ")
+	state, _ := json.MarshalIndent(diagnosticState(s.a.snapshot()), "", "  ")
 	logs := s.a.logs.recent()
 	var lines []string
 	for _, l := range logs[max(0, len(logs)-60):] {
@@ -216,6 +216,15 @@ func (s AppService) Diagnostics(ctx context.Context) (string, error) {
 		info.Version, info.CoreVersion, info.MyGoVersion, info.OS, info.Arch, info.Keyring, info.KeyringSecure, state, settings, strings.Join(lines, "\n"))
 	mygo.Clipboard.WriteText(report)
 	return report, nil
+}
+
+// Error strings can contain arbitrary profile text, paths and credentials.
+// Diagnostics do not need raw errors or the name of a subscription.
+func diagnosticState(s AppState) AppState {
+	s.ProfileName, s.ProfileUID = redact(s.ProfileName), redact(s.ProfileUID)
+	s.Core.Error, s.Service.Error = redact(s.Core.Error), redact(s.Service.Error)
+	s.ConfigError, s.SystemProxyError = redact(s.ConfigError), redact(s.SystemProxyError)
+	return s
 }
 
 func redact(s string) string {

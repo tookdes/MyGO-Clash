@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -18,8 +19,22 @@ import (
 
 type sequenceNode struct {
 	coreapi.SequenceNodeStatus
-	proxy C.Proxy
-	epoch uint64
+	proxy   C.Proxy
+	epoch   uint64
+	passive sequencePassive
+}
+
+type sequencePassive struct {
+	failures int
+	retryAt  time.Time
+}
+
+// A delayed handshake can outlive a switch away and back to the same adapter.
+type sequenceDial struct {
+	C.Proxy
+	route        uint64
+	udpAllowed   bool
+	recoverEpoch uint64 // zero on the normal, failure-free path
 }
 
 type sequenceGroup struct {
@@ -33,7 +48,9 @@ type sequenceGroup struct {
 	nodes       []*sequenceNode
 	byName      map[string]*sequenceNode
 	members     []C.Proxy
+	udpAllowed  bool
 	current     *sequenceNode
+	route       uint64
 	reason      string
 	retired     []sequenceRoute
 	resume      map[string]sequenceHealth // consumed only on initial provider population
@@ -70,6 +87,18 @@ func (g *sequenceGroup) refresh(touch bool) {
 			present[name] = p
 		}
 	}
+	// Selector exposes disable-udp only through SupportUDP. Probe it once
+	// per membership generation against a UDP-capable leaf. GroupBase is a
+	// pointer; ForceSet changes only the local Selector's selected string.
+	g.udpAllowed = false
+	for _, p := range present {
+		if p.SupportUDP() {
+			s := *g.Selector
+			s.ForceSet(p.Name())
+			g.udpAllowed = s.SupportUDP()
+			break
+		}
+	}
 	changed, added := false, false
 	for _, n := range g.nodes {
 		if p := present[n.Name]; p != n.proxy {
@@ -77,11 +106,12 @@ func (g *sequenceGroup) refresh(touch bool) {
 			added = added || p != nil
 			n.proxy = p
 			n.epoch++
+			n.passive = sequencePassive{}
 			n.SequenceNodeStatus = coreapi.SequenceNodeStatus{Name: n.Name, Present: p != nil}
 			if h, ok := g.resume[n.Name]; ok && p != nil {
 				delete(g.resume, n.Name)
 				if h.kind == p.Type() && h.addr == p.Addr() && h.info == p.ProxyInfo() {
-					n.SequenceNodeStatus = h.status
+					n.SequenceNodeStatus, n.passive = h.status, h.passive
 					if h.current && n.Healthy {
 						g.current, g.reason = n, "reload"
 					}
@@ -127,7 +157,8 @@ func (g *sequenceGroup) name() string {
 }
 
 func (g *sequenceGroup) choose(reason string) {
-	var next *sequenceNode
+	var next, probation *sequenceNode
+	now := time.Now()
 	for _, n := range g.nodes {
 		if !n.Healthy {
 			continue
@@ -136,8 +167,20 @@ func (g *sequenceGroup) choose(reason string) {
 		if g.current != nil && g.current.Healthy && n != g.current && n.Hits < g.rule.RecoverHits {
 			continue
 		}
+		// An immediate successful recheck is not evidence that business
+		// traffic works. Prefer another verified route during probation,
+		// but don't strand a group whose only candidate passes its probe.
+		if n != g.current && now.Before(n.passive.retryAt) {
+			if probation == nil {
+				probation = n
+			}
+			continue
+		}
 		next = n
 		break
+	}
+	if next == nil {
+		next = probation
 	}
 	if next != nil || reason == "probe" {
 		g.releaseWaiters()
@@ -176,6 +219,7 @@ func (g *sequenceGroup) selectTemporary(name string) error {
 func (g *sequenceGroup) switchTo(next *sequenceNode, reason string) {
 	old := g.name()
 	at := time.Now()
+	g.route++
 	g.current, g.reason = next, reason
 	if next == nil {
 		g.reason = "unavailable"
@@ -273,9 +317,9 @@ func (g *sequenceGroup) releaseWaiters() {
 
 // Only actual connection attempts wait. Unwrap, rule matching and status
 // reads must not block, and a failed round must remain fail-closed.
-func (g *sequenceGroup) forDial(ctx context.Context) (C.Proxy, error) {
+func (g *sequenceGroup) forDial(ctx context.Context) (sequenceDial, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return sequenceDial{}, err
 	}
 	g.mu.Lock()
 	g.refresh(true)
@@ -287,7 +331,7 @@ func (g *sequenceGroup) forDial(ctx context.Context) (C.Proxy, error) {
 		g.unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return sequenceDial{}, ctx.Err()
 		case <-ready:
 		}
 		g.mu.Lock()
@@ -295,15 +339,19 @@ func (g *sequenceGroup) forDial(ctx context.Context) (C.Proxy, error) {
 	}
 	defer g.unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return sequenceDial{}, err
 	}
-	if g.current != nil {
-		return g.current.proxy, nil
+	if n := g.current; n != nil {
+		d := sequenceDial{Proxy: n.proxy, route: g.route, udpAllowed: g.udpAllowed}
+		if n.passive.failures != 0 {
+			d.recoverEpoch = n.epoch
+		}
+		return d, nil
 	}
 	if !g.closed && g.warmup != nil {
-		return nil, errSequencePending
+		return sequenceDial{}, errSequencePending
 	}
-	return nil, errSequenceUnavailable
+	return sequenceDial{}, errSequenceUnavailable
 }
 
 func (g *sequenceGroup) DialContext(ctx context.Context, md *C.Metadata) (C.Conn, error) {
@@ -313,7 +361,7 @@ func (g *sequenceGroup) DialContext(ctx context.Context, md *C.Metadata) (C.Conn
 	}
 	c, err := p.DialContext(ctx, md)
 	if err != nil {
-		g.dialFailure(ctx, p)
+		g.dialResult(ctx, p, err)
 		return nil, err
 	}
 	c.AppendToChains(g)
@@ -321,10 +369,10 @@ func (g *sequenceGroup) DialContext(ctx context.Context, md *C.Metadata) (C.Conn
 		// The dial context may already be canceled when the first write
 		// performs the real handshake. Count it once; never replay payloads.
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			if err != nil && !errors.Is(err, context.Canceled) {
-				g.dialFailure(context.WithoutCancel(ctx), p)
-			}
+			g.dialResult(context.Background(), p, err)
 		})
+	} else {
+		g.dialResult(ctx, p, nil)
 	}
 	return c, nil
 }
@@ -334,16 +382,12 @@ func (g *sequenceGroup) ListenPacketContext(ctx context.Context, md *C.Metadata)
 	if err != nil {
 		return nil, err
 	}
-	// Consult the group's private disable-udp flag without mutating its
-	// shared selection or using its implicit first-member fallback to dial.
-	s := *g.Selector
-	s.ForceSet(p.Name())
-	if !p.SupportUDP() || !s.SupportUDP() {
+	if !p.udpAllowed || !p.SupportUDP() {
 		return nil, C.ErrNotSupport
 	}
 	c, err := p.ListenPacketContext(ctx, md)
+	g.dialResult(ctx, p, err)
 	if err != nil {
-		g.dialFailure(ctx, p)
 		return nil, err
 	}
 	c.AppendToChains(g)
@@ -352,15 +396,36 @@ func (g *sequenceGroup) ListenPacketContext(ctx context.Context, md *C.Metadata)
 
 // Never replay a failed dial or payload. Only subsequent flows use the new
 // route. Coalesce simultaneous requests for an out-of-schedule probe.
-func (g *sequenceGroup) dialFailure(ctx context.Context, p C.Proxy) {
-	if errors.Is(ctx.Err(), context.Canceled) {
+func (g *sequenceGroup) dialResult(ctx context.Context, p sequenceDial, err error) {
+	if err == nil && p.recoverEpoch == 0 {
+		return // no passive streak at dial time; avoid a second lock per flow
+	}
+	// Cancellation, local close and capability mismatches don't diagnose
+	// the route. A transport timeout (including mihomo's dial budget) does.
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, C.ErrNotSupport) {
 		return
 	}
 	g.mu.Lock()
 	defer g.unlock()
-	if g.current != nil && g.current.proxy == p {
-		g.fail(g.current)
-		g.choose("dial")
-		g.requestCheck()
+	n := g.current
+	if n == nil || g.route != p.route || n.proxy != p.Proxy {
+		return
 	}
+	if err == nil {
+		if n.epoch == p.recoverEpoch { // don't erase a newer failure with a late success
+			n.Failures -= n.passive.failures
+			n.passive = sequencePassive{}
+		}
+		return
+	}
+	n.passive.failures++
+	g.fail(n)
+	if n.passive.failures >= g.rule.MaxFailures {
+		// Back off repeat failures on probation; only a real dial resets it.
+		delay := time.Duration(g.rule.IntervalSec) * time.Second << min(n.passive.failures-g.rule.MaxFailures, 8)
+		n.passive.retryAt = time.Now().Add(min(delay, 5*time.Minute))
+	}
+	g.choose("dial")
+	g.requestCheck()
 }

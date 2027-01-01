@@ -2,10 +2,13 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mygo-clash/mygo-clash/internal/secure"
@@ -71,6 +74,102 @@ func TestRecoverLegacyRouting(t *testing.T) {
 	}
 }
 
+func TestArchiveRetentionOnlyPrunesVerifiedOriginals(t *testing.T) {
+	key, _ := secure.NewSealer(secure.RandomBytes(32), nil)
+	other, _ := secure.NewSealer(secure.RandomBytes(32), nil)
+	for _, sealer := range []*secure.Sealer{nil, key} {
+		path := filepath.Join(t.TempDir(), "settings.json")
+		foreign := []byte(`{"other":true}`)
+		untouched := map[string][]byte{
+			path + ".pre-repair-manual.bak":                                               []byte("user file"),
+			fmt.Sprintf("%s.pre-repair-%x.bak", path, sha256.Sum256(foreign)):             other.Seal(foreign, recoveryLabel),
+			fmt.Sprintf("%s.pre-repair-%x.bak", path, sha256.Sum256(nil)):                 []byte("damaged"),
+			fmt.Sprintf("%s.pre-repair-%x.bak", path, sha256.Sum256([]byte("different"))): key.Seal(foreign, recoveryLabel),
+		}
+		for name, data := range untouched {
+			if err := os.WriteFile(name, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range recoveryKeep * 3 {
+			raw := []byte(fmt.Sprintf(`{"accent":"bad","future":{"n":%d},"theme":"dark"}`, i))
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := LoadWithSealer(path, sealer)
+			if err != nil || s.Get().Theme != "dark" {
+				t.Fatal("failed to repair", err)
+			}
+			current := fmt.Sprintf("%s.pre-repair-%x.bak", path, sha256.Sum256(raw))
+			if got, err := s.readOriginal(current); err != nil || !bytes.Equal(got, raw) {
+				t.Fatal("lost original bytes or unknown field", err)
+			}
+		}
+		files, err := filepath.Glob(path + ".pre-repair-*.bak")
+		if err != nil || len(files) != len(untouched)+recoveryKeep {
+			t.Fatal("unbounded or over-pruned archives", len(files), err)
+		}
+		for name, data := range untouched {
+			if got, err := os.ReadFile(name); err != nil || !bytes.Equal(got, data) {
+				t.Fatal("damaged an unverified backup", name, err)
+			}
+		}
+	}
+}
+
+func TestArchiveFailureDoesNotRewriteOriginal(t *testing.T) {
+	// The settings name fits, its archive name exceeds the component limit.
+	path := filepath.Join(t.TempDir(), strings.Repeat("s", 200))
+	raw := []byte(`{"accent":"bad","unknown":true}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("saved without a backup")
+	}
+	if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, raw) {
+		t.Fatal("lost the original after backup failure", err)
+	}
+}
+
+func TestProtectedProfilesNeverDroppedByRepair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	s, _ := secure.NewSealer(secure.RandomBytes(32), nil)
+	for _, profiles := range []string{
+		`{"id":"bad/id","configToml":"original"}`,
+		`{"id":"dup"},{"id":"dup","configToml":"original"}`,
+		`{"id":"dup","configToml":"original"},{"id":"dup"}`,
+	} {
+		raw := []byte(`{"easyTier":{"profiles":[` + profiles + `]}}`)
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadWithSealer(path, s); err == nil {
+			t.Fatal("ambiguous migration accepted", profiles)
+		}
+		if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, raw) {
+			t.Fatal("rewrote ambiguous profiles", err)
+		}
+	}
+}
+
+func TestUnsafeIntervalsAndTestURLs(t *testing.T) {
+	st, defaults := Defaults(), Defaults()
+	st.Latency.AutoCheckMinutes, st.Lightweight.DelayMinutes, st.Sync.IntervalMinutes = maxMinutes+1, maxMinutes+1, maxMinutes+1
+	st.Clash.GeoUpdateInterval, st.Backup.AutoIntervalHours = maxHours+1, maxHours+1
+	if err := st.Normalize(); err != nil || st.Latency.AutoCheckMinutes != defaults.Latency.AutoCheckMinutes ||
+		st.Lightweight.DelayMinutes != defaults.Lightweight.DelayMinutes || st.Sync.IntervalMinutes != 0 ||
+		st.Clash.GeoUpdateInterval != 0 || st.Backup.AutoIntervalHours != 0 {
+		t.Fatal("unsafe schedule", err)
+	}
+	for _, raw := range []string{"https:opaque", "http://:80/", "https://user:secret@example.invalid"} {
+		st.Latency.URL = raw
+		if err := st.Normalize(); err == nil {
+			t.Fatal("unsafe test URL", raw)
+		}
+	}
+}
+
 func TestRecoveryProtectsOriginal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	key, _ := secure.NewSealer(secure.RandomBytes(32), nil)
@@ -108,7 +207,25 @@ func TestRecoveryProtectsOriginal(t *testing.T) {
 	disk.EasyTier.Profiles = append(disk.EasyTier.Profiles, EasyTierProfile{ID: "a"})
 	ambiguous, _ := json.Marshal(disk)
 	write(files[0], []byte("corrupt"))
-	for _, b := range [][]byte{raw, ambiguous, []byte(`null`), []byte(`{"accent":`)} {
+	foreign, _ := secure.NewSealer(secure.RandomBytes(32), nil)
+	other := fmt.Sprintf("%s.pre-repair-%x-1.bak", path, sha256.Sum256(raw))
+	blob := foreign.Seal(raw, recoveryLabel)
+	write(other, blob)
+	for range 2 {
+		write(path, raw)
+		if _, err := LoadWithSealer(path, key); err != nil {
+			t.Fatal("collision blocked recovery", err)
+		}
+		matches, _ := filepath.Glob(path + ".pre-repair-*.bak")
+		if len(matches) != 3 || string(read(files[0])) != "corrupt" || !bytes.Equal(read(other), blob) {
+			t.Fatal("damaged foreign backup or did not reuse alternate name")
+		}
+		alternate := fmt.Sprintf("%s.pre-repair-%x-2.bak", path, sha256.Sum256(raw))
+		if b, err := key.ReadFile(alternate, recoveryLabel); err != nil || !bytes.Equal(b, raw) {
+			t.Fatal("alternate archive not recoverable", err)
+		}
+	}
+	for _, b := range [][]byte{ambiguous, []byte(`null`), []byte(`{"accent":`)} {
 		write(path, b)
 		if _, err := LoadWithSealer(path, key); err == nil || !bytes.Equal(b, read(path)) || string(read(files[0])) != "corrupt" {
 			t.Fatal("damaged existing file or archive")

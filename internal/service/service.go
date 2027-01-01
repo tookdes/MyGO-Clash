@@ -38,8 +38,8 @@ import (
 // Routes of the service's own API; every other path goes to the core.
 const (
 	PathStatus    = "/__service/status"
-	PathCoreStart = "/__service/core/start"
-	PathCoreStop  = "/__service/core/stop"
+	PathCoreStart = "/__service/core/start-owned"
+	PathCoreStop  = "/__service/core/stop-owned"
 )
 
 // Revision is the version of what the app and the service say to each
@@ -65,7 +65,10 @@ const (
 // replacement or self-update while the previous process is still alive.
 // Revision 9 binds updates to the fork's own key, reports the key to the
 // app, and accepts rule edits only against the displayed configuration.
-const Revision = 9
+// Revision 10 binds each launch to the authenticated IPC peer's lifetime.
+// A distinct Start route prevents a downgraded helper from interpreting a
+// conditional launch as an unconditional replacement.
+const Revision = 10
 
 // Status describes the service.
 type Status struct {
@@ -88,6 +91,9 @@ type Status struct {
 type StartRequest struct {
 	LogLevel string `json:"logLevel,omitempty"`
 	Nonce    string `json:"nonce,omitempty"`
+	// Only this exact observed generation can be reclaimed, and only after
+	// the helper independently confirms the previous GUI has exited.
+	PreviousID string `json:"previousId,omitempty"`
 }
 
 // CoreID lets the caller recognize its launch without publishing a nonce
@@ -161,36 +167,44 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return s, err
 }
 
-// StartCore starts the core, stopping the one running.
+// StartCore starts the core without displacing another active GUI.
 func (c *Client) StartCore(ctx context.Context, req StartRequest) (Status, error) {
 	var s Status
-	err := c.do(ctx, http.MethodPost, PathCoreStart, req, &s)
+	if req.Nonce == "" {
+		return s, errors.New("missing launch identity")
+	}
+	st, err := c.Status(ctx)
+	if err != nil {
+		return s, err
+	}
+	if st.Revision != Revision || st.UpdateKey != UpdateKey || st.Updates != (UpdateKey != "") {
+		return s, errors.New("incompatible service revision or update channel")
+	}
+	if st.CoreRunning != (st.CorePID > 0) || st.CoreRunning != (st.CoreID != "") || st.CorePID < 0 {
+		return s, errors.New("inconsistent service core identity")
+	}
+	req.PreviousID = st.CoreID
+	err = c.do(ctx, http.MethodPost, PathCoreStart, req, &s)
 	return s, err
 }
 
-// StopCore addresses the process returned by StartCore, not whichever
-// process happens to occupy the service when a delayed request arrives.
-func (c *Client) StopCore(ctx context.Context, pid int) error {
-	return c.StopCoreInstance(ctx, pid, "")
-}
-
-// StopCoreInstance also guards against PID reuse between Status and Stop.
+// StopCoreInstance guards against PID reuse between Status and Stop.
 func (c *Client) StopCoreInstance(ctx context.Context, pid int, id string) error {
-	if pid <= 0 {
-		return errors.New("missing core PID")
+	if pid <= 0 || id == "" {
+		return errors.New("missing core PID or launch identity")
 	}
-	// Revision 6 services predating the PID guard ignore the query string.
+	// Do not issue a late Stop to a helper that predates launch IDs.
 	st, err := c.Status(ctx)
 	if err != nil {
 		return err
 	}
-	if !st.CoreRunning || st.CorePID != pid || (id != "" && st.CoreID != id) {
+	if st.Revision != Revision || st.UpdateKey != UpdateKey || st.Updates != (UpdateKey != "") {
+		return errors.New("incompatible service revision or update channel")
+	}
+	if !st.CoreRunning || st.CorePID != pid || st.CoreID != id {
 		return nil
 	}
-	path := fmt.Sprintf("%s?pid=%d", PathCoreStop, pid)
-	if id != "" {
-		path += "&coreId=" + url.QueryEscape(id)
-	}
+	path := fmt.Sprintf("%s?pid=%d&coreId=%s", PathCoreStop, pid, url.QueryEscape(id))
 	return c.do(ctx, http.MethodPost, path, nil, nil)
 }
 

@@ -79,6 +79,7 @@ type Manager struct {
 	session   uint64
 	replay    *coreapi.ApplyRequest // only for managers without OnReady
 	restarts  int
+	grace     time.Time // bounded health grace during a live configuration change
 	cancel    context.CancelFunc
 }
 
@@ -121,6 +122,7 @@ func (m *Manager) BeginSwitch(c *coreapi.Client) bool {
 		return false
 	}
 	m.cancelChecksLocked()
+	m.grace = time.Now().Add(3 * time.Minute)
 	m.state.Status = StatusStarting
 	s := m.state
 	m.mu.Unlock()
@@ -146,6 +148,7 @@ func (m *Manager) Configured(c *coreapi.Client, err error) bool {
 		return false
 	default:
 	}
+	m.grace = time.Time{}
 	if err != nil {
 		m.state.Status, m.state.Error = StatusError, "apply: "+err.Error()
 		m.cancelChecksLocked()
@@ -304,7 +307,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	m.setState(func(s *State) {
 		// Publish the control client atomically with its privileges. An
 		// early settings change must not generate a sidecar configuration.
-		m.client = client
+		m.client, m.grace = client, time.Time{}
 		s.Status, s.PID = StatusStarting, proc.PID()
 		if s.PID == 0 {
 			s.PID = health.PID
@@ -367,11 +370,15 @@ func (m *Manager) stopProcess(parent context.Context) error {
 }
 
 func (m *Manager) launchFailed(err error) error {
+	p, service := m.proc.(*serviceProc)
 	if stopErr := m.stopProcess(context.Background()); stopErr != nil {
 		err = errors.Join(err, stopErr)
 	}
 	m.setState(func(s *State) {
 		s.Status, s.Error = StatusError, err.Error()
+		if service && p.lostOwnership() {
+			m.wantRun = false
+		}
 		if m.proc != nil {
 			s.PID = m.proc.PID()
 		}
@@ -380,15 +387,26 @@ func (m *Manager) launchFailed(err error) error {
 }
 
 func waitHealthy(ctx context.Context, c *coreapi.Client, proc Process) (coreapi.Health, error) {
+	p, service := proc.(*serviceProc)
+	var revoked <-chan struct{}
+	if service {
+		revoked = p.revoked
+	}
 	for {
 		h, err := c.Health(ctx)
 		if err == nil && proc.PID() > 0 && h.PID != proc.PID() {
 			err = fmt.Errorf("expected core PID %d, got %d", proc.PID(), h.PID)
 		}
-		if err == nil {
+		if err == nil && service {
+			// A transient status error gets the same bounded startup budget.
+			err = p.bindControl(ctx, c)
+		}
+		if err == nil && !exited(proc) {
 			return h, nil
 		}
 		select {
+		case <-revoked:
+			return coreapi.Health{}, errors.New("service core ownership lost")
 		case <-proc.Done():
 			if perr := proc.Err(); perr != nil {
 				return coreapi.Health{}, fmt.Errorf("the core exited: %w", perr)
@@ -406,16 +424,31 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 	// A failed launch may leave an unowned guard. Retry cleanup only after
 	// health succeeded or the service identified our exact launch.
 	var retryDone <-chan struct{}
+	stopFailures := 0
 	for {
 		m.mu.Lock()
+		if gen != m.gen || !m.wantRun || ctx.Err() != nil {
+			m.mu.Unlock()
+			return
+		}
 		proc := m.proc
 		m.mu.Unlock()
-		var done <-chan struct{}
+		var done, revoked <-chan struct{}
 		if proc != nil {
 			done = proc.Done()
 		}
-		health := time.NewTicker(10 * time.Second)
+		p, service := proc.(*serviceProc)
+		if service {
+			revoked = p.revoked
+		}
+		// Allow two prompt cleanup retries, then back off even if the
+		// service is reachable but cannot confirm its owned process exited.
+		interval := 10 * time.Second << min(max(stopFailures-2, 0), 5)
+		health := time.NewTicker(min(interval, 5*time.Minute))
 		failures := 0
+		var session uint64
+		var healthySince time.Time
+		wrongCore := false
 	watch:
 		for {
 			select {
@@ -424,10 +457,16 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 				return
 			case <-done:
 				break watch
+			case <-revoked:
+				break watch
 			case <-health.C:
-				c := m.Control()
+				m.mu.Lock()
+				c, started := m.client, m.state.StartedAt
+				if session != m.session {
+					failures, session = 0, m.session
+				}
+				m.mu.Unlock()
 				if c == nil {
-					p, service := proc.(*serviceProc)
 					if proc == nil || (retryDone != nil && done == retryDone) || (service && p.verifiedLaunch()) {
 						break watch // never started, or retry one bounded Stop per tick
 					}
@@ -436,10 +475,31 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 				hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				h, err := c.Health(hctx)
 				cancel()
-				if err == nil && proc != nil && proc.PID() > 0 && h.PID != proc.PID() {
-					break watch // socket now belongs to a different process
+				if err == nil && proc != nil && ((proc.PID() > 0 && h.PID != proc.PID()) ||
+					(!started.IsZero() && !started.Equal(h.StartedAt))) {
+					wrongCore = true
+					break watch
 				}
 				if err == nil {
+					failures = 0
+					if healthySince.IsZero() {
+						healthySince = time.Now()
+					} else if time.Since(healthySince) >= 2*time.Minute {
+						// Reset only on sustained health, not elapsed time in
+						// startup, a blocked apply, or an unconfirmed stop.
+						m.mu.Lock()
+						if gen == m.gen && c == m.client {
+							m.restarts = 0
+						}
+						m.mu.Unlock()
+					}
+					continue
+				}
+				healthySince = time.Time{}
+				m.mu.Lock()
+				changing := m.session != session || time.Now().Before(m.grace)
+				m.mu.Unlock()
+				if changing {
 					failures = 0
 					continue
 				}
@@ -457,8 +517,10 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			m.lifecycle.Unlock()
 			return
 		}
-		if !m.state.StartedAt.IsZero() && time.Since(m.state.StartedAt) > 2*time.Minute {
-			m.restarts = 0 // it ran a while: a new incident, not a crash loop
+		if failures >= 3 && (session != m.session || time.Now().Before(m.grace)) {
+			m.mu.Unlock()
+			m.lifecycle.Unlock()
+			continue // a switch won the race with the final probe
 		}
 		m.cancelChecksLocked()
 		client := m.client
@@ -467,13 +529,30 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 		if client != nil {
 			client.Close()
 		}
-		reason := "the core stopped"
-		if proc != nil && proc.Err() != nil {
-			reason = proc.Err().Error()
+		if wrongCore && service {
+			p.mu.Lock()
+			p.revokeLocked()
+			p.mu.Unlock()
 		}
-		if err := m.stopProcess(ctx); err != nil {
+		var stopErr error
+		if !wrongCore && !(service && p.lostOwnership()) {
+			stopErr = m.stopProcess(ctx)
+		}
+		// Stop itself can be the first observer of an external stop.
+		if wrongCore || (service && p.lostOwnership()) {
+			// Neither Stop nor a later Start may claim the replacement.
+			// Retain the guard for an explicit launch after confirmed idle.
 			m.setState(func(s *State) {
-				s.Status, s.Error, s.Privileged = StatusError, err.Error(), false
+				m.wantRun = false
+				s.Status, s.Privileged, s.Error = StatusError, false, "core stopped externally or ownership lost"
+			})
+			m.lifecycle.Unlock()
+			return
+		}
+		if stopErr != nil {
+			stopFailures++
+			m.setState(func(s *State) {
+				s.Status, s.Error, s.Privileged = StatusError, stopErr.Error(), false
 			})
 			if client != nil && proc.PID() > 0 {
 				retryDone = done
@@ -481,12 +560,16 @@ func (m *Manager) supervise(ctx context.Context, gen int) {
 			m.lifecycle.Unlock()
 			continue
 		}
-		retryDone = nil
+		reason := "the core stopped"
+		if proc != nil && proc.Err() != nil {
+			reason = proc.Err().Error()
+		}
+		retryDone, stopFailures = nil, 0
 		m.mu.Lock()
 		m.restarts++
 		n := m.restarts
 		m.mu.Unlock()
-		delay := min(time.Duration(1<<min(n-1, 5))*time.Second, 30*time.Second)
+		delay := min(time.Second<<min(n-1, 9), 5*time.Minute)
 		m.setState(func(s *State) {
 			s.Privileged = false
 			s.Status, s.Error, s.Restarts, s.PID = StatusError, fmt.Sprintf("%s; restarting in %s", reason, delay), n, 0

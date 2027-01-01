@@ -114,9 +114,14 @@ func (s Profiles) ImportFile(ctx context.Context) (*profiles.Profile, error) {
 	return &p, nil
 }
 
-// ImportQRCode asks for an image, decodes its first QR code and imports the
-// payload through the same share-link or subscription path as text input.
-func (s Profiles) ImportQRCode(ctx context.Context) (*profiles.Profile, error) {
+// One result for paste and QR. Remote subscriptions are drafts, not
+// downloads: the normal profile dialog chooses the route before any I/O.
+type profileImport struct {
+	local  *profiles.Profile
+	remote string
+}
+
+func (s Profiles) importQRCode(ctx context.Context) (*profileImport, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return nil, err
 	}
@@ -128,9 +133,18 @@ func (s Profiles) ImportQRCode(ctx context.Context) (*profiles.Profile, error) {
 	if err != nil || len(paths) == 0 {
 		return nil, err
 	}
-	data, err := os.ReadFile(paths[0])
+	f, err := os.Open(paths[0])
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	const maxImageBytes = 32 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxImageBytes {
+		return nil, errors.New("QR image exceeds file size limit")
 	}
 	text, err := decodeQRCode(data)
 	if err != nil {
@@ -139,33 +153,25 @@ func (s Profiles) ImportQRCode(ctx context.Context) (*profiles.Profile, error) {
 	return s.importText(ctx, text)
 }
 
-// ImportText imports either an HTTP(S) subscription or a direct share link.
-func (s Profiles) ImportText(ctx context.Context, text string) (*profiles.Profile, error) {
+func (s Profiles) importText(ctx context.Context, text string) (*profileImport, error) {
 	if err := s.a.waitReady(ctx); err != nil {
 		return nil, err
 	}
-	return s.importText(ctx, text)
-}
-
-func (s Profiles) importText(ctx context.Context, text string) (*profiles.Profile, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, errors.New("the clipboard is empty")
 	}
-	name := "Imported profile"
-	typ := profiles.TypeLocal
-	content := text
 	if isSubscriptionURL(text) {
-		typ, content = profiles.TypeRemote, ""
+		return &profileImport{remote: text}, nil
 	}
-	p, err := s.a.profiles.Create(ctx, profiles.NewProfile{Type: typ, Name: name, URL: text, Content: content})
+	p, err := s.a.profiles.Create(ctx, profiles.NewProfile{Type: profiles.TypeLocal, Name: "Imported profile", Content: text})
 	if err != nil {
 		return nil, err
 	}
 	if cur, _ := s.a.profiles.Current(); cur.UID == p.UID {
 		s.a.scheduleApply()
 	}
-	return &p, nil
+	return &profileImport{local: &p}, nil
 }
 
 // isSubscriptionURL tells a subscription from an HTTP proxy shared as a
@@ -184,6 +190,15 @@ func isSubscriptionURL(text string) bool {
 }
 
 func decodeQRCode(data []byte) (string, error) {
+	// Compressed size doesn't bound the decoder or QR scanner's pixel buffers.
+	const maxPixels = 16 << 20
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("decode image: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxPixels/cfg.Height {
+		return "", errors.New("QR image exceeds pixel limit")
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return "", fmt.Errorf("decode image: %w", err)
@@ -306,6 +321,9 @@ func (s Profiles) SaveContent(ctx context.Context, uid, content string) error {
 		return err
 	}
 	if p.IsProfile() {
+		if err := profiles.Check(p.Type, []byte(content)); err != nil {
+			return fmt.Errorf("%s: %w", tr(s.a, "invalidProfile"), err)
+		}
 		if c := s.a.core.Client(); c != nil {
 			if err := c.Validate(ctx, content); err != nil {
 				return fmt.Errorf("%s: %w", tr(s.a, "invalidProfile"), err)
@@ -377,6 +395,7 @@ func (s Profiles) Names(ctx context.Context, uid string) (NameLists, error) {
 	if err != nil {
 		return NameLists{}, err
 	}
+	cfg = enhance.LowercaseKeys(cfg)
 	p, g := enhance.ProxyNames(cfg)
 	if p == nil {
 		p = []string{}
@@ -395,7 +414,7 @@ func (s Profiles) HasDNS(ctx context.Context, uid string) bool {
 		return false
 	}
 	cfg, err := yamlx.Parse(data)
-	return err == nil && cfg.Map("dns").Len() > 0
+	return err == nil && enhance.LowercaseKeys(cfg).Map("dns").Len() > 0
 }
 
 // SetDNSOverride turns the DNS override on or off for a profile.
@@ -512,7 +531,7 @@ func (s Profiles) RulesOf(ctx context.Context, uid string) ([]string, error) {
 		return nil, err
 	}
 	out := []string{}
-	for _, r := range cfg.Slice("rules") {
+	for _, r := range enhance.LowercaseKeys(cfg).Slice("rules") {
 		if str, ok := r.(string); ok {
 			out = append(out, str)
 		}

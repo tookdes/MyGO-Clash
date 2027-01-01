@@ -41,7 +41,29 @@ func listen(path, owner string) (net.Listener, error) {
 	return (&namedpipe.ListenConfig{SecurityDescriptor: sd}).Listen(path)
 }
 
-func connContext(ctx context.Context, _ net.Conn) context.Context { return ctx }
+func connContext(ctx context.Context, c net.Conn) context.Context {
+	pipe, ok := c.(interface{ Handle() windows.Handle })
+	var pid uint32
+	if !ok || windows.GetNamedPipeClientProcessId(pipe.Handle(), &pid) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, peerKey{}, Peer{PID: int(pid)})
+}
+
+func trackPeer(pid int) (*launchOwner, error) {
+	// A wait-only process handle identifies this GUI even after PID reuse.
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return nil, err
+	}
+	return &launchOwner{
+		exited: func() bool {
+			state, err := windows.WaitForSingleObject(h, 0)
+			return err == nil && state == windows.WAIT_OBJECT_0
+		},
+		release: func() { _ = windows.CloseHandle(h) },
+	}, nil
+}
 
 // allowed lets everyone the pipe let in.
 func allowed(context.Context, string) error { return nil }

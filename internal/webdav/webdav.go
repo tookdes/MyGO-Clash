@@ -176,6 +176,10 @@ func (c *Client) url(p string) string {
 }
 
 func (c *Client) do(ctx context.Context, method, p string, body []byte, hdr map[string]string) (*http.Response, error) {
+	return c.request(ctx, method, p, body, hdr, nil)
+}
+
+func (c *Client) request(ctx context.Context, method, p string, body []byte, hdr map[string]string, date *time.Time) (*http.Response, error) {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -201,6 +205,9 @@ func (c *Client) do(ctx context.Context, method, p string, body []byte, hdr map[
 			return nil, limit
 		}
 		return nil, err
+	}
+	if date != nil {
+		*date, _ = http.ParseTime(resp.Header.Get("Date"))
 	}
 	if limit := c.recordLimit(resp); limit != nil {
 		resp.Body.Close()
@@ -373,21 +380,28 @@ func (c *Client) Get(ctx context.Context, p string) ([]byte, string, error) {
 // GetIfChanged downloads a file unless the server confirms etag is current.
 // An empty etag requests an unconditional download.
 func (c *Client) GetIfChanged(ctx context.Context, p, etag string) (data []byte, newETag string, unchanged bool, err error) {
-	return c.get(ctx, p, etag, 256<<20)
+	return c.get(ctx, p, etag, 256<<20, nil)
 }
 
 // GetLimited downloads a file with a tighter limit for small metadata files.
 func (c *Client) GetLimited(ctx context.Context, p string, limit int64) ([]byte, string, error) {
-	data, tag, _, err := c.get(ctx, p, "", max(0, min(limit, 256<<20)))
+	data, tag, _, err := c.get(ctx, p, "", max(0, min(limit, 256<<20)), nil)
 	return data, tag, err
 }
 
-func (c *Client) get(ctx context.Context, p, etag string, limit int64) (data []byte, newETag string, unchanged bool, err error) {
+// GetWithDate also returns the server clock on a 404, so a lease can be
+// created and checked in the same time domain, independent of device clocks.
+func (c *Client) GetWithDate(ctx context.Context, p string, limit int64) (data []byte, tag string, date time.Time, err error) {
+	data, tag, _, err = c.get(ctx, p, "", max(0, min(limit, 256<<20)), &date)
+	return
+}
+
+func (c *Client) get(ctx context.Context, p, etag string, limit int64, date *time.Time) (data []byte, newETag string, unchanged bool, err error) {
 	var hdr map[string]string
 	if etag != "" {
 		hdr = map[string]string{"If-None-Match": etag}
 	}
-	resp, err := c.do(ctx, http.MethodGet, p, nil, hdr)
+	resp, err := c.request(ctx, http.MethodGet, p, nil, hdr, date)
 	if err != nil {
 		return nil, "", false, err
 	}

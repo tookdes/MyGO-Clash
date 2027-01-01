@@ -36,6 +36,13 @@ type Config struct {
 	Owner string
 }
 
+// launchOwner is held under lifecycle, independently of individual RPCs.
+// A dropped response, sleep or a failed health check is not proof of exit.
+type launchOwner struct {
+	exited  func() bool
+	release func()
+}
+
 type server struct {
 	cfg     Config
 	paths   Paths
@@ -44,6 +51,7 @@ type server struct {
 	updating  sync.Mutex // one update at a time
 	staged    *[32]byte  // only this service's successfully verified executable
 	lifecycle sync.Mutex // serialize whole stop/start pairs, not just assignment of the PID
+	owner     *launchOwner
 
 	mu       sync.Mutex
 	core     *exec.Cmd
@@ -153,8 +161,11 @@ func (s *server) authorize(next http.Handler) http.Handler {
 func (s *server) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Status{Version: Version, Revision: Revision, Updates: UpdateKey != "", UpdateKey: UpdateKey, Name: s.cfg.Slug, PID: os.Getpid(), StartedAt: s.started, CoreError: s.coreErr, Home: s.paths.Home}
+	st := Status{Version: Version, Revision: Revision, Updates: UpdateKey != "", UpdateKey: UpdateKey, Name: s.cfg.Slug, PID: os.Getpid(), StartedAt: s.started, Home: s.paths.Home}
 	if s.core != nil {
+		// Only an unexpected exit leaves a failed command. A deliberate
+		// stop clears it and must not look like a crash to the supervisor.
+		st.CoreError = s.coreErr
 		select {
 		case <-s.coreDone:
 		default:
@@ -184,19 +195,17 @@ func (s *server) handleStop(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	// A missing parameter is the old client's unconditional stop. When
-	// present the PID check and stop must be atomic with respect to Start.
-	if q := r.URL.Query(); q.Has("pid") || q.Has("coreId") {
-		pid, err := strconv.Atoi(q.Get("pid"))
-		if err != nil || pid <= 0 {
-			writeError(w, http.StatusBadRequest, errors.New("invalid core PID"))
-			return
-		}
-		st := s.status()
-		if st.CorePID != pid || (q.Has("coreId") && (st.CoreID == "" || st.CoreID != q.Get("coreId"))) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+	// Never let an old GUI's delayed PID-only stop reach a managed launch.
+	q := r.URL.Query()
+	pid, err := strconv.Atoi(q.Get("pid"))
+	if err != nil || pid <= 0 || q.Get("coreId") == "" {
+		writeError(w, http.StatusBadRequest, errors.New("invalid core PID or launch identity"))
+		return
+	}
+	st := s.status()
+	if st.CorePID != pid || st.CoreID != q.Get("coreId") {
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	if err := s.stopCoreLocked(); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -207,20 +216,49 @@ func (s *server) handleStop(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 	var req StartRequest
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, errors.New("invalid core start request"))
+		return
+	}
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
 	if r.Context().Err() != nil {
 		return
 	}
+	// Preflight and POST can straddle another GUI's launch. Never reclaim
+	// an unobserved generation, even if its owner has since exited.
+	if !s.canStartLocked(req) {
+		writeError(w, http.StatusConflict, errors.New("service core already running"))
+		return
+	}
+	pid := peerOf(r.Context()).PID
+	if pid <= 0 || req.Nonce == "" {
+		writeError(w, http.StatusBadRequest, errors.New("missing GUI or launch identity"))
+		return
+	}
+	owner, err := trackPeer(pid)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("cannot monitor GUI: %w", err))
+		return
+	}
 	if err := s.stopCoreLocked(); err != nil {
+		owner.release()
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if r.Context().Err() != nil {
+	if r.Context().Err() != nil || owner.exited() {
+		owner.release()
 		return
 	}
-	if err := s.startCore(req); err != nil {
+	err = s.startCore(req)
+	// A bootstrap write failure can leave an unconfirmed process behind.
+	if s.core != nil {
+		s.owner = owner
+		go s.watchOwner(owner, s.coreDone)
+	} else {
+		owner.release()
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -248,6 +286,43 @@ func (s *server) handleStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, s.status())
+}
+
+func (s *server) canStartLocked(req StartRequest) bool {
+	st := s.status()
+	return !st.CoreRunning || (st.CoreID != "" && st.CoreID == req.PreviousID &&
+		s.owner != nil && s.owner.exited())
+}
+
+// Reap even when no replacement GUI arrives. The owner pointer fences a
+// delayed check from a later launch, including reuse of the same core PID.
+func (s *server) watchOwner(owner *launchOwner, done <-chan struct{}) {
+	defer owner.release()
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			s.lifecycle.Lock()
+			if s.owner == owner {
+				s.owner = nil
+			}
+			s.lifecycle.Unlock()
+			return
+		case <-t.C:
+			s.lifecycle.Lock()
+			if s.owner != owner {
+				s.lifecycle.Unlock()
+				return
+			}
+			if owner.exited() {
+				if err := s.stopCoreLocked(); err != nil {
+					log.Printf("service: orphan cleanup: %v", err)
+				}
+			}
+			s.lifecycle.Unlock()
+		}
+	}
 }
 
 func (s *server) handleUpdateStage(w http.ResponseWriter, r *http.Request) {
@@ -398,6 +473,7 @@ func (s *server) stopCoreLocked() error {
 		}
 	}
 	s.mu.Lock()
+	s.owner = nil
 	s.core, s.coreKill, s.coreDone, s.coreID = nil, nil, nil, ""
 	s.mu.Unlock()
 	return nil
@@ -418,6 +494,7 @@ type peerKey struct{}
 
 // Peer is who is on the other side of a connection to the service.
 type Peer struct {
+	PID   int
 	UID   int
 	Known bool
 }

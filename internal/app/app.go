@@ -103,6 +103,8 @@ type App struct {
 	backupMu      sync.Mutex         // serialize local backup naming and retention
 	activateMu    sync.Mutex         // select, apply and possibly restore the previous profile
 	takeoverMu    sync.Mutex         // serialize the dashboard's two-stage handoffs
+	tunRequest    atomic.Uint64      // ordinary switches supersede a dashboard handoff
+	proxyRequest  atomic.Uint64      // track each route separately, including explicit retries
 	startMu       sync.Mutex         // includes launcher selection, fallback and deferred recovery
 	stopCoreRetry context.CancelFunc // guarded by startMu
 	tunEpoch      atomic.Uint64      // invalidate deferred restarts even on off/on cycles
@@ -111,16 +113,19 @@ type App struct {
 		timer   *time.Timer
 		profile bool
 	}
-	lastRoutes  appliedRoutes  // guarded by applyMu
-	applyRetry  *applyRecovery // guarded by applyMu
-	mixedID     string         // last locally probed commit; guarded by applyMu
-	applyMu     sync.Mutex     // one configuration at a time
-	sysproxyMu  sync.Mutex     // one system proxy switch at a time
-	sysApplying atomic.Int32   // in-flight system proxy applies; tray keeps expected state until 0
-	tunApplying atomic.Int32   // in-flight TUN applies/restarts; tray keeps expected state until 0
+	lastRoutes   appliedRoutes  // guarded by applyMu
+	applyRetry   *applyRecovery // guarded by applyMu
+	mixedID      string         // last locally probed commit; guarded by applyMu
+	mixedPort    int            // revision-bound repair target, never an advertised listener
+	mixedRetry   *mixedOutage   // independent from profile retries; guarded by applyMu
+	meshResumeAt time.Time      // rate limit reloads if mesh starts keep failing; guarded by applyMu
+	applyMu      sync.Mutex     // one configuration at a time
+	sysproxyMu   sync.Mutex     // one system proxy switch at a time
+	sysApplying  atomic.Int32   // in-flight system proxy applies; tray keeps expected state until 0
+	tunApplying  atomic.Int32   // in-flight TUN applies/restarts; tray keeps expected state until 0
 
 	quitRestore    chan struct{} // macOS: cleanup joins the early restore
-	quitDeadline   time.Time     // shared across beforeQuit and cleanup
+	quitDeadline   time.Time     // current macOS restore phase, guarded by mu
 	lastSysApplied bool
 	policyPending  bool        // retry a failed browser restore during cleanup
 	proxyPending   bool        // a failed restore must be retried even after saving "off"
@@ -143,7 +148,7 @@ type App struct {
 	released   bool // the system proxy is off for good
 	pendingURL *url.URL
 	linksReady bool
-	hotkeys    []string
+	hotkeys    []string // UI thread only
 }
 
 // Main runs the app. It returns when the app quits.
@@ -262,7 +267,7 @@ func (a *App) start() {
 	} else if runtime.GOOS == "darwin" {
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	}
-	a.registerHotkeys(st)
+	a.registerHotkeys()
 	a.watchWake()
 	if a.proxyLease != nil || !st.SystemProxy.Enabled {
 		go a.clearStaleProxy(st)
@@ -274,9 +279,13 @@ func (a *App) start() {
 		// matching TUN rule run before the first service check completes.
 		a.watchWiFi()
 	}()
-	go a.profiles.RunScheduler(a.ctx, a.onProfileUpdated)
+	initialSync := a.syncer.start()
+	go func() {
+		if waitForInitialSync(a.ctx, initialSync) {
+			a.profiles.RunScheduler(a.ctx, a.onProfileUpdated)
+		}
+	}()
 	go a.background()
-	a.syncer.start()
 	a.startDebug()
 	a.applyControl(st)
 	a.mu.Lock()
@@ -333,6 +342,9 @@ func (a *App) init() error {
 		return err
 	}
 	a.profiles.ProxyAddr = a.mixedAddr
+	a.profiles.CandidateInputs = func(uid string) profiles.Inputs {
+		return a.inputsFor(a.settings.Get(), uid)
+	}
 	a.profiles.OnChange = a.onProfilesChanged
 
 	a.core = &coremgr.Manager{
@@ -646,6 +658,11 @@ func (a *App) handleURL(raw string) {
 
 // ---- Quitting ----
 
+const (
+	quitRestoreBudget  = 8 * time.Second
+	quitRestoreReserve = 2 * time.Second
+)
+
 // MyGo calls this for an OS logout too. Restore before destroying windows;
 // never veto shutdown. Cleanup retries anything still pending on OnQuit.
 func (a *App) beforeQuit(event *mygo.QuitEvent) {
@@ -654,12 +671,16 @@ func (a *App) beforeQuit(event *mygo.QuitEvent) {
 	}
 	a.mu.Lock()
 	a.quitting = true
-	if runtime.GOOS == "darwin" && a.quitRestore == nil && !a.cleaned {
+	if runtime.GOOS == "darwin" {
+		if a.quitRestore != nil || a.cleaned {
+			a.mu.Unlock()
+			return
+		}
 		// Begin immediately, not inside applicationShouldTerminate's main-
 		// thread callback. OnQuit joins before the PAC or core is closed.
 		done := make(chan struct{})
 		a.quitRestore = done
-		a.quitDeadline = time.Now().Add(8 * time.Second)
+		a.quitDeadline = time.Now().Add(quitRestoreBudget - quitRestoreReserve)
 		a.mu.Unlock()
 		go func() {
 			defer close(done)
@@ -771,6 +792,23 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// Join the early writer before giving the final ownership check its own
+// bounded reserve. Window teardown can outlast even the early deadline.
+func (a *App) finishSystemRestore(restore <-chan struct{}) {
+	if restore != nil {
+		<-restore
+		a.mu.Lock()
+		remaining := max(time.Until(a.quitDeadline), 0)
+		a.quitDeadline = time.Now().Add(remaining + quitRestoreReserve)
+		a.mu.Unlock()
+	} else if runtime.GOOS == "darwin" {
+		a.mu.Lock()
+		a.quitDeadline = time.Now().Add(quitRestoreBudget)
+		a.mu.Unlock()
+	}
+	a.releaseSystem()
+}
+
 // cleanup puts the system back as it was: the system proxy off and the
 // core stopped (which removes its routes).
 func (a *App) cleanup() {
@@ -794,10 +832,14 @@ func (a *App) cleanup() {
 		return
 	}
 	control.stop()
-	if restore != nil {
-		<-restore
+	a.finishSystemRestore(restore)
+	// The embedded node may have changed since its last periodic poll.
+	// Read before canceling the watch and keep the full stop budget below.
+	if a.ts != nil {
+		flush, finish := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		a.ts.flushState(flush)
+		finish()
 	}
-	a.releaseSystem()
 	a.stop()
 	if err := a.usage.Flush(); err != nil {
 		log.Printf("save the traffic statistics: %v", err)
@@ -817,9 +859,8 @@ func (a *App) quit() { mygo.App.Quit() }
 
 var errNotReady = errors.New("the app is starting")
 
-// watchWake restores TUN after the computer wakes: the device and its
-// routes often do not survive sleep, so the core starts again, and lays
-// them out once more. Coalesce bursts (such as Windows Modern Standby).
+// Recheck an existing tunnel on resume. A healthy listener is left intact.
+// Coalesce bursts (such as Windows Modern Standby).
 func (a *App) watchWake() {
 	mygo.Power.OnResume(a.scheduleWake)
 }
@@ -855,7 +896,7 @@ func (a *App) scheduleWake() {
 		if !a.claimWake(id) || before == nil {
 			return
 		}
-		if err := a.recoverLiveTunLocked(before, epoch, true); err == nil && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
+		if err := a.recoverLiveTunLocked(before, epoch, true); err == nil && a.core.Client() != before && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
 			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
 		}
 	})

@@ -9,12 +9,27 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
 )
+
+// Only failures that belong to a specific generated profile may trigger
+// automatic rollback. Do not infer the failed revision from Current().
+type profileApplyError struct {
+	err  error
+	ctx  context.Context // transient generation token captured by Generate
+	uid  string
+	hash [32]byte
+}
+
+func (e *profileApplyError) Error() string { return e.err.Error() }
+func (e *profileApplyError) Unwrap() error { return e.err }
 
 // Only retain the identity of an outstanding write. The configuration may
 // contain credentials and must be regenerated from current preferences.
@@ -24,12 +39,24 @@ type applyRecovery struct {
 	id          string
 	fingerprint [32]byte
 	delay       time.Duration
+	busyPort    int    // compatibility fallback for pre-probe helpers
+	bindID      string // private availability check for an explicitly rejected apply
+	conflicts   int    // consecutive full attempts, never lightweight checks
 	timer       *time.Timer
 }
 
 func fingerprint(req coreapi.ApplyRequest) [32]byte {
 	sum := sha256.Sum256([]byte(req.Config))
 	req.ID, req.Config = "", hex.EncodeToString(sum[:])
+	// Rebuilding the same EasyTier table allocates a fresh IPC revision.
+	// Compare intent (including the actual answers), not delivery order.
+	// Copy both pointers so the live request keeps its ordering fence.
+	if req.EasyTier != nil && req.EasyTier.DNS != nil {
+		mesh, dns := *req.EasyTier, *req.EasyTier.DNS
+		dns.Revision = 0
+		mesh.DNS = &dns
+		req.EasyTier = &mesh
+	}
 	data, _ := json.Marshal(req)
 	return sha256.Sum256(data)
 }
@@ -77,17 +104,97 @@ func transientApplyError(err error) bool {
 	return api.Status >= 500
 }
 
+func (a *App) prepareApplyRetry(p *applyRecovery, err error, port int) {
+	var api *coreapi.APIError
+	if !errors.As(err, &api) || api.Status != http.StatusConflict {
+		return
+	}
+	p.conflicts++
+	if p.bindID == "" && (strings.HasPrefix(api.Message, "mixed TCP:") || strings.HasPrefix(api.Message, "mixed UDP:")) {
+		if s := a.snapshot(); !s.Ready || s.MixedPort != port {
+			p.busyPort = port
+		}
+	}
+}
+
+// Never send probes (let alone credentials) to an unknown owner. This
+// checks only loopback availability; the core still checks the exact bind
+// before committing. It is not evidence that the listener is ours.
+func mixedPortAvailable(ctx context.Context, port int) bool {
+	var cfg net.ListenConfig
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	l, err := cfg.Listen(ctx, "tcp4", addr)
+	if err != nil {
+		return false
+	}
+	_ = l.Close()
+	pc, err := cfg.ListenPacket(ctx, "udp4", addr)
+	if err != nil {
+		return false
+	}
+	_ = pc.Close()
+	return true
+}
+
+func recoveryDelay(previous time.Duration, portCheck bool) time.Duration {
+	// Give short-lived startup races a bounded burst, then leave the
+	// expensive path cold. A lightweight check can run more frequently.
+	if portCheck {
+		return min(time.Minute, max(3*time.Second, previous*2))
+	}
+	if previous >= 48*time.Second {
+		return min(15*time.Minute, max(5*time.Minute, 2*previous))
+	}
+	return max(3*time.Second, previous*2)
+}
+
+// Check a known conflict in the same core and network namespace, before
+// decrypting a profile, executing its extensions or rebuilding providers.
+// An unavailable IPC is not evidence the port was released. A superseded
+// check instead requires regenerating current intent, never reusing YAML.
+func (a *App) retryBindReady(ctx context.Context, p *applyRecovery) bool {
+	if p.bindID != "" {
+		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		free, err := p.client.BindAvailable(probe, p.bindID)
+		var api *coreapi.APIError
+		if errors.As(err, &api) && (api.Status == http.StatusConflict || api.Status == http.StatusNotFound) {
+			return true
+		}
+		return err == nil && free
+	}
+	return p.busyPort == 0 || a.settings.Get().Clash.MixedPort != p.busyPort || mixedPortAvailable(ctx, p.busyPort)
+}
+
 // Called under applyMu. One pending retry per app, superseded by any
 // newer apply. In particular, never restore the previous profile's YAML.
 func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	if a.stopping() || a.core.Control() != p.client || p.epoch != a.tunEpoch.Load() {
 		return
 	}
-	p.delay = min(time.Minute, max(3*time.Second, p.delay*2))
+	// A legacy helper cannot probe every bind. Also bound repeated false
+	// positives (e.g. two listeners collide within the same candidate).
+	// A manual reload or config edit starts a new series.
+	if p.conflicts >= 5 {
+		log.Printf("core: repeated listener conflicts; waiting for a settings change or manual retry")
+		return
+	}
+	p.delay = recoveryDelay(p.delay, p.busyPort != 0 || p.bindID != "")
 	a.applyRetry = p
 	p.timer = time.AfterFunc(p.delay, func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Minute)
 		defer cancel()
+		if a.stopping() || a.core.Control() != p.client {
+			return
+		}
+		if !a.retryBindReady(ctx, p) {
+			a.applyMu.Lock()
+			if p == a.applyRetry {
+				a.scheduleApplyRecovery(p)
+			}
+			a.applyMu.Unlock()
+			return
+		}
 		if err := a.runApply(ctx, nil, false, nil, 0, p); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("core: retrying configuration: %v", err)
 		}
@@ -141,6 +248,9 @@ func (a *App) sendApply(ctx context.Context, req coreapi.ApplyRequest, p *applyR
 		return res, nil
 	}
 	var api *coreapi.APIError
+	if errors.As(err, &api) && api.Status == http.StatusConflict && api.BindRetryID == req.ID {
+		p.bindID = req.ID
+	}
 	if errors.As(err, &api) && api.Status < 500 || a.core.Control() != p.client {
 		return res, err
 	}

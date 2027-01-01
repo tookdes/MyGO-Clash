@@ -17,6 +17,7 @@ const (
 	PathApply          = "/mygo/apply"
 	PathReopenTun      = "/mygo/tun/reopen"
 	PathRepairMixed    = "/mygo/mixed/repair"
+	PathRetryBind      = "/mygo/listeners/available"
 	PathValidate       = "/mygo/validate"
 	PathGeneral        = "/mygo/general"
 	PathGeoUpdate      = "/mygo/geo/update"
@@ -133,10 +134,16 @@ type ApplyResponse struct {
 	Mode         string    `json:"mode,omitempty"` // observed tunnel mode; absent on older cores
 	MixedPort    int       `json:"mixedPort"`
 	MixedChecked bool      `json:"mixedChecked,omitempty"`
-	MixedError   string    `json:"mixedError,omitempty"`
-	TunEnabled   *bool     `json:"tunEnabled,omitempty"` // nil on older services; read /configs instead
-	ConfigHash   string    `json:"configHash"`
-	Warnings     []string  `json:"warnings,omitempty"`
+	// A nonzero port advertises revision-bound repair after a failed
+	// handshake. It is the requested port, NOT proof that it is listening.
+	MixedRepairPort int `json:"mixedRepairPort,omitempty"`
+	// The listener was repaired but dependent mesh credentials need to be
+	// supplied again. The private receipt never contains those credentials.
+	MeshPaused bool     `json:"meshPaused,omitempty"`
+	MixedError string   `json:"mixedError,omitempty"`
+	TunEnabled *bool    `json:"tunEnabled,omitempty"` // nil on older services; read /configs instead
+	ConfigHash string   `json:"configHash"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 // ValidateRequest checks a configuration without applying it.
@@ -197,6 +204,9 @@ type MatchResult struct {
 // ErrorBody is the body of the core's error responses.
 type ErrorBody struct {
 	Message string `json:"message"`
+	// Only the core can choose a probe target. Echo the rejected apply's
+	// ID to advertise a cheap port check without exposing its address.
+	BindRetryID string `json:"bindRetryId,omitempty"`
 }
 
 // TailscaleConfig configures the tailnet node the core runs. The core

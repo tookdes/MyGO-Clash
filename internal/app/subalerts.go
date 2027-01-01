@@ -22,28 +22,23 @@ import (
 // blamed on the update.
 const rollbackWindow = 10 * time.Minute
 
-// rollbackAfter puts the current profile's previous version back when the
-// core refused a configuration right after the profile was updated, and
-// reports whether it did.
-func (a *App) rollbackAfter(ctx context.Context, applyErr error) bool {
+// Only an explicit rejection of the submitted profile can trigger rollback.
+// The manager compares and consumes the update under its publication lock.
+func (a *App) rollbackFailedProfile(ctx context.Context, applyErr error, uid string, contentHash [32]byte) bool {
 	var apiErr *coreapi.APIError
-	if !errors.Is(applyErr, profiles.ErrInvalidYAML) && (!errors.As(applyErr, &apiErr) || apiErr.Status != 400) {
+	if uid == "" || ctx.Err() != nil || (!errors.Is(applyErr, profiles.ErrInvalidYAML) && (!errors.As(applyErr, &apiErr) || apiErr.Status != 400)) {
 		return false
 	}
 	if !a.settings.Get().Subscriptions.Rollback {
 		return false
 	}
-	cur, ok := a.profiles.Current()
-	if !ok || cur.Type != profiles.TypeRemote || cur.Prev == nil || time.Since(time.Unix(cur.Updated, 0)) > rollbackWindow {
+	cur, ok, err := a.profiles.RollbackFailed(ctx, uid, contentHash, rollbackWindow)
+	if err != nil {
+		log.Printf("roll %s back: %v", uid, err)
+	}
+	if !ok {
 		return false
 	}
-	if _, err := a.profiles.Rollback(cur.UID); err != nil {
-		log.Printf("roll %s back: %v", cur.Name, err)
-		return false
-	}
-	// The rollback changed the content, which applies the configuration
-	// again. Should the old one fail too, the next failure is reported:
-	// the profile is no longer freshly updated.
 	a.notify(Notice{Level: "warning", Message: fmt.Sprintf(tr(a, "profileRolledBack"), cur.Name), Detail: applyErr.Error(), Page: "profiles", Important: true})
 	return true
 }

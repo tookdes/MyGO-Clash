@@ -4,4 +4,4 @@ package service
 
 import "errors"
 
-func peerUID(int) (int, error) { return -1, errors.New("unsupported") }
+func peerCredentials(int) (int, int, error) { return -1, 0, errors.New("unsupported") }

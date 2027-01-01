@@ -3,8 +3,10 @@ package easynet
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,7 @@ import (
 
 const easyTierVersion = "v2.7.2"
 const runtimeConfig = "easytier-core.toml"
+const runtimePrefix = ".tmp-" + runtimeConfig + "-"
 
 // External runs the official core as a child process. Each generation owns
 // both its child and its CLI poller; neither may outlive a configuration.
@@ -61,6 +64,11 @@ func (e *External) clearConfig() error {
 	if e.home == "" {
 		return errors.New("missing EasyTier home")
 	}
+	if info, err := os.Lstat(e.home); err == nil && !info.IsDir() {
+		return errors.New("invalid EasyTier home directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	names := []string{runtimeConfig, runtimeConfig + ".tmp"}
 	// secure.WriteFileAtomic can be interrupted between writing and renaming.
 	entries, err := os.ReadDir(e.home)
@@ -68,7 +76,7 @@ func (e *External) clearConfig() error {
 		return err
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), ".tmp-"+runtimeConfig+"-") {
+		if !entry.IsDir() && (strings.HasPrefix(entry.Name(), runtimePrefix) || strings.HasPrefix(entry.Name(), ".tmp-"+runtimePrefix)) {
 			names = append(names, entry.Name())
 		}
 	}
@@ -112,11 +120,15 @@ func (e *External) Configure(input *coreapi.EasyTierConfig) error {
 	if input == nil || !input.Enabled || strings.TrimSpace(input.ConfigTOML) == "" {
 		input = nil
 	} else {
+		if _, err := InspectConfig(input.ConfigTOML); err != nil {
+			return err
+		}
 		rpc, err := coreapi.EasyTierRPC(input.RPCPortal)
 		if err != nil {
 			return err
 		}
 		cfg := *input
+		cfg.DNS = nil // Resolver snapshots never require an external core restart.
 		cfg.RPCPortal = rpc
 		input = &cfg
 	}
@@ -142,6 +154,9 @@ func (e *External) Configure(input *coreapi.EasyTierConfig) error {
 	if input == nil {
 		e.setStatus(coreapi.EasyTierStatus{Source: "off", BackendState: "Stopped"})
 		return e.clearConfig()
+	}
+	if err := e.clearConfig(); err != nil {
+		return err
 	}
 	e.cfg = input
 	ctx, cancel := context.WithCancel(context.Background())
@@ -200,7 +215,15 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 	if err := ln.Close(); err != nil {
 		return err
 	}
-	configPath := filepath.Join(e.home, runtimeConfig)
+	// Hold the identity of this generation's verified CLI. Never silently
+	// switch executables between status polls after a rename or update.
+	cli, err := os.Lstat(cliPath)
+	// On Windows os.SameFile loads a path's file ID lazily. Resolve it
+	// here, not on the first poll after launching the child.
+	if err != nil || !sameCLI(cliPath, cli) {
+		return errors.New("invalid EasyTier CLI")
+	}
+	configPath := filepath.Join(e.home, runtimePrefix+rand.Text()+".toml")
 	if err := secure.WriteFileAtomic(configPath, []byte(cfg.ConfigTOML), 0600); err != nil {
 		return fmt.Errorf("write EasyTier config: %w", err)
 	}
@@ -235,6 +258,9 @@ func (e *External) runOnce(ctx context.Context, corePath, cliPath string, cfg co
 		defer close(pollDone)
 		info, err := InspectConfig(cfg.ConfigTOML)
 		e.poll(pollCtx, err == nil && !info.wantsIPv4(), func(ctx context.Context) (coreapi.EasyTierStatus, error) {
+			if !sameCLI(cliPath, cli) {
+				return coreapi.EasyTierStatus{}, errors.New("EasyTier CLI changed during this session")
+			}
 			return readCLIStatus(ctx, cliPath, cfg.RPCPortal, instance)
 		})
 	}()
@@ -320,19 +346,55 @@ func forwardGuestLog(r io.Reader) {
 	}
 }
 
+func sameCLI(path string, original os.FileInfo) bool {
+	now, err := os.Lstat(path)
+	return err == nil && now.Mode().IsRegular() && os.SameFile(original, now) && now.Size() == original.Size() && now.ModTime().Equal(original.ModTime())
+}
+
+// A malformed or unrelated RPC listener must not make the host buffer
+// unlimited CLI output. Returning an error also closes the copy pipe.
+type cliOutput struct{ buf bytes.Buffer }
+
+func (b *cliOutput) Write(data []byte) (int, error) {
+	if b.buf.Len()+len(data) > 8<<20 {
+		return 0, errors.New("EasyTier CLI response exceeds size limit")
+	}
+	return b.buf.Write(data)
+}
+
+func queryCLI(cmd *exec.Cmd, command string) ([]byte, error) {
+	hideCLI(cmd)
+	cmd.WaitDelay = time.Second
+	var out cliOutput
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("easytier-cli %s: %w", command, err)
+	}
+	return out.buf.Bytes(), nil
+}
+
+// Older CLIs omit the instance name and rely on -n. An explicit
+// contradiction, or a null reply, is never a successful observation.
+func checkInstance(data []byte, instance string) error {
+	var reply *struct {
+		Instance string `json:"instance_name"`
+	}
+	if json.Unmarshal(data, &reply) != nil || reply == nil || (reply.Instance != "" && reply.Instance != instance) {
+		return errors.New("unexpected EasyTier management instance")
+	}
+	return nil
+}
+
 func readCLIStatus(ctx context.Context, cliPath, rpc, instance string) (coreapi.EasyTierStatus, error) {
 	query := func(command string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, cliPath, "-p", rpc, "-n", instance, "-o", "json", command)
-		hideCLI(cmd)
-		cmd.WaitDelay = time.Second
-		data, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("easytier-cli %s: %w", command, err)
-		}
-		return data, nil
+		return queryCLI(cmd, command)
 	}
 	node, err := query("node")
 	if err != nil {
+		return coreapi.EasyTierStatus{}, err
+	}
+	if err := checkInstance(node, instance); err != nil {
 		return coreapi.EasyTierStatus{}, err
 	}
 	peers, routes, peerErr, routeErr := queryPeerRoutes(query)

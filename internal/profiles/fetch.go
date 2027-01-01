@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
@@ -71,7 +72,7 @@ type Fetched struct {
 	Skipped        int
 	Proxies        int
 	Groups         int
-	refreshErr     error // stricter checks only apply when replacing existing content
+	cfg            *yamlx.Map // private candidate, not published or shared
 }
 
 // Fetch downloads a subscription and checks that it is a profile. Lists
@@ -144,12 +145,15 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*Fetched, err
 	if converted {
 		f.Skipped = len(SkippedLinks(body))
 	}
-	cfg, err := yamlx.Parse(content)
+	cfg, err := parseProfile(content)
 	if err != nil {
 		return nil, errors.New("invalid subscription configuration")
 	}
+	if err := validateSource(cfg); err != nil {
+		return nil, err
+	}
 	f.Proxies, f.Groups = countOf(cfg)
-	f.refreshErr = validateRefresh(cfg)
+	f.cfg = cfg
 	return f, nil
 }
 
@@ -164,6 +168,22 @@ func describeNetError(err error) error {
 	return errors.New("subscription download failed; check the address, network and TLS settings")
 }
 
+// Reject ambiguous input before the runtime's last-key-wins normalization.
+// Nested mappings such as provider names are deliberately case-sensitive.
+var errDuplicateKey = errors.New("duplicate case-insensitive top-level key")
+
+func parseProfile(data []byte) (*yamlx.Map, error) {
+	cfg, err := yamlx.Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	lower := enhance.LowercaseKeys(cfg)
+	if lower.Len() != cfg.Len() {
+		return nil, errDuplicateKey
+	}
+	return lower, nil
+}
+
 // Normalize checks that data is a profile: a Clash configuration, or a
 // list of share links, which it converts.
 func Normalize(data []byte) (content []byte, converted bool, err error) {
@@ -171,7 +191,9 @@ func Normalize(data []byte) (content []byte, converted bool, err error) {
 		return nil, false, errors.New("profile exceeds subscription size limit")
 	}
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
-	if cfg, perr := yamlx.Parse(data); perr == nil {
+	if cfg, perr := parseProfile(data); errors.Is(perr, errDuplicateKey) {
+		return nil, false, perr
+	} else if perr == nil {
 		if cfg.Has("proxies") || cfg.Has("proxy-providers") || cfg.Has("proxy-groups") || cfg.Has("rules") {
 			return data, false, nil
 		}

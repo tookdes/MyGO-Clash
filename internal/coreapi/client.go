@@ -17,8 +17,9 @@ import (
 
 // APIError is an error response of the core.
 type APIError struct {
-	Status  int
-	Message string
+	Status      int
+	Message     string
+	BindRetryID string
 }
 
 func (e *APIError) Error() string {
@@ -148,7 +149,7 @@ func readError(resp *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var eb ErrorBody
 	if json.Unmarshal(data, &eb) == nil && eb.Message != "" {
-		return &APIError{Status: resp.StatusCode, Message: eb.Message}
+		return &APIError{Status: resp.StatusCode, Message: eb.Message, BindRetryID: eb.BindRetryID}
 	}
 	return &APIError{Status: resp.StatusCode, Message: string(bytes.TrimSpace(data))}
 }
@@ -531,6 +532,8 @@ func (c *Client) StreamMemory(ctx context.Context, fn func(Memory)) error {
 	})
 }
 
+const PathLogs = "/mygo/logs"
+
 // StreamLogs calls fn with each log line of at least level (debug, info,
 // warning, error).
 func (c *Client) StreamLogs(ctx context.Context, level string, fn func(LogEvent)) error {
@@ -538,7 +541,7 @@ func (c *Client) StreamLogs(ctx context.Context, level string, fn func(LogEvent)
 	if level != "" {
 		q.Set("level", level)
 	}
-	return c.streamLines(ctx, "/logs", q, func(line []byte) error {
+	receive := func(line []byte) error {
 		var e LogEvent
 		if err := json.Unmarshal(line, &e); err != nil {
 			return err
@@ -546,5 +549,10 @@ func (c *Client) StreamLogs(ctx context.Context, level string, fn func(LogEvent)
 		e.Time = time.Now()
 		fn(e)
 		return nil
-	})
+	}
+	err := c.streamLines(ctx, PathLogs, q, receive)
+	if IsNotFound(err) { // Older service without cancellable log subscriptions.
+		return c.streamLines(ctx, "/logs", q, receive)
+	}
+	return err
 }

@@ -6,8 +6,36 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestTrustQueueUsesLatestDeviceAndHonorsShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var trust tunTrust
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls []string
+		set := func(_ context.Context, device string) { calls = append(calls, device) }
+		trust.mu.Lock()
+		trust.schedule(ctx, "old", set)
+		trust.schedule(ctx, "", set)
+		trust.schedule(ctx, "current", set)
+		trust.mu.Unlock()
+		synctest.Wait()
+		if len(calls) != 1 || calls[0] != "current" {
+			t.Fatalf("stale or repeated command: %v", calls)
+		}
+		trust.mu.Lock()
+		trust.schedule(ctx, "late", set)
+		cancel()
+		trust.mu.Unlock()
+		synctest.Wait()
+		if len(calls) != 1 {
+			t.Fatal("trusted an interface after shutdown")
+		}
+	})
+}
 
 func TestTrustTimeoutCleanupAndReload(t *testing.T) {
 	var trust tunTrust

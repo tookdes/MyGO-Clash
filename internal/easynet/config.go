@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -12,12 +13,13 @@ import (
 // not a re-encoding of this projection, goes to easytier-core. Never return
 // a TOML decoder diagnostic: it may quote a line containing credentials.
 type ConfigInfo struct {
-	Hostname string `toml:"hostname"`
-	IPv4     string `toml:"ipv4"`
-	IPv6     string `toml:"ipv6"`
-	DHCP     any    `toml:"dhcp"`
-	DHCPv6   any    `toml:"dhcpv6"`
-	Flags    struct {
+	RPCPortal any    `toml:"rpc_portal"`
+	Hostname  string `toml:"hostname"`
+	IPv4      string `toml:"ipv4"`
+	IPv6      string `toml:"ipv6"`
+	DHCP      any    `toml:"dhcp"`
+	DHCPv6    any    `toml:"dhcpv6"`
+	Flags     struct {
 		NoTUN bool `toml:"no_tun"`
 	} `toml:"flags"`
 	Peer  []peerConfig `toml:"peer"`
@@ -32,6 +34,14 @@ func InspectConfig(raw string) (ConfigInfo, error) {
 	var c ConfigInfo
 	if err := toml.Unmarshal([]byte(raw), &c); err != nil {
 		return ConfigInfo{}, errors.New("invalid EasyTier config.toml")
+	}
+	// -r supplies the managed endpoint. Do not rely on a particular
+	// release's flag/TOML precedence to keep management on loopback.
+	if c.RPCPortal != nil {
+		addr, ok := c.RPCPortal.(string)
+		if _, err := coreapi.EasyTierRPC(addr); !ok || err != nil {
+			return ConfigInfo{}, errors.New("EasyTier config.toml: rpc_portal must be a loopback endpoint")
+		}
 	}
 	return c, nil
 }

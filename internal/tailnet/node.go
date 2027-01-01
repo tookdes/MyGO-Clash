@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,11 +48,11 @@ var ErrOff = errors.New("tailscale is off")
 // The mutex guards the fields below it and is never held across calls to
 // Tailscale's local API, which may block on the network.
 type Node struct {
-	dir   string       // tsnet's working directory: logs, certificates
-	via   atomic.Value // string: the proxy of the control connection, "" for direct
-	store *Store
-
+	dir     string       // tsnet's working directory: logs, certificates
+	via     atomic.Value // string: the proxy of the control connection, "" for direct
+	change  sync.Mutex   // serializes server replacement, including Close
 	mu      sync.Mutex
+	store   *Store
 	cfg     *coreapi.TailscaleConfig
 	srv     *tsnet.Server
 	lc      *local.Client
@@ -99,11 +99,13 @@ func offStatus() coreapi.TailscaleStatus {
 
 // Configure starts, restarts, reconfigures or stops the node.
 func (n *Node) Configure(cfg *coreapi.TailscaleConfig) error {
+	n.change.Lock()
+	defer n.change.Unlock()
 	n.mu.Lock()
 	if cfg == nil || !cfg.Enabled {
 		n.stopLocked()
-		n.cfg = nil
-		n.setStatusLocked(offStatus())
+		n.store.load(nil)
+		n.via.Store("")
 		n.mu.Unlock()
 		return nil
 	}
@@ -111,7 +113,6 @@ func (n *Node) Configure(cfg *coreapi.TailscaleConfig) error {
 	if strings.EqualFold(via, "DIRECT") {
 		via = ""
 	}
-	n.via.Store(via)
 	if n.srv != nil && n.cfg.SameNode(cfg) {
 		old, lc := n.cfg, n.lc
 		n.cfg = cfg
@@ -124,6 +125,7 @@ func (n *Node) Configure(cfg *coreapi.TailscaleConfig) error {
 		return applyPrefs(lc, old, cfg)
 	}
 	n.stopLocked()
+	n.via.Store(via)
 	n.cfg = cfg
 	// A new node starts from its own saved state, even when that is none:
 	// another profile's identity must not carry over.
@@ -169,7 +171,9 @@ func (n *Node) startLocked(authKey string) error {
 	}
 	lc, err := srv.LocalClient()
 	if err != nil {
-		go func() { _ = srv.Close() }()
+		n.mu.Unlock()
+		_ = srv.Close()
+		n.mu.Lock()
 		return err
 	}
 	n.srv, n.lc = srv, lc
@@ -216,13 +220,20 @@ func (n *Node) stopLocked() {
 		n.cancel()
 		n.cancel = nil
 	}
-	if n.srv != nil {
-		srv := n.srv
-		n.srv, n.lc = nil, nil
-		go func() { _ = srv.Close() }() // closing waits on the network
-	}
+	srv := n.srv
+	n.srv, n.lc, n.cfg = nil, nil, nil
 	n.gen++
-	n.markRunningLocked(false)
+	// Old backend callbacks (including shutdown writes) must never see
+	// the next identity. Auth-key restarts inherit only this snapshot.
+	n.store = n.store.successor()
+	n.setStatusLocked(offStatus())
+	if srv != nil {
+		// Wait before reusing the working directory, without blocking
+		// Status, State, or canceled watchers on the network shutdown.
+		n.mu.Unlock()
+		_ = srv.Close()
+		n.mu.Lock()
+	}
 }
 
 // waitBackend waits until the backend of generation gen left NoState and
@@ -544,7 +555,9 @@ func (n *Node) setStatusLocked(s coreapi.TailscaleStatus) {
 	if s.UpdatedAt.IsZero() {
 		s.UpdatedAt = time.Now()
 	}
-	s.StateVersion = n.store.version()
+	if n.cfg != nil {
+		s.StateVersion = n.store.version()
+	}
 	n.status = s
 	n.markRunningLocked(s.BackendState == "Running")
 	n.broadcast(coreapi.TailscaleEvent{Status: &s})
@@ -567,8 +580,14 @@ func (n *Node) markRunningLocked(on bool) {
 func (n *Node) Status() coreapi.TailscaleStatus {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	return n.statusLocked()
+}
+
+func (n *Node) statusLocked() coreapi.TailscaleStatus {
 	s := n.status
-	s.StateVersion = n.store.version()
+	if n.cfg != nil {
+		s.StateVersion = n.store.version()
+	}
 	return s
 }
 
@@ -594,6 +613,11 @@ func (n *Node) ready(ctx context.Context) (*tsnet.Server, error) {
 	defer cancel()
 	select {
 	case <-running:
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.srv != srv || n.running != running {
+			return nil, ErrOff
+		}
 		return srv, nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("tailscale is not running yet (%s)", state)
@@ -613,12 +637,16 @@ func (n *Node) client() (*local.Client, error) {
 // then carries the URL to open.
 func (n *Node) Login(ctx context.Context, authKey string) error {
 	if authKey != "" {
+		n.change.Lock()
+		defer n.change.Unlock()
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if n.cfg == nil {
+		cfg := n.cfg
+		if cfg == nil {
 			return ErrOff
 		}
 		n.stopLocked()
+		n.cfg = cfg
 		return n.startLocked(authKey)
 	}
 	n.mu.Lock()
@@ -694,6 +722,15 @@ func (n *Node) Ping(ctx context.Context, p coreapi.TailscalePing) (coreapi.Tails
 	return pingResult(r), nil
 }
 
+// The peer must not redirect a notification (including its body on
+// 307/308) to an address the caller never selected.
+func postClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 // Post posts a small body to a peer, over the tailnet, and returns its
 // HTTP status.
 func (n *Node) Post(ctx context.Context, p coreapi.TailscalePost) (int, error) {
@@ -710,7 +747,7 @@ func (n *Node) Post(ctx context.Context, p coreapi.TailscalePost) (int, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	client := &http.Client{Transport: &http.Transport{DialContext: srv.Dial, DisableKeepAlives: true}}
+	client := postClient(&http.Transport{DialContext: srv.Dial, DisableKeepAlives: true})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+p.Address+p.Path, bytes.NewReader(p.Body))
 	if err != nil {
 		return 0, err
@@ -742,24 +779,27 @@ func (n *Node) QueryDNS(ctx context.Context, name, qtype string) ([]byte, error)
 // State returns the node's saved state.
 func (n *Node) State() coreapi.TailscaleState {
 	n.mu.Lock()
-	id := ""
-	if n.cfg != nil {
-		id = n.cfg.NodeID
+	defer n.mu.Unlock()
+	if n.cfg == nil {
+		return coreapi.TailscaleState{}
 	}
-	n.mu.Unlock()
 	v, s := n.store.snapshot()
-	return coreapi.TailscaleState{Version: v, State: s, NodeID: id}
+	return coreapi.TailscaleState{Version: v, State: s, NodeID: n.cfg.NodeID}
 }
 
 // Watch returns a channel of the node's events, starting with its status,
 // and a function that stops them.
 func (n *Node) Watch() (<-chan coreapi.TailscaleEvent, func()) {
 	ch := make(chan coreapi.TailscaleEvent, 64)
-	st := n.Status()
-	ch <- coreapi.TailscaleEvent{Status: &st}
+	// Subscribe and sample atomically: a write between Status and
+	// registration could otherwise be lost until another refresh.
+	n.mu.Lock()
 	n.watchMu.Lock()
+	st := n.statusLocked()
+	ch <- coreapi.TailscaleEvent{Status: &st}
 	n.watchers[ch] = struct{}{}
 	n.watchMu.Unlock()
+	n.mu.Unlock()
 	return ch, func() {
 		n.watchMu.Lock()
 		delete(n.watchers, ch)
@@ -788,9 +828,7 @@ func (n *Node) broadcast(e coreapi.TailscaleEvent) {
 
 // Close stops the node.
 func (n *Node) Close() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.stopLocked()
+	_ = n.Configure(nil)
 }
 
 // restartShareLocked serves the mixed proxy to the tailnet when asked.
@@ -908,10 +946,23 @@ func newStore(onWrite func(uint64)) *Store {
 func (s *Store) load(state map[string][]byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state = maps.Clone(state)
-	if s.state == nil {
-		s.state = map[string][]byte{}
+	s.state = cloneState(state)
+}
+
+func cloneState(state map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(state))
+	for key, value := range state {
+		out[key] = slices.Clone(value)
 	}
+	return out
+}
+
+func (s *Store) successor() *Store {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := &Store{state: cloneState(s.state), ver: s.ver, onWrite: s.onWrite}
+	s.onWrite = nil
+	return next
 }
 
 func (s *Store) version() uint64 {
@@ -923,7 +974,7 @@ func (s *Store) version() uint64 {
 func (s *Store) snapshot() (uint64, map[string][]byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ver, maps.Clone(s.state)
+	return s.ver, cloneState(s.state)
 }
 
 // ReadState implements ipn.StateStore.
@@ -946,10 +997,10 @@ func (s *Store) WriteState(id ipn.StateKey, bs []byte) error {
 		s.state[string(id)] = append([]byte(nil), bs...)
 	}
 	s.ver++
-	v := s.ver
+	v, notify := s.ver, s.onWrite
 	s.mu.Unlock()
-	if s.onWrite != nil {
-		s.onWrite(v)
+	if notify != nil {
+		notify(v)
 	}
 	return nil
 }

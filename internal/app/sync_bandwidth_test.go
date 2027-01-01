@@ -223,7 +223,7 @@ func TestSubscriptionRefreshDuringConflict(t *testing.T) {
 	p := profiles.Profile{UID: "demo", Name: "demo", Type: profiles.TypeRemote, URL: "https://example.invalid/sub", Updated: 10}
 	put := func(device *App, body string) {
 		t.Helper()
-		if err := device.profiles.UpsertItem(&p, p.UID, []byte(body)); err != nil {
+		if err := device.profiles.UpsertItem(&p, p.UID, syncSubscription(body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -311,7 +311,7 @@ func TestRefreshOnlySyncDoesNotUpload(t *testing.T) {
 	if !slices.Contains(run().Pushed, path) {
 		t.Fatal("new subscription content was suppressed")
 	}
-	if err := (appSource{a: a}).Apply(t.Context(), map[string][]byte{path: canonical(itemFile{Meta: p, Content: []byte("xyz")}), pathOrder: canonical([]string{p.UID})}); err != nil {
+	if err := (appSource{a: a}).Apply(t.Context(), map[string][]byte{path: canonical(itemFile{Meta: p, Content: syncSubscription("xyz")}), pathOrder: canonical([]string{p.UID})}); err != nil {
 		t.Fatal(err)
 	}
 	if a.syncer.status.Pending {

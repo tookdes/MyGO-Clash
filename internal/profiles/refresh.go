@@ -7,14 +7,20 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
-// A local template or rules-only import is fine, but a refresh must supply
-// actual exits. Check structure without loading providers or opening sockets.
-func validateRefresh(cfg *yamlx.Map) error {
-	bad := errors.New("invalid subscription configuration")
+var errInvalidSubscription = errors.New("invalid subscription configuration")
+
+// A remote source must supply real exits even when a local extension can
+// supply its own. Cross-references, however, need the effective name space.
+func validateSource(cfg *yamlx.Map) error {
+	bad := errInvalidSubscription
 	for _, key := range []string{"proxies", "proxy-groups", "rules"} {
 		if v := cfg.Value(key); v != nil {
 			if _, ok := v.([]any); !ok {
@@ -27,48 +33,6 @@ func validateRefresh(cfg *yamlx.Map) error {
 			return bad
 		}
 	}
-	names := make(map[string]bool)
-	for _, key := range []string{"proxies", "proxy-groups"} {
-		for _, v := range cfg.Slice(key) {
-			p, _ := v.(*yamlx.Map)
-			if p == nil {
-				return bad
-			}
-			name := field(p, "name")
-			if key == "proxies" {
-				name = nodeName(p.Value("name"))
-			}
-			if name == "" || names[name] || field(p, "type") == "" {
-				return bad
-			}
-			names[name] = true
-			if key == "proxy-groups" {
-				switch field(p, "type") {
-				case "select", "url-test", "fallback", "load-balance", "relay":
-				default:
-					return bad
-				}
-				for _, list := range []string{"proxies", "use"} {
-					if p.Value(list) == nil {
-						continue
-					}
-					members, ok := p.Value(list).([]any)
-					if !ok {
-						return bad
-					}
-					for _, member := range members {
-						s, _ := member.(string)
-						if list == "proxies" {
-							s = nodeName(member)
-						}
-						if strings.TrimSpace(s) == "" {
-							return bad
-						}
-					}
-				}
-			}
-		}
-	}
 	hasExit, valid := subscriptionNodes(cfg.Slice("proxies"))
 	if !valid {
 		return bad
@@ -79,7 +43,7 @@ func validateRefresh(cfg *yamlx.Map) error {
 	}
 	for _, key := range providers.Keys() {
 		p := providers.Map(key)
-		if p == nil || strings.TrimSpace(key) == "" {
+		if p == nil || strings.TrimSpace(key) == "" || key == provider.ReservedName {
 			return bad
 		}
 		switch field(p, "type") {
@@ -110,6 +74,149 @@ func validateRefresh(cfg *yamlx.Map) error {
 	return nil
 }
 
+type groupMembers map[[2]string]bool
+
+// Snapshot before merge/script can change the source lists in place. A
+// dangling reference supplied by the subscription itself is never optional.
+func sourceMembers(cfg *yamlx.Map) groupMembers {
+	members := groupMembers{}
+	for _, raw := range cfg.Slice("proxy-groups") {
+		g, _ := raw.(*yamlx.Map)
+		for _, key := range g.Keys() {
+			if strings.EqualFold(key, "proxies") {
+				for _, v := range g.Slice(key) {
+					members[[2]string{g.String("name"), nodeName(v)}] = true
+				}
+			}
+		}
+	}
+	return members
+}
+
+func validateRefresh(cfg *yamlx.Map) error {
+	return validateEffective(cfg, nil, nil)
+}
+
+// Decode options, not adapters: constructing a live mihomo configuration
+// here could download providers, load GeoData or change process globals.
+func validateEffective(cfg *yamlx.Map, source groupMembers, warn func(enhance.LogEntry)) error {
+	bad := errInvalidSubscription
+	if err := validateSource(cfg); err != nil {
+		return err
+	}
+	names := make(map[string]bool)
+	for _, name := range enhance.BuiltinPolicies {
+		names[name] = true
+	}
+	dialers := dependencies{}
+	exits := map[string]bool{}
+	for _, raw := range cfg.Slice("proxies") {
+		p := raw.(*yamlx.Map) // checked by subscriptionNodes
+		name := nodeName(p.Value("name"))
+		if names[name] {
+			return bad
+		}
+		names[name] = true
+		exits[name] = !policyAdapter(p)
+		if via := p.String("dialer-proxy"); via != "" {
+			dialers[name] = []string{via}
+		}
+	}
+	providers := cfg.Map("proxy-providers")
+	groups := dependencies{}
+	filtered := map[string]bool{}
+	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
+	for _, raw := range cfg.Slice("proxy-groups") {
+		g, _ := raw.(*yamlx.Map)
+		var opt outboundgroup.GroupCommonOption
+		if field(g, "name") == "" || decoder.Decode(g.ToStd(), &opt) != nil || names[opt.Name] {
+			return bad
+		}
+		if _, duplicate := groups[opt.Name]; duplicate {
+			return bad
+		}
+		switch opt.Type {
+		case "select", "url-test", "fallback", "load-balance":
+		default:
+			return bad
+		}
+		// Include-all-providers replaces use. Include-all-proxies may
+		// legitimately match zero nodes and use its guarded fallback.
+		uses := len(opt.Use)
+		if opt.IncludeAll || opt.IncludeAllProviders {
+			uses = providers.Len()
+		} else {
+			for _, name := range opt.Use {
+				if !providers.Has(name) {
+					return bad
+				}
+			}
+		}
+		if len(opt.Proxies) == 0 && uses == 0 && !opt.IncludeAll && !opt.IncludeAllProxies {
+			return bad
+		}
+		if len(opt.Proxies) > 0 && providers.Has(opt.Name) || opt.EmptyFallback != "" && !names[opt.EmptyFallback] {
+			return bad
+		}
+		groups[opt.Name] = opt.Proxies
+		// A filter may discard even the first surviving exit at runtime.
+		filtered[opt.Name] = opt.ExcludeFilter != "" || opt.ExcludeType != "" || opt.Filter != ""
+	}
+	for name := range groups {
+		names[name] = true
+	}
+	if source != nil {
+		inline := map[string]bool{}
+		for _, key := range providers.Keys() {
+			p := providers.Map(key)
+			if field(p, "type") == "inline" {
+				for _, node := range p.Slice("payload") {
+					inline[nodeName(node.(*yamlx.Map).Value("name"))] = true
+				}
+			}
+		}
+		for _, raw := range cfg.Slice("proxy-groups") {
+			g := raw.(*yamlx.Map)
+			name := g.String("name")
+			members := groups[name]
+			values := g.Slice("proxies")
+			kept := members[:0]
+			for i, member := range members {
+				if names[member] {
+					kept = append(kept, member)
+					continue
+				}
+				if member == "" || inline[member] || source[[2]string{name, member}] || len(values) != len(members) || nodeName(values[i]) != member {
+					return bad
+				}
+				warn(enhance.LogEntry{Level: "warn", Message: fmt.Sprintf("group %q lists the missing proxy %q", name, member)})
+			}
+			if len(kept) != len(members) {
+				// Never turn a stale extension into a DIRECT (including a
+				// renamed direct adapter), empty or dynamic fallback selector.
+				if len(kept) == 0 || !exits[kept[0]] || filtered[name] {
+					return bad
+				}
+				groups[name] = kept
+				list := make([]any, len(kept))
+				for i, member := range kept {
+					list[i] = member
+				}
+				g.Set("proxies", list)
+			}
+		}
+	}
+	if !groups.valid(names) {
+		return bad
+	}
+	// The synthetic GLOBAL is constructed after groups, before rules.
+	names["GLOBAL"] = true
+	if !dialers.valid(names) || !validRules(cfg, names) {
+		return bad
+	}
+	return nil
+}
+
 func field(p *yamlx.Map, key string) string {
 	s, _ := p.Value(key).(string)
 	if key == "type" {
@@ -123,13 +230,23 @@ func field(p *yamlx.Map, key string) string {
 func nodeName(v any) string {
 	switch n := v.(type) {
 	case string:
-		return strings.TrimSpace(n)
+		if strings.TrimSpace(n) != "" {
+			return n
+		}
 	case int, int64, uint64:
 		return fmt.Sprint(n)
 	case float64:
 		return strconv.FormatFloat(n, 'E', -1, 64)
 	}
 	return ""
+}
+
+func policyAdapter(p *yamlx.Map) bool {
+	switch field(p, "type") {
+	case "direct", "reject", "rematch", "dns":
+		return true
+	}
+	return false
 }
 
 func subscriptionNodes(nodes []any) (hasExit, valid bool) {
@@ -139,9 +256,10 @@ func subscriptionNodes(nodes []any) (hasExit, valid bool) {
 			return false, false
 		}
 		// Mirror mihomo's adapter types without constructing live adapters.
-		switch field(p, "type") {
-		case "direct", "reject", "rematch", "dns":
+		if policyAdapter(p) {
 			continue
+		}
+		switch field(p, "type") {
 		case "tailscale", "zerotier", "easytier":
 			hasExit = true
 			continue
@@ -177,26 +295,31 @@ func validEndpoint(p *yamlx.Map) bool {
 	if p.Has("port") && (!ok || port < 0 || port > 65535) {
 		return false
 	}
-	if field(p, "type") == "hysteria2" && p.Has("ports") {
+	if (field(p, "type") == "hysteria2" || field(p, "type") == "hysteria") && p.Has("ports") {
 		ports := p.Value("ports")
 		switch ports.(type) {
 		case string, int, int64, uint64:
 		default:
 			return false
 		}
-		ranges, err := utils.NewUnsignedRanges[uint16](fmt.Sprint(ports))
+		var ranges utils.IntRanges[uint16]
+		var err error
+		if field(p, "type") == "hysteria" {
+			// v1's comma-separated hopping list has no v2 range count limit.
+			ranges, err = utils.NewUnsignedRangesFromList[uint16](strings.Split(fmt.Sprint(ports), ","))
+		} else {
+			ranges, err = utils.NewUnsignedRanges[uint16](fmt.Sprint(ports))
+		}
 		if err != nil || len(ranges) == 0 {
 			return err == nil && port > 0
 		}
 		return !ranges.Check(0)
 	}
-	if !p.Has("port") {
-		switch field(p, "type") {
-		case "hysteria":
-			return field(p, "ports") != ""
-		case "mieru":
-			return field(p, "port-range") != ""
-		}
+	if field(p, "type") == "mieru" && field(p, "port-range") != "" {
+		lo, hi, _ := strings.Cut(field(p, "port-range"), "-")
+		a, errA := strconv.ParseUint(lo, 10, 16)
+		b, errB := strconv.ParseUint(hi, 10, 16)
+		return port == 0 && errA == nil && errB == nil && a > 0 && a <= b
 	}
 	return port > 0
 }

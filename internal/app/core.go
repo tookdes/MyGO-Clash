@@ -557,11 +557,16 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load()}
 	if retry != nil {
 		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
+		pending.conflicts = retry.conflicts
 	}
 	st := a.settings.Get()
-	switching, committed, sent := false, false, false
+	var failed *profiles.Runtime
+	switching, committed, sent, handled := false, false, false, false
 	defer func() {
-		if result == nil || c == nil || a.core.Control() != c {
+		if result != nil && failed != nil && failed.ProfileUID != "" {
+			result = &profileApplyError{err: result, ctx: failed.RollbackContext(ctx), uid: failed.ProfileUID, hash: failed.ContentHash}
+		}
+		if handled || result == nil || c == nil || a.core.Control() != c {
 			return
 		}
 		// A parse failure on reload leaves the previous configuration alive.
@@ -587,6 +592,7 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 		}
 		a.updateState(func(s *AppState) { s.ConfigError = result.Error() })
 		if sent && transientApplyError(result) {
+			a.prepareApplyRetry(pending, result, st.Clash.MixedPort)
 			a.scheduleApplyRecovery(pending)
 		}
 	}()
@@ -614,6 +620,9 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 	}
 	rt, err := a.profiles.Generate(ctx, in)
 	if err != nil {
+		if errors.Is(err, profiles.ErrInvalidYAML) {
+			failed = rt
+		}
 		if errors.Is(err, enhance.ErrMeshConflict) {
 			err = fmt.Errorf("%s: %w", locales.EtConflict(), err)
 		}
@@ -632,7 +641,7 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 		return err
 	}
 	et, _ := a.effectiveEasyTier(st)
-	mesh, err := a.et.coreConfig(et)
+	mesh, err := a.et.coreConfig(et, routes)
 	if err != nil {
 		return err
 	}
@@ -657,20 +666,33 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 	sent = true
 	res, err := a.sendApply(ctx, req, pending)
 	if err != nil {
+		var api *coreapi.APIError
+		if errors.As(err, &api) && api.Status == 400 {
+			failed = rt
+		}
 		return err
 	}
 	committed = true
+	if err := a.profiles.ConfirmApplied(rt); err != nil {
+		// The core accepted it. Never tear down that session on a disk
+		// failure, but keep publication to other devices blocked.
+		a.notify(Notice{Level: "warning", Message: tr(a, "applyFailed"), Detail: err.Error(), Page: "profiles"})
+	}
 	pending.id = ""
+	a.setMixedCommit(res, st.Clash.MixedPort)
 	// A confirmed mixed listener is usable independently of TUN. Never
 	// pretend takeover succeeded, but don't revoke the whole proxy API or
 	// silently enable system proxy as a substitute for a missing utun.
 	listenerErr := verifyListeners(ctx, c, res, st.Clash.MixedPort, in.Base.Tun.Enable)
+	var mixedErr error
 	if listenerErr != nil && !errors.Is(listenerErr, errTunUnavailable) {
-		return listenerErr
-	}
-	a.mixedID = ""
-	if res.MixedChecked {
-		a.mixedID = res.ID
+		if a.mixedPort == 0 || res.MixedError == "" || res.TunEnabled == nil || (*res.TunEnabled && !in.Base.Tun.Enable) {
+			return listenerErr
+		}
+		mixedErr, listenerErr = listenerErr, nil
+		if in.Base.Tun.Enable && (!*res.TunEnabled || res.TunState == nil) {
+			listenerErr = errTunProbe
+		}
 	}
 	a.tunOwner, a.tunState = c, nil
 	if in.Base.Tun.Enable && listenerErr == nil && res.TunState != nil {
@@ -698,11 +720,24 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 	s.ConfigError, s.AppliedAt = errString(listenerErr), now
 	s.ProfileUID, s.ProfileName = rt.ProfileUID, rt.ProfileName
 	s.MixedPort, s.Tun = st.Clash.MixedPort, in.Base.Tun.Enable && listenerErr == nil
+	if mixedErr != nil {
+		s.MixedPort, s.ConfigError = 0, mixedErr.Error()
+	}
 	s.Mode = res.Mode
 	if !validMode(s.Mode) {
 		s.Mode = st.Clash.Mode // older cores acknowledged the full configuration only
 	}
 	a.mu.Unlock()
+	if mixedErr != nil {
+		a.markMixedOffline(c, mixedErr)
+		if !a.snapshot().Tun {
+			// The new core can repair only the listener. Replaying the full
+			// configuration would suspend providers and shed existing traffic.
+			handled = true
+			return mixedErr
+		}
+		a.notify(Notice{Level: "warning", Message: mixedErr.Error(), Page: "settings/network"})
+	}
 	if !a.core.Configured(c, nil) {
 		return context.Canceled
 	}
@@ -753,6 +788,7 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 // configuration to this same ready session, without restarting the process.
 // Bound retries so a permanent route conflict cannot cause endless reloads.
 func (a *App) retryTunListener(c *coreapi.Client, attempt int) {
+	epoch := a.tunEpoch.Load()
 	session, owner := a.core.Checks()
 	if session == nil || owner != c || attempt >= 4 {
 		return
@@ -767,7 +803,7 @@ func (a *App) retryTunListener(c *coreapi.Client, attempt int) {
 		}
 		a.startMu.Lock()
 		defer a.startMu.Unlock()
-		if session.Err() != nil || a.stopping() {
+		if session.Err() != nil || !a.sameTun(c, epoch) {
 			return
 		}
 		if a.retryLiveTunLocked(c, session, attempt+1) {
@@ -851,7 +887,8 @@ func (a *App) queueApply(routesOnly bool) {
 		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
 		defer cancel()
 		if err := a.applyTo(ctx, nil, only); err != nil && !errors.Is(err, context.Canceled) {
-			if !only && a.rollbackAfter(ctx, err) {
+			var rejected *profileApplyError
+			if !only && errors.As(err, &rejected) && a.rollbackFailedProfile(rejected.ctx, rejected.err, rejected.uid, rejected.hash) {
 				return
 			}
 			a.notifyErr("profiles", tr(a, "applyFailed"), err)

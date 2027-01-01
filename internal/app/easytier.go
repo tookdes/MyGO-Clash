@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/netip"
 	"reflect"
@@ -25,9 +26,11 @@ type easyTierManager struct {
 	save           sync.Mutex
 	mu             sync.RWMutex
 	profile, iface string
+	network        [32]byte // invalidates records even if an edited profile keeps its ID
 	snapshot       coreapi.EasyTierStatus
 	dns            peerDNSCache
 	owner          *coreapi.Client // external observations belong to one core
+	dnsRevision    uint64          // guarded by a.applyMu
 }
 
 func etSecret(id string, web bool) string {
@@ -93,8 +96,27 @@ func (a *App) moveEasyTierToService(st config.Settings) bool {
 	return err == nil && info.NeedsTUN()
 }
 
-func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig, error) {
+func (m *easyTierManager) dnsSnapshot(routes appliedRoutes) (*coreapi.EasyTierDNS, error) {
+	if routes.easyTier == nil || !routes.easyTier.MagicDNS {
+		return nil, nil
+	}
+	hosts, err := enhance.MeshDNSHosts(routes.tailnet, *routes.easyTier)
+	if err != nil {
+		return nil, err
+	}
+	m.dnsRevision++
+	return &coreapi.EasyTierDNS{Name: enhance.MeshDNSName, Revision: m.dnsRevision, Hosts: hosts}, nil
+}
+
+func (m *easyTierManager) coreConfig(e config.EasyTier, routes appliedRoutes) (*coreapi.EasyTierConfig, error) {
+	dns, err := m.dnsSnapshot(routes)
+	if err != nil {
+		return nil, err
+	}
 	if e.Mode != "external" {
+		if dns != nil {
+			return &coreapi.EasyTierConfig{DNS: dns}, nil
+		}
 		return nil, nil
 	}
 	p := e.ActiveProfile()
@@ -107,7 +129,7 @@ func (m *easyTierManager) coreConfig(e config.EasyTier) (*coreapi.EasyTierConfig
 	// The official config.toml goes through verbatim; the external core
 	// runs it and creates its own TUN.
 	return &coreapi.EasyTierConfig{
-		Enabled: true, External: true, ID: p.ID,
+		Enabled: true, External: true, ID: p.ID, DNS: dns,
 		ConfigTOML: p.ConfigTOML, RPCPortal: p.RPCPortal,
 	}, nil
 }
@@ -118,7 +140,15 @@ func meshInput(e config.EasyTier, st coreapi.EasyTierStatus) *enhance.EasyTier {
 	return meshWithDNS(e, st, nil, nil)
 }
 
-func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache, refresh context.Context) *enhance.EasyTier {
+// Keep explicit endpoint and native routes outside these budgets. Limit
+// sparse advertisements as well as contiguous ones, and count peer /32s
+// against the same rule budget as advertised subnets.
+const (
+	maxLearnedRoutes = 1024
+	maxAdvertisedIPs = 1 << 16
+)
+
+func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache, refresh context.Context, privateZones ...string) *enhance.EasyTier {
 	if e.Mode != "system" && e.Mode != "external" {
 		return nil
 	}
@@ -134,18 +164,7 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 		if err != nil {
 			return nil
 		}
-		// Bootstrap queries bypass mihomo and go to public resolvers. Never
-		// send either mesh's private names through that path.
-		if dns != nil && refresh != nil {
-			_, hosts := (*peerDNSCache)(nil).endpoints(info, nil)
-			hosts = slices.DeleteFunc(hosts, func(h string) bool {
-				return h == out.Zone || strings.HasSuffix(h, "."+out.Zone) || h == "ts.net" || strings.HasSuffix(h, ".ts.net")
-			})
-			if len(hosts) > 0 {
-				dns.refresh(refresh, hosts)
-			}
-		}
-		out.Routes, out.PeerHosts = dns.endpoints(info, nil)
+		out.Routes, out.PeerHosts = dns.endpoints(info, refresh, privateZones...)
 		if info.Flags.NoTUN {
 			// No OS route to the virtual network exists in this mode.
 			if len(out.Routes) == 0 && len(out.PeerHosts) == 0 {
@@ -162,7 +181,7 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 	if st.Source != e.Mode || st.BackendState != "Running" {
 		slices.Sort(out.Routes)
 		out.Routes = slices.Compact(out.Routes)
-		if e.Mode == "external" && (len(out.Routes) > 0 || len(out.PeerHosts) > 0) {
+		if out.MagicDNS || e.Mode == "external" && (len(out.Routes) > 0 || len(out.PeerHosts) > 0) {
 			return out
 		}
 		return nil
@@ -180,19 +199,34 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 	// Check the union as well: a peer can split a forbidden /15 into
 	// two /16 advertisements. Preserve original OS prefix lengths for
 	// protectMeshRoutes, and keep configured endpoints outside this set.
-	var learned netipx.IPSetBuilder
+	seen := make(map[netip.Prefix]bool)
 	var prefixes []netip.Prefix
 	for _, raw := range st.Routes {
-		if p, valid := easynet.MeshRoute(raw); valid && p.Bits() < 32 && !(native.Contains(p.Addr()) && p.Bits() >= native.Bits()) {
-			learned.AddPrefix(p)
+		if p, valid := easynet.MeshRoute(raw); valid && !seen[p] && p.Bits() < 32 && !(native.Contains(p.Addr()) && p.Bits() >= native.Bits()) {
+			if len(prefixes) == maxLearnedRoutes {
+				// Never accept an arbitrary partial union that could bypass
+				// the split-prefix check. Peer reachability remains separate.
+				prefixes = nil
+				break
+			}
+			seen[p] = true
 			prefixes = append(prefixes, p)
 		}
 	}
-	var accepted netipx.IPSetBuilder
+	var learned, accepted netipx.IPSetBuilder
+	for _, p := range prefixes {
+		learned.AddPrefix(p)
+	}
 	if union, err := learned.IPSet(); err == nil {
-		for _, p := range union.Prefixes() {
-			if _, valid := easynet.MeshRoute(p.String()); valid {
+		budget := maxAdvertisedIPs
+		parts := union.Prefixes()
+		// Prefer smaller networks, independent of CLI row order.
+		slices.SortStableFunc(parts, func(a, b netip.Prefix) int { return b.Bits() - a.Bits() })
+		for _, p := range parts {
+			size := 1 << (32 - p.Bits())
+			if size <= budget && p.Bits() >= 16 {
 				accepted.AddPrefix(p)
+				budget -= size
 			}
 		}
 	}
@@ -200,9 +234,11 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 	if err != nil {
 		return nil
 	}
+	remaining := maxLearnedRoutes
 	for _, p := range prefixes {
 		if covered.ContainsPrefix(p) {
 			out.Routes = append(out.Routes, p.String())
+			remaining--
 		}
 	}
 	// Use the same live RPC sample for DNS and routes. Duplicate names are
@@ -210,12 +246,16 @@ func meshWithDNS(e config.EasyTier, st coreapi.EasyTierStatus, dns *peerDNSCache
 	if out.MagicDNS {
 		out.MagicHosts = meshHostRecords(st, out.Zone)
 	}
+	var peers []string
 	for _, p := range st.Peers {
 		ip, err := netip.ParseAddr(p.IPv4)
 		if err == nil && easynet.IsOverlayIPv4(ip) && !native.Contains(ip) && !covered.Contains(ip) {
-			out.Routes = append(out.Routes, ip.String()+"/32")
+			peers = append(peers, ip.String()+"/32")
 		}
 	}
+	slices.Sort(peers)
+	peers = slices.Compact(peers)
+	out.Routes = append(out.Routes, peers[:min(remaining, len(peers))]...)
 	slices.Sort(out.Routes)
 	out.Routes = slices.Compact(out.Routes)
 	return out
@@ -255,20 +295,70 @@ func (m *easyTierManager) cachedRoutes(e config.EasyTier) *enhance.EasyTier {
 	return m.routesWithDNS(e, nil)
 }
 
+func meshNetwork(e config.EasyTier) [32]byte {
+	if e.Mode != "external" {
+		return [32]byte{}
+	}
+	p := e.ActiveProfile()
+	return sha256.Sum256([]byte(p.ConfigTOML + "\x00" + p.RPCPortal))
+}
+
 func (m *easyTierManager) routesWithDNS(e config.EasyTier, refresh context.Context) *enhance.EasyTier {
 	if m == nil {
 		return nil
 	}
 	m.mu.RLock()
 	st, owner := m.snapshot, m.owner
-	if m.profile != e.Active || m.iface != e.Interface {
+	if m.profile != e.Active || m.iface != e.Interface || owner != nil && m.network != meshNetwork(e) {
 		st = coreapi.EasyTierStatus{}
 	}
 	m.mu.RUnlock()
 	if e.Mode == "external" && owner != nil && owner != m.a.core.Control() {
 		st = coreapi.EasyTierStatus{}
 	}
-	return meshWithDNS(e, st, &m.dns, refresh)
+	var privateZones []string
+	if m.a != nil && m.a.ts != nil {
+		privateZones = suffixesOf(m.a.ts.current())
+	}
+	return meshWithDNS(e, st, &m.dns, refresh, privateZones...)
+}
+
+// sameMeshRoutes ignores name-only changes inside existing prefixes. New
+// /32s, subnet changes and endpoint changes still take the full route path.
+func sameMeshRoutes(a, b *enhance.EasyTier) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	left, right := *a, *b
+	left.MagicHosts, right.MagicHosts = nil, nil
+	return reflect.DeepEqual(left, right)
+}
+
+// Update only an already committed route set. Failed IPC is retried on the
+// next poll, not via an expensive full apply. A revision protects against
+// delayed requests reaching the host after an intervening commit.
+func (m *easyTierManager) publishDNS(ctx context.Context, owner *coreapi.Client, e config.EasyTier, after *enhance.EasyTier) bool {
+	m.a.applyMu.Lock()
+	defer m.a.applyMu.Unlock()
+	if ctx.Err() != nil || owner != m.a.core.Control() || !reflect.DeepEqual(e, m.a.settings.Get().EasyTier) {
+		return false
+	}
+	routes := m.a.lastRoutes
+	if !sameMeshRoutes(routes.easyTier, after) {
+		return false
+	}
+	routes.easyTier = after
+	dns, err := m.dnsSnapshot(routes)
+	if err != nil || dns == nil {
+		return false
+	}
+	job, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := owner.UpdateEasyTierDNS(job, dns); err != nil {
+		return false
+	}
+	m.a.lastRoutes.easyTier = after
+	return true
 }
 
 // Only watch after the host has applied the initial configuration. On
@@ -280,6 +370,7 @@ func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 	// a concurrent runtime preview may already have refreshed the cache.
 	m.a.applyMu.Lock()
 	previous := m.a.lastRoutes.easyTier
+	var retryDNS bool
 	m.a.applyMu.Unlock()
 	for ctx.Err() == nil {
 		settings := m.a.settings.Get()
@@ -314,13 +405,21 @@ func (m *easyTierManager) watch(ctx context.Context, owner *coreapi.Client) {
 				return
 			}
 			m.profile, m.iface, m.snapshot, m.owner = e.Active, e.Interface, st, owner
+			m.network = meshNetwork(e)
 			m.mu.Unlock()
 		}
 		// DNS recovery is independent of transient status RPC failures.
 		after := m.routesWithDNS(e, ctx)
-		if ctx.Err() == nil && reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) && !reflect.DeepEqual(previous, after) {
+		if ctx.Err() == nil && reflect.DeepEqual(settings.EasyTier, m.a.settings.Get().EasyTier) && (retryDNS || !reflect.DeepEqual(previous, after)) {
+			if !sameMeshRoutes(previous, after) {
+				m.a.scheduleRoutes()
+				retryDNS = false
+			} else {
+				// A lost response can mean the host did commit. Republish the
+				// next sample even if the records returned to their old values.
+				retryDNS = !m.publishDNS(ctx, owner, e, after)
+			}
 			previous = after
-			m.a.scheduleRoutes()
 		}
 		select {
 		case <-ctx.Done():

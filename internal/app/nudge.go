@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,7 +133,7 @@ func (n *nudger) address() string {
 	}
 	ip := ""
 	for _, a := range s.Self.TailscaleIPs {
-		if p, err := net.ResolveIPAddr("ip", a); err == nil && p.IP.To4() != nil {
+		if p, err := netip.ParseAddr(a); err == nil && p.Is4() && p.IsGlobalUnicast() {
 			ip = a
 			break
 		}
@@ -236,6 +237,24 @@ func (n *nudger) kick() {
 	})
 }
 
+// A manifest (especially a plaintext one) is not an address book we can
+// dial blindly. Only send to literal peer IPs in the current local view.
+func nudgePeers(st coreapi.TailscaleStatus) map[string]bool {
+	peers := make(map[string]bool)
+	if st.BackendState != "Running" {
+		return peers
+	}
+	for _, p := range st.Peers {
+		for _, ip := range p.TailscaleIPs {
+			addr, err := netip.ParseAddr(ip)
+			if err == nil && addr.Is4() && addr.IsGlobalUnicast() {
+				peers[netip.AddrPortFrom(addr, nudgePort).String()] = true
+			}
+		}
+	}
+	return peers
+}
+
 // tell lets the other devices of the vault that listen know that this one
 // changed it.
 func (n *nudger) tell(eng *cloudsync.Engine) {
@@ -246,16 +265,37 @@ func (n *nudger) tell(eng *cloudsync.Engine) {
 	me := eng.State.DeviceID
 	at := time.Now().Unix()
 	body, _ := json.Marshal(nudgeMsg{From: me, KeyID: eng.Keys.ID, At: at, MAC: nudgeMAC(eng.Keys, me, at)})
-	embedded := n.a.settings.Get().Tailscale.Mode == "embedded"
+	keys, err := n.a.syncer.keys()
+	if err != nil || keys.ID != eng.Keys.ID {
+		return
+	}
+	mode := n.a.settings.Get().Tailscale.Mode
+	state := n.a.ts.current()
+	if state.Source != mode || (mode != "embedded" && mode != "system") {
+		return
+	}
+	peers := nudgePeers(state)
+	embedded := mode == "embedded"
 	var wg sync.WaitGroup
+	limit := make(chan struct{}, 8)
+	batch, stop := context.WithTimeout(n.a.ctx, 12*time.Second)
+	defer stop()
+	defer wg.Wait()
 	for id, d := range m.Devices {
-		if id == me || d.Tailnet == "" {
+		if id == me || !peers[d.Tailnet] {
 			continue
+		}
+		delete(peers, d.Tailnet)
+		select {
+		case limit <- struct{}{}:
+		case <-batch.Done():
+			return
 		}
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(n.a.ctx, 8*time.Second)
+			defer func() { <-limit }()
+			ctx, cancel := context.WithTimeout(batch, 8*time.Second)
 			defer cancel()
 			var err error
 			if embedded {
@@ -272,7 +312,6 @@ func (n *nudger) tell(eng *cloudsync.Engine) {
 			}
 		}(d.Tailnet)
 	}
-	wg.Wait()
 }
 
 func postDirect(ctx context.Context, addr string, body []byte) error {
@@ -281,7 +320,8 @@ func postDirect(ctx context.Context, addr string, body []byte) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
+	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

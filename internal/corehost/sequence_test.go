@@ -21,7 +21,17 @@ type sequenceProvider struct {
 	P.ProxyProvider
 	version uint32
 	members []C.Proxy
+	file    bool
+	name    string
 }
+
+func (p *sequenceProvider) VehicleType() P.VehicleType {
+	if p.file {
+		return P.File
+	}
+	return P.Compatible
+}
+func (p *sequenceProvider) Name() string { return p.name }
 
 func (p *sequenceProvider) Version() uint32    { return p.version }
 func (p *sequenceProvider) Proxies() []C.Proxy { return p.members }
@@ -29,17 +39,17 @@ func (p *sequenceProvider) Touch()             {}
 
 type sequenceFake struct {
 	C.Proxy
-	name, addr        string
-	kind              C.AdapterType
-	down              bool
-	checks, tcp, udp  int
-	started, canceled chan struct{}
+	name, addr, provider string
+	kind                 C.AdapterType
+	down                 bool
+	checks, tcp, udp     int
+	started, canceled    chan struct{}
 }
 
 func (p *sequenceFake) Name() string           { return p.name }
 func (p *sequenceFake) Type() C.AdapterType    { return p.kind }
 func (p *sequenceFake) Addr() string           { return p.addr }
-func (p *sequenceFake) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{} }
+func (p *sequenceFake) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{ProviderName: p.provider} }
 func (p *sequenceFake) SupportUDP() bool       { return true }
 func (p *sequenceFake) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
 	p.checks++
@@ -67,8 +77,13 @@ func (p *sequenceFake) ListenPacketContext(context.Context, *C.Metadata) (C.Pack
 
 func sequenceFixture(t *testing.T, provider *sequenceProvider, order ...string) (*sequenceManager, *sequenceGroup) {
 	t.Helper()
-	s, err := outboundgroup.NewSelector(outboundgroup.GroupCommonOption{Name: "group"},
-		outboundgroup.SelectorOption{}, &sequenceFake{name: "DIRECT"}, []P.ProxyProvider{provider})
+	return sequenceFixtureWithOptions(t, outboundgroup.GroupCommonOption{Name: "group"}, []P.ProxyProvider{provider}, order...)
+}
+
+func sequenceFixtureWithOptions(t *testing.T, opts outboundgroup.GroupCommonOption, providers []P.ProxyProvider, order ...string) (*sequenceManager, *sequenceGroup) {
+	t.Helper()
+	s, err := outboundgroup.NewSelector(opts,
+		outboundgroup.SelectorOption{}, &sequenceFake{name: "DIRECT"}, providers)
 	if err != nil {
 		t.Fatal(err)
 	}

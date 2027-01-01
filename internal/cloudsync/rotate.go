@@ -37,6 +37,9 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	if !rm.exists {
 		return nil, errors.New("the vault has no manifest yet: sync first")
 	}
+	if err := e.checkRevision(rm); err != nil {
+		return nil, err
+	}
 	if rm.m.KeyID != e.Keys.ID {
 		return nil, errors.New("sync first: the vault's key changed")
 	}
@@ -47,6 +50,12 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	var original vaultRecord
 	if err := json.Unmarshal(oldVault, &original); err != nil {
 		return nil, err
+	}
+	if original.Pending != nil {
+		if _, err := ReadVault(ctx, e.Client, e.Dir); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("previous rotation recovered: sync before rotating again")
 	}
 	meta := original.VaultMeta
 	if meta.KeyID != e.Keys.ID {
@@ -77,7 +86,7 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 			if err != nil {
 				return nil, err
 			}
-			if _, err := e.Client.Put(ctx, e.p("objects", h2+".bin"), sealed, webdav.Condition{IfNoneMatch: true}); err != nil && !errors.Is(err, webdav.ErrPrecondition) {
+			if _, err := e.Client.Put(ctx, e.p("objects", h2+".bin"), sealed, webdav.Condition{IfNoneMatch: true}); err != nil {
 				return nil, err
 			}
 			renamed[en.Hash] = h2
@@ -123,6 +132,8 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 		if !b.Deleted {
 			if h2, ok := renamed[b.Hash]; ok {
 				b.Hash = h2
+			} else if data := e.State.BaseData[p]; data != nil && e.Keys.Hash(data) == b.Hash {
+				b.Hash = keys2.Hash(data)
 			} else {
 				b.Hash = "changed"
 			}
@@ -137,11 +148,12 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 	}
 	e.Keys, e.State.Base, e.State.KeyID = keys2, base, keys2.ID
 	e.cur = next
+	mirrorErr := e.applyRemovedUsage(ctx, next, nil, nil)
 
-	// The backups, last.
+	// A local mirror failure must not skip re-encrypting backups.
 	list, err := (&Engine{Client: e.Client, Dir: e.Dir, Keys: old}).ListBackups(ctx)
 	if err != nil {
-		return keys2, fmt.Errorf("the key was replaced, but the backups could not be listed: %w", err)
+		return keys2, errors.Join(mirrorErr, fmt.Errorf("the key was replaced, but the backups could not be listed: %w", err))
 	}
 	var errs []error
 	for _, b := range list {
@@ -170,9 +182,9 @@ func (e *Engine) Rotate(ctx context.Context, passphrase string, remove []string,
 		}
 	}
 	if len(errs) > 0 {
-		return keys2, fmt.Errorf("the key was replaced, but %d backups could not be encrypted again: %w", len(errs), errors.Join(errs...))
+		return keys2, errors.Join(mirrorErr, fmt.Errorf("the key was replaced, but %d backups could not be encrypted again: %w", len(errs), errors.Join(errs...)))
 	}
-	return keys2, nil
+	return keys2, mirrorErr
 }
 
 // writeRotated writes the manifest sealed under the new keys if the server
@@ -182,11 +194,12 @@ func (e *Engine) writeRotated(ctx context.Context, rm remoteManifest, next Manif
 	if err != nil {
 		return err
 	}
-	unlock, err := e.lock(ctx)
+	l, err := e.lock(ctx)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer l.release()
+	ctx = l.ctx
 	cur, err := e.fetchManifest(ctx)
 	if err != nil {
 		return err
@@ -194,8 +207,9 @@ func (e *Engine) writeRotated(ctx context.Context, rm remoteManifest, next Manif
 	if !cur.exists || cur.digest != rm.digest {
 		return webdav.ErrPrecondition
 	}
-	stage, _ := json.MarshalIndent(vaultRecord{meta, &rotation{meta2, sha256.Sum256(sealed)}}, "", "  ")
-	if err := e.replaceVault(ctx, oldVault, stage); err != nil {
+	digest := sha256.Sum256(sealed)
+	stage, _ := json.MarshalIndent(vaultRecord{meta, &rotation{Next: meta2, Manifest: digest, Previous: rm.digest}}, "", "  ")
+	if err := e.replaceVault(l, oldVault, stage); err != nil {
 		return err
 	}
 	if webdav.StrongETag(cur.etag) == "" {
@@ -209,6 +223,9 @@ func (e *Engine) writeRotated(ctx context.Context, rm remoteManifest, next Manif
 			return webdav.ErrPrecondition
 		}
 	}
+	if err := l.check(); err != nil {
+		return err
+	}
 	_, putErr := e.Client.Put(ctx, e.p(manifestFile), sealed, webdav.Condition{IfMatch: webdav.StrongETag(cur.etag)})
 	body, _, err := e.Client.Get(ctx, e.p(manifestFile))
 	if err != nil && ctx.Err() == nil && e.Client.RetryAt().IsZero() {
@@ -221,7 +238,11 @@ func (e *Engine) writeRotated(ctx context.Context, rm remoteManifest, next Manif
 		return errors.Join(putErr, webdav.ErrPrecondition)
 	}
 	out, _ := json.MarshalIndent(meta2, "", "  ")
-	return e.replaceVault(ctx, stage, out)
+	if err := e.replaceVault(l, stage, out); err != nil {
+		return err
+	}
+	e.remember(next.Seq, digest)
+	return nil
 }
 
 // Rejoin opens the vault with its passphrase after another device replaced
@@ -230,6 +251,9 @@ func (e *Engine) Rejoin(ctx context.Context, passphrase string) (*Keys, error) {
 	meta, err := ReadVault(ctx, e.Client, e.Dir)
 	if err != nil {
 		return nil, err
+	}
+	if meta.Plain() != e.Keys.Plain() {
+		return nil, errors.New("vault encryption mode changed")
 	}
 	keys, err := meta.Open(passphrase)
 	if err != nil {
@@ -242,5 +266,5 @@ func (e *Engine) Rejoin(ctx context.Context, passphrase string) (*Keys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return keys, e.adopt(keys, local)
+	return keys, e.adoptVerified(ctx, keys, local)
 }

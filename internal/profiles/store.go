@@ -3,6 +3,7 @@ package profiles
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,9 @@ type Index struct {
 type diskIndex struct {
 	Index
 	Retries map[string]retryState `json:"retries,omitempty"`
+	// Never export an active subscription refresh before the running core
+	// has accepted these bytes. This survives an exit during the apply.
+	Unconfirmed map[string][32]byte `json:"unconfirmed,omitempty"`
 }
 
 type retryState struct {
@@ -57,7 +61,30 @@ type Manager struct {
 	// changes. Current profile and selector choices are device-local.
 	OnSyncChange func()
 
-	updating map[string]*updateFlight // guarded by mu
+	// CandidateInputs supplies the same local settings used by Generate,
+	// without switching the active profile or contacting the core.
+	CandidateInputs func(uid string) Inputs
+
+	updating          map[string]*updateFlight // guarded by mu
+	extensionRevision uint64
+	pending           *pendingUpdate // only a changed, unconfirmed current subscription
+}
+
+// Pointer identity distinguishes repeated bodies and same-second updates.
+// Never import rollback authority from sync, backups or previous sessions.
+type pendingUpdate struct {
+	profile Profile
+	hash    [32]byte
+	at      time.Time
+	// The manual undo slot always tracks the immediately preceding edit.
+	// During overlapping refreshes only, automatic recovery has to reach
+	// further back than that slot. Never deserialize this authority.
+	fallback *refreshFallback
+}
+
+type refreshFallback struct {
+	version *Version
+	body    []byte
 }
 
 type updateFlight struct {
@@ -165,7 +192,7 @@ func prevLabel(uid string) string { return "profiles/prev/" + uid }
 // undoes the first.
 func (m *Manager) Rollback(uid string) (Profile, error) {
 	m.mu.Lock()
-	p, changed, err := m.rollbackLocked(uid)
+	p, changed, err := m.rollbackLocked(uid, nil)
 	m.mu.Unlock()
 	if err == nil {
 		m.changed(uid, true)
@@ -178,7 +205,27 @@ func (p Profile) version() *Version {
 	return &Version{Updated: p.Updated, Size: p.Size, Proxies: p.Proxies, Groups: p.Groups, Converted: p.Converted, Skipped: p.Skipped}
 }
 
-func (m *Manager) rollbackLocked(uid string) (Profile, bool, error) {
+// RollbackFailed checks the failed generation and swaps the two versions in
+// one critical section. Manual rollback remains an unconditional swap.
+func (m *Manager) RollbackFailed(ctx context.Context, uid string, hash [32]byte, window time.Duration) (Profile, bool, error) {
+	m.mu.Lock()
+	u := m.pending
+	generation, _ := ctx.Value(rollbackKey{}).(*pendingUpdate)
+	if ctx.Err() != nil || u == nil || generation != u || u.profile.UID != uid ||
+		m.index.Current != uid || u.hash != hash || time.Since(u.at) > window {
+		m.mu.Unlock()
+		return Profile{}, false, nil
+	}
+	p, changed, err := m.rollbackLocked(uid, u)
+	m.mu.Unlock()
+	if err == nil && changed {
+		m.changed(uid, true)
+		m.syncChanged(nil, true)
+	}
+	return p, err == nil && changed, err
+}
+
+func (m *Manager) rollbackLocked(uid string, expected *pendingUpdate) (Profile, bool, error) {
 	i := m.find(uid)
 	if i < 0 {
 		return Profile{}, false, ErrNotFound
@@ -187,19 +234,28 @@ func (m *Manager) rollbackLocked(uid string) (Profile, bool, error) {
 	if p.Prev == nil {
 		return Profile{}, false, errors.New("the profile has no previous version")
 	}
-	prev, err := m.sealer.ReadFile(m.prevPath(uid), prevLabel(uid))
-	if err != nil {
-		return Profile{}, false, fmt.Errorf("read the previous version: %w", err)
+	var prev []byte
+	if expected != nil && expected.fallback != nil {
+		prev, p.Prev = expected.fallback.body, expected.fallback.version
+	} else {
+		var err error
+		prev, err = m.sealer.ReadFile(m.prevPath(uid), prevLabel(uid))
+		if err != nil {
+			return Profile{}, false, fmt.Errorf("read the previous version: %w", err)
+		}
 	}
 	cur, err := m.readContent(uid)
 	if err != nil {
 		return Profile{}, false, err
 	}
+	if expected != nil && (p.Type != TypeRemote || sha256.Sum256(cur) != expected.hash || bytes.Equal(cur, prev)) {
+		return Profile{}, false, nil
+	}
 	next := m.draft()
 	it := &next.Items[i]
 	old := it.version()
-	it.Updated, it.Size, it.Proxies, it.Groups = it.Prev.Updated, it.Prev.Size, it.Prev.Proxies, it.Prev.Groups
-	it.Converted, it.Skipped = it.Prev.Converted, it.Prev.Skipped
+	it.Updated, it.Size, it.Proxies, it.Groups = p.Prev.Updated, p.Prev.Size, p.Prev.Proxies, p.Prev.Groups
+	it.Converted, it.Skipped = p.Prev.Converted, p.Prev.Skipped
 	it.Prev = old
 	it.LastError = ""
 	delete(next.Retries, uid)
@@ -337,6 +393,7 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 	}
 	p := Profile{UID: newUID(np.Type), Type: np.Type, Name: strings.TrimSpace(np.Name), Desc: np.Desc, Option: np.Option}
 	var content []byte
+	var revision uint64
 	switch np.Type {
 	case TypeRemote:
 		f, err := m.fetchSubscription(ctx, np.URL, np.Option)
@@ -349,6 +406,10 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 			p.Name = f.Name
 		}
 		content = f.Content
+		revision, err = m.validateCandidate(ctx, p, f.cfg)
+		if err != nil {
+			return Profile{}, err
+		}
 	case TypeLocal:
 		content = []byte(np.Content)
 		if strings.TrimSpace(np.Content) == "" {
@@ -381,12 +442,23 @@ func (m *Manager) Create(ctx context.Context, np NewProfile) (Profile, error) {
 			m.mu.Unlock()
 			return winner, nil
 		}
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return Profile{}, err
+		}
+		if revision != m.extensionRevision {
+			m.mu.Unlock()
+			return Profile{}, errExtensionsChanged
+		}
 	}
 	next := m.draft()
 	next.Items = append(next.Items, p)
 	first := next.Current == ""
 	if first {
 		next.Current = p.UID
+		if p.Type == TypeRemote {
+			next.hold(p.UID, content)
+		}
 	}
 	err := m.commitLocked(next, itemWrite{uid: p.UID, data: content})
 	m.mu.Unlock()
@@ -473,8 +545,9 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		opt.WithProxy = *withProxy
 	}
 	f, err := m.fetchSubscription(ctx, p.URL, opt)
+	var revision uint64
 	if err == nil {
-		err = f.refreshErr
+		revision, err = m.validateCandidate(ctx, p, f.cfg)
 	}
 	if err != nil {
 		if ctx.Err() == nil && !errors.Is(err, ErrProxyUnavailable) {
@@ -489,6 +562,10 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
 		return Profile{}, err
+	}
+	if revision != m.extensionRevision {
+		m.mu.Unlock()
+		return Profile{}, errExtensionsChanged
 	}
 	if i < 0 || flight.stale {
 		m.mu.Unlock()
@@ -505,6 +582,17 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 		return Profile{}, errors.New("cannot read the current profile for rollback")
 	}
 	bodyChanged := readErr != nil || !bytes.Equal(old, f.Content)
+	var fallback *refreshFallback
+	if bodyChanged && next.Current == uid {
+		if _, held := next.Unconfirmed[uid]; !held && readErr == nil {
+			// The automatic recovery point must outlive a subsequent edit
+			// of the manual undo slot while the first apply is outstanding.
+			fallback = &refreshFallback{version: it.version(), body: old}
+		} else if prior := m.pending; prior != nil && prior.profile.UID == uid && prior.hash == sha256.Sum256(old) {
+			fallback = prior.fallback
+		}
+		next.hold(uid, f.Content)
+	}
 	var writes []itemWrite
 	if readErr == nil && len(old) > 0 && bodyChanged {
 		writes = append(writes, itemWrite{uid: uid, data: old, prev: true})
@@ -515,12 +603,15 @@ func (m *Manager) Update(ctx context.Context, uid string, withProxy *bool) (Prof
 	delete(next.Retries, uid)
 	p = *it
 	err = m.commitLocked(next, writes...)
+	if err == nil && next.Current == uid && bodyChanged && len(old) > 0 && readErr == nil {
+		m.pending = &pendingUpdate{profile: p, hash: sha256.Sum256(f.Content), at: time.Now(), fallback: fallback}
+	}
 	m.mu.Unlock()
 	if err != nil {
 		m.updateFailed(uid, p.URL, err)
 		return Profile{}, err
 	}
-	m.changed(uid, true)
+	m.changed(uid, bodyChanged)
 	m.syncChanged(nil, bodyChanged)
 	return p, err
 }
@@ -695,6 +786,9 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 			it.Proxies, it.Groups = countOf(cfg)
 		}
 	}
+	if it.Type == TypeRemote && next.Current == uid && (readErr != nil || !bytes.Equal(old, content)) {
+		next.hold(uid, content)
+	}
 	err = m.commitLocked(next, itemWrite{uid: uid, data: content})
 	m.mu.Unlock()
 	if err != nil {
@@ -709,6 +803,15 @@ func (m *Manager) SetContent(uid string, content []byte) error {
 // shape, or a script that compiles.
 func Check(kind string, content []byte) error {
 	switch kind {
+	case TypeRemote:
+		cfg, err := parseProfile(content)
+		if err != nil {
+			return err
+		}
+		return validateSource(cfg)
+	case TypeLocal, TypeMerge:
+		_, err := parseProfile(content)
+		return err
 	case TypeScript:
 		return enhance.CheckScript(string(content))
 	case TypeRules, TypeProxies, TypeGroups:
@@ -925,6 +1028,8 @@ func (m *Manager) setCurrent(uid string, schedule bool) error {
 	err := m.saveIndex()
 	if err != nil {
 		m.index.Current = prev
+	} else if prev != uid {
+		m.pending = nil
 	}
 	m.mu.Unlock()
 	if err == nil {
@@ -973,6 +1078,31 @@ type Bundle struct {
 func (m *Manager) Export() (Bundle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.exportLocked()
+}
+
+func (idx *diskIndex) hold(uid string, data []byte) {
+	if idx.Unconfirmed == nil {
+		idx.Unconfirmed = make(map[string][32]byte)
+	}
+	idx.Unconfirmed[uid] = sha256.Sum256(data)
+}
+
+// ExportForSync captures the hold set with the snapshot. Filtering only
+// the local files without excluding their paths would publish deletions.
+func (m *Manager) ExportForSync() (Bundle, []string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, err := m.exportLocked()
+	var held []string
+	for uid := range m.index.Unconfirmed {
+		held = append(held, uid)
+		delete(b.Contents, uid)
+	}
+	return b, held, err
+}
+
+func (m *Manager) exportLocked() (Bundle, error) {
 	idx := Index{Current: m.index.Current, Items: slices.Clone(m.index.Items)}
 	b := Bundle{Index: idx, Contents: map[string][]byte{}}
 	for _, p := range idx.Items {

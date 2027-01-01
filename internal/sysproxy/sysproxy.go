@@ -245,6 +245,9 @@ type Guard struct {
 	// OnRepair receives the previous OS setting after a successful repair.
 	OnRepair func(Proxy)
 	OnFail   func(error)
+	// OnContention fires once per burst of repeated successful repairs.
+	// The guard slows down but keeps watching until explicitly stopped.
+	OnContention func()
 }
 
 // Watch starts guarding want every interval; it replaces a previous watch.
@@ -268,7 +271,7 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 		g.cancel()
 	}
 	g.cancel = cancel
-	onFail, onRepair := g.OnFail, g.OnRepair
+	onFail, onRepair, onContention := g.OnFail, g.OnRepair, g.OnContention
 	g.mu.Unlock()
 	go func() {
 		t := time.NewTimer(interval)
@@ -281,12 +284,20 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 			changes = listen(ctx)
 		}
 		pending := false
-		var notBefore time.Time
+		var lastRepair, notBefore time.Time
+		var cooldown time.Duration
+		repairs := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-changes:
+			case _, open := <-changes:
+				if !open {
+					// Observer shutdown must not create a hot loop or disable
+					// independent polling for the rest of the session.
+					changes = nil
+					continue
+				}
 				// Coalesce a multi-value OS edit without letting a flood of
 				// notifications postpone the check or defeat failure backoff.
 				if !pending && failures == 0 {
@@ -321,14 +332,30 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 			} else {
 				failures, delay = 0, interval
 				if changed {
-					// A competing proxy can respond to our write immediately.
-					notBefore = time.Now().Add(min(time.Second, interval))
+					// Our own notification may see a healthy route between two
+					// takeovers. Only a quiet period ends a contention burst.
+					now := time.Now()
+					if now.Sub(lastRepair) >= 30*time.Second {
+						repairs = 0
+						cooldown = min(time.Second, interval)
+					}
+					lastRepair = now
+					repairs++
+					if repairs >= warnAfter {
+						cooldown = min(2*max(time.Second, cooldown), 15*time.Second)
+						if repairs == warnAfter && onContention != nil {
+							onContention()
+						}
+					}
+					notBefore = now.Add(cooldown)
 					if onRepair != nil {
 						onRepair(previous)
 					}
 				}
 			}
-			t.Reset(delay)
+			// Neither notifications nor short poll intervals can bypass the
+			// cooldown. Stop cancels the timer without waiting for it.
+			t.Reset(max(delay, time.Until(notBefore)))
 		}
 	}()
 }

@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/netutil"
+
 	"github.com/mygo-clash/mygo-clash/internal/agent"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/paths"
@@ -101,8 +103,27 @@ func (cs *controlServer) start(a *App) error {
 	cs.sock, cs.tokenF, cs.token = sock, tokenF, token
 	srv := cs.srv
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		// Limit connections before authorization as well as handlers after it.
+		if err := srv.Serve(netutil.LimitListener(ln, 32)); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("agent control: %v", err)
+			cs.mu.Lock()
+			if cs.srv != srv {
+				cs.mu.Unlock()
+				return
+			}
+			cs.stopLocked()
+			cs.mu.Unlock()
+			// start rechecks consent, lifecycle and socket ownership under mu.
+			for delay := time.Second; ; delay = min(time.Minute, delay*2) {
+				select {
+				case <-a.ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				if cs.start(a) == nil {
+					return
+				}
+			}
 		}
 	}()
 	log.Printf("agent control on %s", sock)
@@ -124,9 +145,18 @@ func (cs *controlServer) stopLocked() {
 	defer cancel()
 	_ = cs.srv.Shutdown(ctx)
 	_ = os.Remove(cs.sock)
-	_ = os.Remove(cs.tokenF)
-	cs.srv = nil
+	if token, err := os.ReadFile(cs.tokenF); err == nil && bytes.Equal(bytes.TrimSpace(token), []byte(cs.token)) {
+		_ = os.Remove(cs.tokenF)
+	}
+	cs.srv, cs.token = nil, ""
 	log.Printf("agent control off")
+}
+
+// Opting into the socket does not authorize changing network state. Even
+// a read-only latency query actively sends traffic to an arbitrary target.
+func allowControlMethod(permissions config.Agent, name string) bool {
+	method, known := agent.MethodByName(name)
+	return known && permissions.Enabled && (permissions.AllowChanges || (method.ReadOnly && method.Name != "proxies.delay"))
 }
 
 func (a *App) serveControl(w http.ResponseWriter, r *http.Request, token string) {
@@ -139,7 +169,7 @@ func (a *App) serveControl(w http.ResponseWriter, r *http.Request, token string)
 		reply(http.StatusForbidden, agent.Response{Error: "agent control is disabled"})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get(agent.TokenHeader)), []byte(token)) != 1 {
+	if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(agent.TokenHeader)), []byte(token)) != 1 {
 		reply(http.StatusUnauthorized, agent.Response{Error: "bad control token"})
 		return
 	}
@@ -170,6 +200,12 @@ func (a *App) serveControl(w http.ResponseWriter, r *http.Request, token string)
 	defer cancel()
 	if err := a.waitReady(ctx); err != nil {
 		reply(http.StatusServiceUnavailable, agent.Response{Error: errNotReady.Error()})
+		return
+	}
+	// Recheck after decoding and startup: a concurrent opt-out must also
+	// apply to requests which were already waiting for a body.
+	if a.settings == nil || !allowControlMethod(a.settings.Get().Agent, req.Method) || ctx.Err() != nil {
+		reply(http.StatusForbidden, agent.Response{Error: "operation not permitted; check local Agent permissions in Advanced settings"})
 		return
 	}
 	args := req.Args

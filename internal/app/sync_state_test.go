@@ -25,7 +25,7 @@ func TestSyncRetainsLocalOnFailedReplacement(t *testing.T) {
 	}
 	p.UID = "bad.uid"
 	p.Updated = 10
-	bad := canonical(itemFile{Meta: p, Content: []byte("new")})
+	bad := canonical(itemFile{Meta: p, Content: syncSubscription("new")})
 	for _, batch := range []map[string][]byte{{itemPrefix + p.UID: bad}, {itemPrefix + "local": nil, itemPrefix + "bad": []byte(`{`)}, {itemPrefix + "local": nil, pathOrder: []byte(`null`)}} {
 		if err := (appSource{a: a}).Apply(t.Context(), batch); err == nil {
 			t.Fatal("accepted broken replacement")
@@ -41,13 +41,14 @@ func TestSyncRetainsLocalOnFailedReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.UID = "winner"
-	if err := (appSource{a: a}).Apply(t.Context(), map[string][]byte{itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: []byte("new")})}); err != nil {
+	content := syncSubscription("new")
+	if err := (appSource{a: a}).Apply(t.Context(), map[string][]byte{itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: content})}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.profiles.Content("local"); err == nil {
 		t.Fatal("successful replacement left duplicate")
 	}
-	if data, err := a.profiles.Content("winner"); err != nil || string(data) != "new" {
+	if data, err := a.profiles.Content("winner"); err != nil || !bytes.Equal(data, content) {
 		t.Fatal(err)
 	}
 }

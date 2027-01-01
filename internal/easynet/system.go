@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os/exec"
 	"slices"
@@ -26,13 +25,7 @@ func SystemStatus(ctx context.Context, iface string) coreapi.EasyTierStatus {
 	if path, err := exec.LookPath("easytier-cli"); err == nil {
 		query := func(command string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, path, "-o", "json", command)
-			hideCLI(cmd)
-			cmd.WaitDelay = time.Second
-			data, err := cmd.Output()
-			if err != nil {
-				return nil, fmt.Errorf("easytier-cli %s: %w", command, err)
-			}
-			return data, nil
+			return queryCLI(cmd, command)
 		}
 		node, err := query("node")
 		if err == nil && json.Unmarshal(node, &local) == nil && local.ip() != "" {
@@ -41,7 +34,11 @@ func SystemStatus(ctx context.Context, iface string) coreapi.EasyTierStatus {
 			if err := errors.Join(peerErr, routeErr, readPeers(&st, peers, routes)); err != nil {
 				st.Error = err.Error()
 			}
+		} else {
+			st.Error = "easytier-cli node unavailable; peer DNS and learned routes unavailable"
 		}
+	} else {
+		st.Error = "easytier-cli not found in PATH; peer DNS and learned routes unavailable"
 	}
 	devices, _ := net.Interfaces()
 	for _, dev := range devices {
@@ -68,7 +65,10 @@ func SystemStatus(ctx context.Context, iface string) coreapi.EasyTierStatus {
 			return st
 		}
 	}
-	st.Error = "no active interface matches EasyTier; check easytier-cli or specify the exact interface name"
+	if st.Error != "" {
+		st.Error += "; "
+	}
+	st.Error += "no active interface matches EasyTier; check easytier-cli or specify the exact interface name"
 	st.Peers, st.Routes = nil, nil
 	return st
 }

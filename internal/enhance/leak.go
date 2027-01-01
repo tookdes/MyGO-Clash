@@ -43,7 +43,11 @@ func AvoidSystemDNS(cfg *yamlx.Map) []LogEntry {
 			dns.Delete(key)
 		}
 	}
-	if policy := dns.Map("nameserver-policy"); policy != nil {
+	for _, field := range []string{"nameserver-policy", "proxy-server-nameserver-policy"} {
+		policy := dns.Map(field)
+		if policy == nil {
+			continue
+		}
 		var empty []string
 		policy.Range(func(k string, v any) bool {
 			var list []any
@@ -64,8 +68,8 @@ func AvoidSystemDNS(cfg *yamlx.Map) []LogEntry {
 			} else {
 				policy.Set(k, out)
 			}
-			if len(changed) == 0 || changed[len(changed)-1] != "nameserver-policy" {
-				changed = append(changed, "nameserver-policy")
+			if len(changed) == 0 || changed[len(changed)-1] != field {
+				changed = append(changed, field)
 			}
 			return true
 		})
@@ -93,6 +97,6 @@ func withoutSystem(list []any) []any {
 }
 
 func isSystemNameServer(s string) bool {
-	s = strings.ToLower(strings.TrimSpace(s))
+	s, _, _ = strings.Cut(strings.ToLower(strings.TrimSpace(s)), "#")
 	return s == "system" || s == "dhcp://system" || strings.HasPrefix(s, "system://")
 }

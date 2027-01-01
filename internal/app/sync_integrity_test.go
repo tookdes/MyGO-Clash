@@ -13,6 +13,10 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
 )
 
+func syncSubscription(name string) []byte {
+	return []byte("proxies: [{name: '" + name + "', type: socks5, server: 192.0.2.1, port: 1080}]\n")
+}
+
 func offlineProfileApp(t *testing.T) (*App, string) {
 	t.Helper()
 	a := newDashTestApp(t)
@@ -90,9 +94,9 @@ func TestRestoreRejectsDamagedReplacement(t *testing.T) {
 func TestSyncChecksWholeBatchBeforeReplacingProfile(t *testing.T) {
 	for _, bad := range []string{`null`, `{`, `{"clash":{"mixedPort":-1}}`, `{"clash":{"mode":123}}`} {
 		a, _ := offlineProfileApp(t)
-		p := profiles.Profile{UID: "local", Type: profiles.TypeRemote, URL: "synthetic", Size: 3}
+		p := profiles.Profile{UID: "local", Type: profiles.TypeRemote, URL: "synthetic"}
 		err := (appSource{a: a}).Apply(t.Context(), map[string][]byte{
-			itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: []byte("new")}), pathSettings: []byte(bad),
+			itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: syncSubscription("new")}), pathSettings: []byte(bad),
 		})
 		if err == nil {
 			t.Errorf("accepted invalid settings %s", bad)
@@ -135,9 +139,9 @@ func TestSyncRejectsInvalidSiblingBeforeWriting(t *testing.T) {
 	} {
 		a, _ := offlineProfileApp(t)
 		a.dirs.Sync = t.TempDir()
-		p := profiles.Profile{UID: "local", Type: profiles.TypeRemote, URL: "synthetic", Size: 3}
+		p := profiles.Profile{UID: "local", Type: profiles.TypeRemote, URL: "synthetic"}
 		err := (appSource{a: a}).Apply(t.Context(), map[string][]byte{
-			itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: []byte("new")}), bad.path: bad.data,
+			itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: syncSubscription("new")}), bad.path: bad.data,
 		})
 		if err == nil {
 			t.Errorf("accepted %s", bad.path)
@@ -171,10 +175,21 @@ func TestRestoreSameURLReplacement(t *testing.T) {
 		pathOrder:          canonical([]string{p.UID}),
 		itemPrefix + p.UID: canonical(itemFile{Meta: p, Content: []byte("proxies: []")}),
 	}}
+	if err := a.restoreSnapshot(t.Context(), snap); err == nil {
+		t.Fatal("accepted a backup with no subscription exits")
+	}
+	if data, err := a.profiles.Content("local"); err != nil || string(data) != "original" {
+		t.Fatal("damaged same-URL backup displaced the original", err)
+	}
+	if _, err := a.profiles.Get(p.UID); err == nil {
+		t.Fatal("invalid subscription saved before validation")
+	}
+	content := syncSubscription("older")
+	snap.Files[itemPrefix+p.UID] = canonical(itemFile{Meta: p, Content: content})
 	if err := a.restoreSnapshot(t.Context(), snap); err != nil {
 		t.Fatal(err)
 	}
-	if data, err := a.profiles.Content(p.UID); err != nil || string(data) != "proxies: []" {
+	if data, err := a.profiles.Content(p.UID); err != nil || string(data) != string(content) {
 		t.Errorf("missing replacement: %q, %v", data, err)
 	}
 	if _, err := a.profiles.Get("local"); err == nil {

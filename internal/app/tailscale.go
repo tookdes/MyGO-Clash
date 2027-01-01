@@ -34,19 +34,37 @@ type tailscaleManager struct {
 	a   *App
 	sys *tailnet.System
 
+	stateMu sync.Mutex // serializes sealed file reads, commits and removal
+	states  map[string]savedTailnet
+	session *tailnetSession
+
 	mu      sync.Mutex
 	status  coreapi.TailscaleStatus
-	states  map[string]coreapi.TailscaleState // per profile, persisted sealed
 	cancel  context.CancelFunc
 	trayKey string // what the tray menu shows
 	probeOk bool   // the last status said the control server was reachable
+}
+
+// Control is absent on legacy files. Never send a newly saved identity
+// to a different coordination server, even on a settings import.
+type savedTailnet struct {
+	coreapi.TailscaleState
+	Control *string `json:"control,omitempty"`
+}
+
+// Versions are local to a running core, not a persistent sequence. A
+// replaced session cannot commit even if a profile ID is selected again.
+type tailnetSession struct {
+	owner       *coreapi.Client
+	id, control string
+	saved       uint64
 }
 
 func newTailscaleManager(a *App) *tailscaleManager {
 	return &tailscaleManager{
 		a: a, sys: tailnet.NewSystem(),
 		status: coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}},
-		states: map[string]coreapi.TailscaleState{},
+		states: map[string]savedTailnet{},
 	}
 }
 
@@ -68,34 +86,38 @@ func (m *tailscaleManager) statePath(id string) string {
 var profileIDClean = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 
 // stateFor returns a profile's saved node state, reading it once.
-func (m *tailscaleManager) stateFor(id string) coreapi.TailscaleState {
-	m.mu.Lock()
+func (m *tailscaleManager) stateFor(id string) savedTailnet {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
 	if s, ok := m.states[id]; ok {
-		m.mu.Unlock()
 		return s
 	}
-	m.mu.Unlock()
-	var s coreapi.TailscaleState
+	var s savedTailnet
 	data, err := m.a.sealer.ReadFile(m.statePath(id), tsStateLabel)
 	if err == nil {
-		_ = json.Unmarshal(data, &s)
+		if json.Unmarshal(data, &s) != nil || (s.NodeID != id && !(s.NodeID == "" && id == "default")) {
+			log.Print("tailscale state: invalid or mismatched profile")
+			return savedTailnet{}
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Printf("tailscale state: %v", err)
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.states[id]; ok {
-		return existing
+		return savedTailnet{}
 	}
 	m.states[id] = s
 	return s
 }
 
-func (m *tailscaleManager) forgetState(id string) {
-	m.mu.Lock()
+func (m *tailscaleManager) forgetState(id string) error {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if err := os.Remove(m.statePath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if m.session != nil && m.session.id == id {
+		m.session = nil
+	}
 	delete(m.states, id)
-	m.mu.Unlock()
-	_ = os.Remove(m.statePath(id))
+	return nil
 }
 
 var hostnameClean = regexp.MustCompile(`[^a-zA-Z0-9-]+`)
@@ -132,7 +154,9 @@ func (m *tailscaleManager) coreConfig(st config.Settings) *coreapi.TailscaleConf
 	if target := m.a.nudge.target(); target != "" {
 		cfg.SyncPort, cfg.SyncTarget = nudgePort, target
 	}
-	cfg.State = m.stateFor(p.ID).State
+	if saved := m.stateFor(p.ID); saved.Control == nil || *saved.Control == p.Control {
+		cfg.State = saved.State
+	}
 	return cfg
 }
 
@@ -164,7 +188,10 @@ func (m *tailscaleManager) tailnet(st config.Settings) *enhance.Tailnet {
 			proxy.Set("dialer-proxy", p.ControlVia)
 		}
 		tn := &enhance.Tailnet{Mode: "embedded", ProxyName: p.ProxyName, Proxy: proxy, JoinSelector: p.JoinSelector, MagicDNS: t.MagicDNS}
-		if s.Source == "embedded" {
+		m.stateMu.Lock()
+		session := m.session
+		m.stateMu.Unlock()
+		if s.Source == "embedded" && (session == nil || session.id == p.ID && session.control == p.Control) {
 			tn.Suffixes = suffixesOf(s)
 			if p.RouteSubnets && p.AcceptRoutes {
 				tn.Routes = s.Routes
@@ -181,15 +208,16 @@ func (m *tailscaleManager) tailnet(st config.Settings) *enhance.Tailnet {
 }
 
 func suffixesOf(s coreapi.TailscaleStatus) []string {
-	if s.MagicDNSSuffix == "" {
-		return nil
+	if suffix, ok := enhance.MeshSuffix(s.MagicDNSSuffix); ok {
+		return []string{suffix}
 	}
-	return []string{s.MagicDNSSuffix}
+	return nil
 }
 
 // routing summarizes what of a status the configuration depends on.
 func routing(st config.Settings, s coreapi.TailscaleStatus) string {
 	t := st.Tailscale
+	s.MagicDNSSuffix, _ = enhance.MeshSuffix(s.MagicDNSSuffix)
 	switch t.Mode {
 	case "system":
 		if t.Coexist && s.Source == "system" && s.BackendState == "Running" {
@@ -222,10 +250,13 @@ func trayKey(s coreapi.TailscaleStatus) string {
 	return b.String()
 }
 
-func (m *tailscaleManager) setStatus(s coreapi.TailscaleStatus) {
+func (m *tailscaleManager) setStatus(ctx context.Context, s coreapi.TailscaleStatus) {
 	st := m.a.settings.Get()
-	saved := m.stateFor(st.Tailscale.Active).Version
 	m.mu.Lock()
+	if ctx.Err() != nil || s.Source != st.Tailscale.Mode {
+		m.mu.Unlock()
+		return
+	}
 	changed := routing(st, m.status) != routing(st, s)
 	m.status = s
 	recovered := s.ControlProbe != nil && s.ControlProbe.Reachable && !m.probeOk
@@ -253,60 +284,64 @@ func (m *tailscaleManager) setStatus(s coreapi.TailscaleStatus) {
 		m.a.panel.invalidate()
 	}
 	m.autoLogin(s)
-	if s.Source == "embedded" && s.StateVersion > saved {
-		go m.persistState()
+}
+
+func (m *tailscaleManager) persistState() { m.flushState(context.Background()) }
+
+// flushState may also be called during shutdown, before stopping the core.
+func (m *tailscaleManager) flushState(ctx context.Context) {
+	m.stateMu.Lock()
+	session := m.session
+	m.stateMu.Unlock()
+	m.persistSession(ctx, session, 0)
+}
+
+func (m *tailscaleManager) persistSession(parent context.Context, session *tailnetSession, version uint64) {
+	m.stateMu.Lock()
+	skip := session == nil || session != m.session || version != 0 && version <= session.saved
+	m.stateMu.Unlock()
+	if skip {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	state, err := session.owner.TailscaleState(ctx)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	t := m.a.settings.Get().Tailscale
+	if m.a.core.Control() != session.owner || t.Mode != "embedded" || t.Active != session.id || t.ActiveProfile().Control != session.control {
+		return
+	}
+	if err := m.commitStateLocked(session, state); err != nil {
+		log.Printf("save the tailscale state: %v", err)
 	}
 }
 
-// persistState saves the embedded node's state, sealed.
-func (m *tailscaleManager) persistState() {
-	c := m.a.core.Client()
-	if c == nil {
-		return
+func (m *tailscaleManager) commitStateLocked(session *tailnetSession, state coreapi.TailscaleState) error {
+	if session != m.session || state.NodeID == "" || state.NodeID != session.id || state.Version <= session.saved {
+		return nil
 	}
-	id := m.a.settings.Get().Tailscale.Active
-	if id == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	state, err := c.TailscaleState(ctx)
+	saved := savedTailnet{TailscaleState: state, Control: &session.control}
+	data, err := json.Marshal(saved)
 	if err != nil {
-		return
+		return err
 	}
-	if state.NodeID != "" && state.NodeID != id {
-		// The core is still running the previous profile.
-		return
+	if err := m.a.sealer.WriteFile(m.statePath(session.id), data, tsStateLabel); err != nil {
+		return err
 	}
-	m.mu.Lock()
-	saved := m.states[id]
-	m.mu.Unlock()
-	if state.Version <= saved.Version && len(saved.State) > 0 {
-		return
-	}
-	data, err := json.Marshal(state)
-	if err != nil {
-		return
-	}
-	if err := m.a.sealer.WriteFile(m.statePath(id), data, tsStateLabel); err != nil {
-		log.Printf("save the tailscale state: %v", err)
-		return
-	}
-	m.mu.Lock()
-	m.states[id] = state
-	m.mu.Unlock()
+	m.states[session.id] = saved
+	session.saved = state.Version
+	return nil
 }
 
 // coreReady follows the embedded node of a new core.
 func (m *tailscaleManager) coreReady() { m.restartWatch() }
 
 func (m *tailscaleManager) settingsChanged(old, cur config.Tailscale) {
-	if old.Mode != cur.Mode || old.Active != cur.Active {
-		if old.Active != cur.Active && cur.Mode == "embedded" {
-			m.mu.Lock()
-			m.status = coreapi.TailscaleStatus{Source: "embedded", BackendState: "Starting", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()}
-			m.mu.Unlock()
-		}
+	if old.Mode != cur.Mode || old.Active != cur.Active || old.ActiveProfile().Control != cur.ActiveProfile().Control {
 		m.restartWatch()
 	}
 }
@@ -319,37 +354,51 @@ func (m *tailscaleManager) restartWatch() {
 	}
 	ctx, cancel := context.WithCancel(m.a.ctx)
 	m.cancel = cancel
+	t := m.a.settings.Get().Tailscale
+	var session *tailnetSession
+	if t.Mode == "embedded" {
+		m.status = coreapi.TailscaleStatus{Source: "embedded", BackendState: "Starting", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()}
+		if c := m.a.core.Control(); c != nil {
+			session = &tailnetSession{owner: c, id: t.Active, control: t.ActiveProfile().Control}
+		}
+	}
+	m.stateMu.Lock()
+	m.session = session
+	m.stateMu.Unlock()
 	m.mu.Unlock()
-	switch m.a.settings.Get().Tailscale.Mode {
+	switch t.Mode {
 	case "embedded":
-		go m.watchEmbedded(ctx)
+		if session != nil {
+			go m.watchEmbedded(ctx, session)
+		}
 	case "system":
-		go m.sys.Watch(ctx, 10*time.Second, m.setStatus)
+		go m.sys.Watch(ctx, 10*time.Second, func(s coreapi.TailscaleStatus) { m.setStatus(ctx, s) })
 	default:
 		if m.current().Source != "off" {
-			m.setStatus(coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()})
+			m.setStatus(ctx, coreapi.TailscaleStatus{Source: "off", Peers: []coreapi.TailscalePeer{}, UpdatedAt: time.Now()})
 		}
 	}
 }
 
-func (m *tailscaleManager) watchEmbedded(ctx context.Context) {
-	for ctx.Err() == nil {
-		if c := m.a.core.Client(); c != nil {
-			_ = c.WatchTailscale(ctx, func(e coreapi.TailscaleEvent) {
-				if ctx.Err() != nil || m.a.core.Client() != c {
-					return
-				}
-				if e.Status != nil {
-					m.setStatus(*e.Status)
-				}
-				if e.StateVersion > 0 {
-					saved := m.stateFor(m.a.settings.Get().Tailscale.Active).Version
-					if e.StateVersion > saved {
-						go m.persistState()
-					}
-				}
-			})
-		}
+func (m *tailscaleManager) watchEmbedded(ctx context.Context, session *tailnetSession) {
+	c := session.owner
+	for ctx.Err() == nil && m.a.core.Control() == c {
+		_ = c.WatchTailscale(ctx, func(e coreapi.TailscaleEvent) {
+			t := m.a.settings.Get().Tailscale
+			if ctx.Err() != nil || m.a.core.Control() != c || t.Active != session.id || t.ActiveProfile().Control != session.control {
+				return
+			}
+			version := e.StateVersion
+			if e.Status != nil {
+				m.setStatus(ctx, *e.Status)
+				version = max(version, e.Status.StateVersion)
+			}
+			if version > 0 {
+				// One reader per watch. Fetch the latest snapshot, not one
+				// concurrent RPC and file replacement for every notification.
+				m.persistSession(ctx, session, version)
+			}
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -362,11 +411,6 @@ func (m *tailscaleManager) current() coreapi.TailscaleStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.status
-}
-
-// forget deletes the embedded node's saved identity.
-func (m *tailscaleManager) forget() {
-	m.forgetState(m.a.settings.Get().Tailscale.Active)
 }
 
 // Tailscale is the tailnet page.
@@ -393,9 +437,27 @@ func (s Tailscale) Login(ctx context.Context, authKey string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	profile := s.a.settings.Get().Tailscale.Active
+	t := s.a.settings.Get().Tailscale
+	profile, control := t.Active, t.ActiveProfile().Control
+	current := func() bool {
+		cur := s.a.settings.Get().Tailscale
+		return cur.Mode == "embedded" && cur.Active == profile && cur.ActiveProfile().Control == control && s.a.core.Control() == c
+	}
+	if !current() {
+		return "", context.Canceled
+	}
 	if err := c.TailscaleLogin(ctx, coreapi.TailscaleLogin{AuthKey: strings.TrimSpace(authKey)}); err != nil {
 		return "", err
+	}
+	if !current() {
+		return "", context.Canceled
+	}
+	// Explicit login after Forget establishes a new persistence session.
+	s.a.ts.stateMu.Lock()
+	forgotten := s.a.ts.session == nil
+	s.a.ts.stateMu.Unlock()
+	if forgotten {
+		s.a.ts.restartWatch()
 	}
 	if authKey != "" {
 		key := strings.TrimSpace(authKey)
@@ -405,11 +467,17 @@ func (s Tailscale) Login(ctx context.Context, authKey string) (string, error) {
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			st, err := c.TailscaleStatus(ctx)
+			if !current() {
+				return "", context.Canceled
+			}
 			if err == nil {
 				switch st.BackendState {
 				case "Running", "NeedsMachineAuth":
-					_ = s.a.secrets.Set(authKeyName(profile), key)
-					return "", nil
+					s.a.ts.flushState(ctx)
+					if !current() {
+						return "", context.Canceled
+					}
+					return "", s.a.secrets.Set(authKeyName(profile), key)
 				case "NeedsLogin":
 					return "", errors.New(tr(s.a, "tsKeyLoginTimeout"))
 				}
@@ -425,8 +493,11 @@ func (s Tailscale) Login(ctx context.Context, authKey string) (string, error) {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err := c.TailscaleStatus(ctx)
+		if !current() {
+			return "", context.Canceled
+		}
 		if err == nil && st.AuthURL != "" {
-			s.a.ts.setStatus(st)
+			s.a.ts.setStatus(ctx, st)
 			return st.AuthURL, nil
 		}
 		if err == nil && st.BackendState == "Running" {
@@ -463,8 +534,9 @@ func (s Tailscale) Logout(ctx context.Context, forget bool) error {
 		return err
 	}
 	if forget {
-		s.a.ts.forget()
+		return s.a.ts.forgetState(profile)
 	}
+	s.a.ts.persistState()
 	return nil
 }
 
@@ -569,7 +641,12 @@ func (s Tailscale) SaveProfile(ctx context.Context, p config.TailscaleProfile, a
 	if old.ID != "" && old.Control != p.Control {
 		// Another control server is another node: its saved identity must
 		// not go with it.
-		s.a.ts.forgetState(p.ID)
+		if err := s.a.secrets.Set(authKeyName(p.ID), ""); err != nil {
+			return p, err
+		}
+		if err := s.a.ts.forgetState(p.ID); err != nil {
+			return p, err
+		}
 	} else {
 		s.a.ts.persistState()
 	}
@@ -627,11 +704,8 @@ func (s Tailscale) DeleteProfile(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	s.a.ts.forgetState(id)
-	_ = s.a.secrets.Set(authKeyName(id), "")
-	_ = s.a.secrets.Set(triedKeyName(id), "")
-	_ = s.a.secrets.Set(signedOutKeyName(id), "")
-	return nil
+	return errors.Join(s.a.ts.forgetState(id), s.a.secrets.Set(authKeyName(id), ""),
+		s.a.secrets.Set(triedKeyName(id), ""), s.a.secrets.Set(signedOutKeyName(id), ""))
 }
 
 // SetActiveProfile switches the embedded node to a profile, keeping the
@@ -734,12 +808,16 @@ func (m *tailscaleManager) autoLogin(s coreapi.TailscaleStatus) {
 	if s.Source != "embedded" || s.BackendState != "NeedsLogin" {
 		return
 	}
-	profile := m.a.settings.Get().Tailscale.Active
+	t := m.a.settings.Get().Tailscale
+	if t.Mode != "embedded" {
+		return
+	}
+	profile, control := t.Active, t.ActiveProfile().Control
 	key := m.a.secrets.Get(authKeyName(profile))
 	if key == "" {
 		// A shared key belongs to the control server it came from; a
 		// Headscale profile only uses its own.
-		if p := m.a.settings.Get().Tailscale.ActiveProfile(); p.Control == "" {
+		if control == "" {
 			if shared, ok := m.a.sharedAuthKey(); ok {
 				key = shared.Key
 			}
@@ -760,6 +838,10 @@ func (m *tailscaleManager) autoLogin(s coreapi.TailscaleStatus) {
 		return
 	}
 	go func() {
+		cur := m.a.settings.Get().Tailscale
+		if cur.Active != profile || cur.ActiveProfile().Control != control || cur.Mode != "embedded" {
+			return
+		}
 		_, err := Tailscale{m.a}.Login(m.a.ctx, key)
 		m.a.notifyErr("tailscale", tr(m.a, "tsKeyLoginFailed"), err)
 	}()
@@ -774,7 +856,7 @@ func (m *tailscaleManager) loginSaved(id string) {
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		if m.a.settings.Get().Tailscale.Active != id || m.a.settings.Get().Tailscale.Mode != "embedded" {
+		if cur := m.a.settings.Get().Tailscale; cur.Active != id || cur.Mode != "embedded" || m.a.secrets.Get(authKeyName(id)) != key {
 			return
 		}
 		s := m.current()

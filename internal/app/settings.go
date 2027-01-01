@@ -13,6 +13,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
@@ -48,6 +49,12 @@ func (a *App) updateSettings(ctx context.Context, fn func(*config.Settings)) (co
 // settingsChanged applies the differences between two settings: as little
 // as needed, a mode switch never reloads the configuration.
 func (a *App) settingsChanged(ctx context.Context, old, cur config.Settings) error {
+	if old.Tun.Enabled != cur.Tun.Enabled || old.CoreMode != cur.CoreMode {
+		a.tunRequest.Add(1)
+	}
+	if old.SystemProxy.Enabled != cur.SystemProxy.Enabled {
+		a.proxyRequest.Add(1)
+	}
 	return a.applySettingsChange(ctx, old, cur, false)
 }
 
@@ -151,7 +158,7 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		a.panel.invalidate()
 	}
 	if changed(func(s config.Settings) any { return s.Hotkeys }) {
-		a.registerHotkeys(cur)
+		a.registerHotkeys()
 	}
 	// The menu shows the mode and the switches with their checkmarks.
 	if changed(func(s config.Settings) any {
@@ -181,7 +188,16 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 					}
 				}()
 			}
-			a.startCore(context.Background())
+			if err := a.startCore(a.ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errServiceRestartDeferred) {
+				log.Printf("settings: core restart: %v", err)
+				if !a.stopping() && a.tunEpoch.Load() == epoch && !a.snapshot().Ready {
+					a.updateState(func(s *AppState) {
+						if !s.Ready && s.ConfigError == "" {
+							s.ConfigError = err.Error()
+						}
+					})
+				}
+			}
 		}()
 	} else {
 		onlyMode := old.Clash.Mode != cur.Clash.Mode
@@ -348,6 +364,7 @@ func (a *App) requestSystemProxy(ctx context.Context, on bool) (config.Settings,
 	if old.SystemProxy.Enabled == on {
 		// A failed OS write left the preference saved. Explicit retries must
 		// not depend on another preference change (in either direction).
+		a.proxyRequest.Add(1)
 		return cur, a.applySystemProxyRequest(cur, true)
 	}
 	return cur, a.settingsChanged(ctx, old, cur)
@@ -379,32 +396,68 @@ func (a *App) switchTakeover(ctx context.Context, tun bool) (config.Settings, er
 	if err := ctx.Err(); err != nil {
 		return a.settings.Get(), err
 	}
-	if tun {
-		old, cur, err := a.settings.Update(func(s *config.Settings) { s.Tun.Enabled = true })
-		if err != nil {
-			return old, err
+	// Start with both routes requested. Only undo a preference introduced
+	// here: an ordinary, already pending TUN request retains its retries.
+	var tunID, proxyID uint64
+	old, staged, err := a.settings.Update(func(s *config.Settings) {
+		tunID, proxyID = a.tunRequest.Load(), a.proxyRequest.Load()
+		if tun {
+			s.Tun.Enabled = true
+		} else {
+			s.SystemProxy.Enabled = true
 		}
-		if !old.Tun.Enabled {
-			err = a.applySettingsChange(ctx, old, cur, true)
-		} else if a.retryMissingTun() {
-			err = a.retryTun(ctx)
-		}
-		if err != nil {
-			return a.settings.Get(), err
-		}
-		if !a.snapshot().Tun || !a.settings.Get().Tun.Enabled {
-			return a.settings.Get(), errTunUnavailable
-		}
-		return a.requestSystemProxy(ctx, false)
-	}
-	cur, err := a.requestSystemProxy(ctx, true)
+	})
 	if err != nil {
-		return cur, err
+		return old, err
 	}
-	if s := a.snapshot(); !s.Ready || !s.SystemProxy || !a.settings.Get().SystemProxy.Enabled {
-		return a.settings.Get(), errors.New("system proxy takeover not confirmed")
+	if old.Tun.Enabled != staged.Tun.Enabled || old.SystemProxy.Enabled != staged.SystemProxy.Enabled {
+		err = a.applySettingsChange(ctx, old, staged, true)
+	} else if !tun {
+		err = a.applySystemProxyRequest(staged, true)
+	} else if a.retryMissingTun() {
+		err = a.retryTunRequest(ctx)
 	}
-	return a.updateSettings(ctx, func(s *config.Settings) { s.Tun.Enabled = false })
+	live := a.snapshot()
+	if err == nil {
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case tun && (!live.Ready || !live.Tun):
+			err = errTunUnavailable
+		case !tun && (!live.Ready || !live.SystemProxy):
+			err = errors.New("system proxy takeover not confirmed")
+		}
+	}
+	// Compare and finish under the store lock. A concurrent tray, Wi-Fi
+	// or control request wins, even if the switches cycled back. Preserve
+	// unrelated settings edits made during service startup or an OS write.
+	before, after, saveErr := a.settings.Update(func(s *config.Settings) {
+		ownTun := tunID == a.tunRequest.Load() && s.CoreMode == staged.CoreMode && s.Tun.Enabled == staged.Tun.Enabled
+		ownProxy := proxyID == a.proxyRequest.Load() && s.SystemProxy.Enabled == staged.SystemProxy.Enabled
+		if err == nil {
+			if ownTun && ownProxy {
+				s.Tun.Enabled, s.SystemProxy.Enabled = tun, !tun
+				return
+			}
+			err = context.Canceled
+		}
+		// A newer request on one route must not strand our temporary
+		// preference (and its queued retries) on the other route.
+		if tun && ownTun {
+			s.Tun.Enabled = old.Tun.Enabled
+		} else if !tun && ownProxy {
+			s.SystemProxy.Enabled = old.SystemProxy.Enabled
+		}
+	})
+	if saveErr != nil {
+		return before, errors.Join(err, saveErr)
+	}
+	if before.Tun.Enabled != after.Tun.Enabled || before.SystemProxy.Enabled != after.SystemProxy.Enabled {
+		// Reconcile even if the click was cancelled. This also retires late
+		// listener/guard retries and reselects a launcher after a failed start.
+		err = errors.Join(err, a.applySettingsChange(a.ctx, before, after, true))
+	}
+	return a.settings.Get(), err
 }
 
 // setTun sets TUN on or off, from source.
@@ -433,6 +486,11 @@ func (a *App) retryMissingTun() bool {
 // running. Reapplying to that sidecar cannot enable TUN. Serialize an
 // explicit retry with the background recovery and recheck who won.
 func (a *App) retryTun(ctx context.Context) error {
+	a.tunRequest.Add(1)
+	return a.retryTunRequest(ctx)
+}
+
+func (a *App) retryTunRequest(ctx context.Context) error {
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
 	if a.snapshot().Tun {
@@ -551,6 +609,15 @@ func (a *App) sysproxySet(want sysproxy.Proxy) error {
 	return a.proxyLease.Set(want)
 }
 
+// Reasserting a displaced proxy is not a new takeover. Keep the original
+// release point through both guard callbacks and delayed automatic retries.
+func (a *App) sysproxyRepair(want sysproxy.Proxy) error {
+	if a.setSysProxy != nil {
+		return a.setSysProxy(want)
+	}
+	return a.proxyLease.Repair(want)
+}
+
 // restoreProxyOnExit runs under sysproxyMu after stopping the guard. The
 // normal async retry is no longer available. Only retry fast failures; a
 // slow native call already has its own budget. Never detach a late writer.
@@ -598,7 +665,7 @@ func (a *App) suspendProxyIfOffline() {
 	a.sysproxyMu.Lock()
 	defer a.sysproxyMu.Unlock()
 	st := a.snapshot()
-	if a.isReleased() || st.Ready || (!st.SystemProxy && !a.proxyPending && !(a.lastSysApplied && a.lastSysSpec.want.Enabled)) {
+	if a.isReleased() || (st.Ready && (a.core == nil || st.MixedPort > 0)) || (!st.SystemProxy && !a.proxyPending && !(a.lastSysApplied && a.lastSysSpec.want.Enabled)) {
 		return
 	}
 	log.Printf("system proxy: suspending while core unavailable (status=%s pid=%d restarts=%d)", st.Core.Status, st.Core.PID, st.Core.Restarts)
@@ -838,6 +905,8 @@ func (a *App) applySystemProxyLocked(st config.Settings, explicit bool) error {
 			a.watchSystemProxy(a.lastSysSpec)
 			return err
 		}
+	} else if !explicit && sp.Guard && previous.Enabled {
+		err = a.sysproxyRepair(want)
 	} else {
 		err = a.sysproxySet(want)
 	}
@@ -911,7 +980,7 @@ func (a *App) repairSystemProxy(want sysproxy.Proxy) error {
 			return context.Canceled
 		}
 	}
-	err := a.sysproxySet(want)
+	err := a.sysproxyRepair(want)
 	if err != nil {
 		log.Printf("system proxy: guard repair failed: %v", err)
 	}
@@ -926,6 +995,12 @@ func (a *App) watchSystemProxy(spec sysProxySpec) {
 	if spec.guard && a.setSysProxy == nil {
 		a.guard.OnRepair = func(current sysproxy.Proxy) {
 			log.Printf("system proxy: guard restored port=%d PAC=%t (previous OS-enabled=%t PAC=%t)", spec.want.Port, spec.want.PAC != "", current.Enabled, current.PAC != "")
+		}
+		a.guard.OnContention = func() {
+			log.Printf("system proxy: repeated external changes; slowing guard repairs while retaining takeover")
+			if !a.stopping() && a.settings.Get().SystemProxy.Guard {
+				a.notify(Notice{Level: "warning", Message: locales.SettingsGuardContention(), Page: "settings/network"})
+			}
 		}
 		a.guard.OnFail = func(err error) {
 			if !errors.Is(err, context.Canceled) {
@@ -1064,11 +1139,19 @@ func (a *App) applyTheme(st config.Settings) {
 }
 
 // registerHotkeys registers the global shortcuts of the settings.
-func (a *App) registerHotkeys(st config.Settings) {
-	a.mu.Lock()
+func (a *App) registerHotkeys() {
+	// Serialize on the UI thread. Never wait for native registration with
+	// a mutex held that an overlapping settings change or quit would need.
+	mygo.RunOnMain(a.registerLatestHotkeys)
+}
+
+func (a *App) registerLatestHotkeys() {
+	if a.stopping() {
+		return
+	}
+	st := a.settings.Get()
 	old := a.hotkeys
 	a.hotkeys = nil
-	a.mu.Unlock()
 	for _, acc := range old {
 		mygo.GlobalShortcut.Unregister(acc)
 	}
@@ -1104,9 +1187,7 @@ func (a *App) registerHotkeys(st config.Settings) {
 		}
 		registered = append(registered, acc)
 	}
-	a.mu.Lock()
 	a.hotkeys = registered
-	a.mu.Unlock()
 }
 
 // syncable is the part of the settings that syncs between devices:

@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -36,6 +37,7 @@ type sequenceHealth struct {
 	addr    string
 	info    C.ProxyInfo
 	current bool
+	passive sequencePassive
 }
 
 // Bind before ApplyConfig makes the new groups visible. Never copy an old
@@ -65,12 +67,23 @@ func (m *sequenceManager) inherit(old *sequenceManager, raw string) {
 			if !reflect.DeepEqual(g.rule, prev.rule) {
 				continue
 			}
+			// A file path in the config hash says nothing about its current
+			// credentials. Only carry over members from other providers.
+			files := make(map[string]bool)
+			for _, provider := range g.Providers() {
+				if provider.VehicleType() == P.File {
+					files[provider.Name()] = true
+				}
+			}
 			prev.mu.Lock()
 			prev.refresh(false)
 			g.resume = make(map[string]sequenceHealth)
 			for _, n := range prev.nodes {
 				if p := n.proxy; p != nil && n.Present {
-					g.resume[n.Name] = sequenceHealth{n.SequenceNodeStatus, p.Type(), p.Addr(), p.ProxyInfo(), n == prev.current}
+					info := p.ProxyInfo()
+					if !files[info.ProviderName] {
+						g.resume[n.Name] = sequenceHealth{n.SequenceNodeStatus, p.Type(), p.Addr(), info, n == prev.current, n.passive}
+					}
 				}
 			}
 			prev.unlock()
@@ -291,7 +304,8 @@ func (g *sequenceGroup) check(ctx context.Context) {
 			g.fail(n)
 		} else {
 			n.Hits++
-			n.Failures, n.DelayMs = 0, int(b.delay)
+			// A URL test only clears probe failures, never business dial failures.
+			n.Failures, n.DelayMs = n.passive.failures, int(b.delay)
 			n.Healthy = true
 		}
 	}

@@ -100,6 +100,8 @@ func TestCooldown(t *testing.T) {
 	}{
 		{429, "", 15 * time.Minute},
 		{429, "invalid", 15 * time.Minute},
+		{429, "4294967295", 24 * time.Hour},
+		{503, time.Now().UTC().AddDate(10, 0, 0).Format(http.TimeFormat), 24 * time.Hour},
 		{507, "", 24 * time.Hour},
 		{509, "", 24 * time.Hour},
 		{403, "120", 120 * time.Second},

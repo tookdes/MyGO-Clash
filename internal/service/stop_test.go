@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,7 @@ func TestUnconfirmedCoreExit(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			done := make(chan struct{})
 			cmd := &exec.Cmd{Process: &os.Process{Pid: 42}}
-			s := &server{core: cmd, coreDone: done}
+			s := &server{core: cmd, coreDone: done, coreID: "old", owner: &launchOwner{exited: func() bool { return true }}}
 			kills := 0
 			s.coreKill = func() error {
 				kills++
@@ -34,7 +35,8 @@ func TestUnconfirmedCoreExit(t *testing.T) {
 			for _, handler := range []http.HandlerFunc{s.handleStop, s.handleStart} {
 				w := httptest.NewRecorder()
 				start := time.Now()
-				handler(w, httptest.NewRequest(http.MethodPost, "/", nil))
+				r := httptest.NewRequest(http.MethodPost, "/?pid=42&coreId=old", strings.NewReader(`{"nonce":"new","previousId":"old"}`))
+				handler(w, r.WithContext(context.WithValue(r.Context(), peerKey{}, Peer{PID: os.Getpid()})))
 				if w.Code != http.StatusInternalServerError || time.Since(start) > 7*time.Second || s.core != cmd || s.coreDone != done || !s.status().CoreRunning {
 					t.Fatalf("unconfirmed stop: %d %s, status=%+v", w.Code, w.Body, s.status())
 				}
@@ -57,7 +59,7 @@ func TestStopOnlyOwnedCore(t *testing.T) {
 		stops bool
 	}{
 		{"?pid=42&coreId=old", 204, false}, {"?pid=42&coreId=current", 204, true}, {"?coreId=current", 400, false},
-		{"?pid=41", 204, false}, {"?pid=bad", 400, false}, {"?pid=0", 400, false}, {"?pid=42", 204, true}, {"", 204, true},
+		{"?pid=41&coreId=current", 204, false}, {"?pid=bad", 400, false}, {"?pid=0", 400, false}, {"?pid=42", 400, false}, {"", 400, false},
 	} {
 		s := &server{core: &exec.Cmd{Process: &os.Process{Pid: 42}}, coreDone: make(chan struct{}), coreID: "current"}
 		if s.status().CoreID != "current" {

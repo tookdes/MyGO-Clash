@@ -19,7 +19,7 @@ func autoSync(st config.Sync) bool { return st.Enabled && st.IntervalMinutes > 0
 
 // Each scheduler owns its timers and queue. Canceling it on a settings change
 // also discards delayed triggers from the old account or automatic mode.
-func (s *syncer) start() {
+func (s *syncer) start() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cancel != nil {
@@ -28,12 +28,33 @@ func (s *syncer) start() {
 	s.cancel, s.trigger = nil, nil
 	st := s.a.settings.Get().Sync
 	if s.stateErr != nil || !autoSync(st) {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithCancel(s.a.ctx)
 	s.cancel = cancel
 	s.trigger = make(chan string, 1)
-	go s.loop(ctx, s.trigger, time.Duration(st.IntervalMinutes)*time.Minute)
+	var initial chan struct{}
+	if slices.Contains(st.Categories, "profiles") && s.hasCredentials() {
+		initial = make(chan struct{})
+	}
+	go s.loop(ctx, s.trigger, time.Duration(st.IntervalMinutes)*time.Minute, initial)
+	return initial
+}
+
+// Give cloud tombstones a chance to arrive before an automatic subscription
+// refresh edits an old offline copy. This gate only delays the very first
+// fetch; it never blocks startup, manual modes or long-offline devices.
+func waitForInitialSync(ctx context.Context, initial <-chan struct{}) bool {
+	if initial != nil {
+		timer := time.NewTimer(20 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-initial:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err() == nil
 }
 
 func (s *syncer) stop() {
@@ -122,7 +143,14 @@ func (s *syncer) autoAfterLocked() time.Time {
 
 // One timer for startup, periodic checks, changes and tailnet notifications.
 // A burst can advance a scheduled check but cannot postpone it indefinitely.
-func (s *syncer) loop(ctx context.Context, trigger <-chan string, interval time.Duration) {
+func (s *syncer) loop(ctx context.Context, trigger <-chan string, interval time.Duration, initial chan struct{}) {
+	release := func() {
+		if initial != nil {
+			close(initial)
+			initial = nil
+		}
+	}
+	defer release() // canceled, disabled or switched account
 	reason := "startup"
 	due := time.Now().Add(8 * time.Second)
 	timer := time.NewTimer(time.Until(due))
@@ -158,6 +186,7 @@ func (s *syncer) loop(ctx context.Context, trigger <-chan string, interval time.
 						log.Printf("sync: %v", err)
 					}
 				}
+				release()
 				reason, due = "periodic", time.Now().Add(interval)
 			}
 		}

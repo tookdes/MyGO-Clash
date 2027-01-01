@@ -29,6 +29,7 @@ type Runtime struct {
 	ProfileUID  string
 	ProfileName string
 	ContentHash [32]byte `json:"-"` // same UID can receive new proxy groups on refresh
+	pending     *pendingUpdate
 	// Bare has no selected profile or standalone mesh routing. Its mixed
 	// listener is useful for administration but is not a proxy exit.
 	Bare bool
@@ -46,6 +47,38 @@ type Runtime struct {
 	OwnDNS bool
 }
 
+type rollbackKey struct{}
+
+// RollbackContext binds a failure to the exact update, even across A-B-A
+// replacements. A runtime generated before an update captures nil.
+func (rt *Runtime) RollbackContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rollbackKey{}, rt.pending)
+}
+
+// ConfirmApplied retires just the generation accepted by the core.
+func (m *Manager) ConfirmApplied(rt *Runtime) error {
+	m.mu.Lock()
+	if m.pending != nil && m.pending == rt.pending {
+		m.pending.fallback = nil // the published runtime only needs its identity
+		m.pending = nil
+	}
+	uid := rt.ProfileUID
+	hash, held := m.index.Unconfirmed[uid]
+	if !held || m.index.Current != uid || rt.ContentHash != hash || (m.pending != nil && m.pending != rt.pending) {
+		m.mu.Unlock()
+		return nil
+	}
+	delete(m.index.Unconfirmed, uid)
+	err := m.saveIndex()
+	if err != nil {
+		m.index.Unconfirmed[uid] = hash
+	}
+	m.mu.Unlock()
+	// An earlier sync may have skipped this item while Apply was in flight.
+	m.syncChanged(err, true)
+	return err
+}
+
 // A standalone mesh routes only its own prefixes through the mesh. With
 // neither a profile nor a mesh, don't silently turn a deleted subscription
 // into a catch-all DIRECT policy. Explicit Direct mode remains available.
@@ -57,18 +90,29 @@ const meshProfile = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"
 func (m *Manager) runtimeSnapshot() (Profile, map[string][]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.runtimeSnapshotLocked()
+}
+
+func (m *Manager) runtimeSnapshotLocked() (Profile, map[string][]byte, error) {
 	var cur Profile
-	ids := []string{GlobalMerge, GlobalScript, GlobalRules}
 	if uid := m.index.Current; uid != "" {
 		i := m.find(uid)
 		if i < 0 || !m.index.Items[i].IsProfile() {
 			return cur, nil, ErrNotFound
 		}
 		cur = m.index.Items[i]
-		ids = append(ids, uid, cur.Option.Merge, cur.Option.Script)
-		for _, kind := range []string{TypeRules, TypeProxies, TypeGroups} {
-			ids = append(ids, cur.Option.Extension(kind))
-		}
+	}
+	files, err := m.extensionFilesLocked(cur)
+	if err == nil && cur.UID != "" {
+		files[cur.UID], err = m.readContent(cur.UID)
+	}
+	return cur, files, err
+}
+
+func (m *Manager) extensionFilesLocked(cur Profile) (map[string][]byte, error) {
+	ids := []string{GlobalMerge, GlobalScript, GlobalRules}
+	for _, kind := range ExtensionKinds {
+		ids = append(ids, cur.Option.Extension(kind))
 	}
 	files := make(map[string][]byte, len(ids))
 	for _, uid := range ids {
@@ -76,27 +120,51 @@ func (m *Manager) runtimeSnapshot() (Profile, map[string][]byte, error) {
 			continue
 		}
 		if m.find(uid) < 0 {
-			return cur, nil, fmt.Errorf("read %s: %w", uid, ErrNotFound)
+			return nil, fmt.Errorf("read %s: %w", uid, ErrNotFound)
 		}
 		data, err := m.readContent(uid)
 		if err != nil {
-			return cur, nil, fmt.Errorf("read %s: %w", uid, err)
+			return nil, fmt.Errorf("read %s: %w", uid, err)
 		}
 		files[uid] = data
 	}
-	return cur, files, nil
+	return files, nil
+}
+
+var errExtensionsChanged = errors.New("extensions changed during subscription validation")
+
+// Check the effective candidate before publishing any bytes. Use the same
+// isolated extension pipeline and guarded group cleanup. No core parsing,
+// provider initialization or host DNS probing.
+func (m *Manager) validateCandidate(ctx context.Context, p Profile, cfg *yamlx.Map) (uint64, error) {
+	m.mu.Lock()
+	files, err := m.extensionFilesLocked(p)
+	revision := m.extensionRevision
+	m.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	in := Inputs{}
+	if m.CandidateInputs != nil {
+		in = m.CandidateInputs(p.UID)
+	}
+	rt := &Runtime{ProfileUID: p.UID, ProfileName: p.Name}
+	_, err = rt.enhance(ctx, in, p, files, cfg, true)
+	if err != nil {
+		// Never persist script exceptions, URLs or subscription values in LastError.
+		return 0, errors.New("invalid subscription configuration after extensions")
+	}
+	return revision, ctx.Err()
 }
 
 // Generate builds the runtime configuration of the current profile.
 func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 	rt := &Runtime{Logs: map[string][]enhance.LogEntry{}}
-	logf := func(uid string, entries ...enhance.LogEntry) {
-		if len(entries) > 0 {
-			rt.Logs[uid] = append(rt.Logs[uid], entries...)
-		}
-	}
 	content := []byte(emptyProfile)
-	cur, files, err := m.runtimeSnapshot()
+	m.mu.Lock()
+	cur, files, err := m.runtimeSnapshotLocked()
+	rt.pending = m.pending
+	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -114,11 +182,30 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 		rt.ProfileUID, rt.ProfileName = cur.UID, cur.Name
 	}
 	rt.ContentHash = sha256.Sum256(content)
-	cfg, err := yamlx.Parse(content)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
+	cfg, err := parseProfile(content)
+	if err == nil && cur.Type == TypeRemote {
+		// A legacy index or a synced item may predate download validation.
+		// Never let an empty subscription become an implicit DIRECT route.
+		err = validateSource(cfg)
 	}
-	cfg = enhance.LowercaseKeys(cfg)
+	if err != nil {
+		return rt, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
+	}
+	return rt.enhance(ctx, in, cur, files, cfg, false)
+}
+
+func (rt *Runtime) enhance(ctx context.Context, in Inputs, cur Profile, files map[string][]byte, cfg *yamlx.Map, candidate bool) (*Runtime, error) {
+	ok := cur.UID != ""
+	logf := func(uid string, entries ...enhance.LogEntry) {
+		if !candidate && len(entries) > 0 {
+			rt.Logs[uid] = append(rt.Logs[uid], entries...)
+		}
+	}
+	remote := candidate || cur.Type == TypeRemote
+	var source groupMembers
+	if remote {
+		source = sourceMembers(cfg)
+	}
 	rt.SubscriptionFronts = enhance.Dialers(cfg)
 	if dns := cfg.Map("dns"); dns.Len() > 0 {
 		rt.OwnDNS = true
@@ -167,7 +254,7 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 		data := files[e.uid]
 		switch e.kind {
 		case TypeMerge:
-			patch, err := yamlx.Parse(data)
+			patch, err := parseProfile(data)
 			if err != nil {
 				return nil, fmt.Errorf("parse extension %s: %w", e.uid, err)
 			}
@@ -178,6 +265,9 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 				return nil, fmt.Errorf("merge extension %s: %w", e.uid, err)
 			}
 		case TypeScript:
+			if string(data) == templateScript {
+				continue
+			}
 			out, logs, err := enhance.RunScript(ctx, string(data), cfg, rt.ProfileName)
 			logf(e.uid, logs...)
 			if err != nil {
@@ -201,7 +291,9 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 
 	// Take extensions into account without matching private mesh adapters
 	// injected below. Rebuild from the profile on every apply, including undo.
-	rt.Chains = enhance.ApplyProfileChains(cfg, rt.ProfileUID, in.Base.ProxyChains)
+	if !candidate || len(in.Base.ProxyChains) > 0 {
+		rt.Chains = enhance.ApplyProfileChains(cfg, rt.ProfileUID, in.Base.ProxyChains)
+	}
 	if in.EasyTier != nil {
 		entries, err := enhance.ApplyMesh(cfg, in.Tailnet, *in.EasyTier)
 		if err != nil {
@@ -211,10 +303,20 @@ func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 	} else if in.Tailnet != nil {
 		logf("tailscale", enhance.ApplyTailscale(cfg, *in.Tailnet)...)
 	}
+	if remote {
+		if err := validateEffective(cfg, source, func(entry enhance.LogEntry) { logf("cleanup", entry) }); err != nil {
+			return rt, fmt.Errorf("%s: %w: %w", rt.ProfileName, ErrInvalidYAML, err)
+		}
+		if candidate {
+			return nil, nil
+		}
+	}
 	if in.Base.Tun.Enable && in.Base.Tun.DNSMode == "native" {
 		logf("dns", enhance.AvoidSystemDNS(cfg)...)
 	}
-	logf("cleanup", enhance.CleanupGroups(cfg)...)
+	if !remote {
+		logf("cleanup", enhance.CleanupGroups(cfg)...)
+	}
 	logf("cleanup", enhance.GuardRuntimeWithDNS(cfg, applied)...)
 	rt.Display = enhance.Sort(cfg)
 	rt.Core = rt.Display.Clone()

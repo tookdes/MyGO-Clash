@@ -1598,6 +1598,25 @@ func (m *mainUI) advancedTab() {
 	})
 	m.section("agent", locales.AdvAgent, func() {
 		m.swRow("control", locales.AdvAgentControl, locales.AdvAgentControlDesc, func() bool { return m.settingsRead().Agent.Enabled }, "agent.enabled")
+		ui.Show(func() bool { return m.settingsRead().Agent.Enabled }, func() {
+			m.setting("changes", locales.AdvAgentChanges, locales.AdvAgentChangesDesc, func() {
+				on := func() bool { return m.settingsRead().Agent.AllowChanges }
+				sw := ui.NewSignal(ui.Untrack(on))
+				ui.Watch(on, setVal(sw))
+				ui.Switch(sw, "").Key("write").Label(locales.AdvAgentChanges).OnChange(func() {
+					if !sw.Peek() {
+						m.set("agent.allowChanges", false)
+						return
+					}
+					sw.Set(false)
+					m.confirm(locales.AdvAgentChanges(), locales.AdvAgentChangesDesc(), locales.AdvAgentChanges(), func() {
+						if m.settingsRead().Agent.Enabled {
+							m.set("agent.allowChanges", true)
+						}
+					})
+				})
+			})
+		})
 	})
 	m.section("logs", locales.AdvLogs, func() {
 		selRow(m, "level", locales.AdvAppLogLevel, locales.AdvAppLogLevelDesc, func() string { return m.settingsRead().Logs.Level }, []string{"debug", "info", "warn", "error"},

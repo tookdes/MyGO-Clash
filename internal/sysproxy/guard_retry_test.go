@@ -62,6 +62,46 @@ func TestGuardRetryRecoveryAndStop(t *testing.T) {
 	})
 }
 
+// Exercise three simulated days on system proxy alone. Lose the event
+// feed on day two, then rely solely on the normal five-second poll.
+func TestGuardLongSessionWithoutTun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
+		changes := make(chan struct{}, 1)
+		current := want
+		replacements := []Proxy{{}, {Enabled: true, Host: "localhost", Port: 9999}, {Enabled: true, PAC: "http://example.invalid/other.pac"}}
+		var guard Guard
+		writes, reads := 0, 0
+		guard.watchWith(want, 5*time.Second, func() (Proxy, error) { reads++; return current, nil }, func(p Proxy) error { current = p; writes++; return nil }, func(context.Context) <-chan struct{} { return changes })
+		defer guard.Stop()
+		synctest.Wait()
+		for hour := 0; hour < 72; hour++ {
+			time.Sleep(time.Hour - 6*time.Second)
+			synctest.Wait()
+			current = replacements[hour%len(replacements)]
+			switch {
+			case hour < 24:
+				changes <- struct{}{}
+			case hour == 24:
+				close(changes)
+			}
+			time.Sleep(6 * time.Second)
+			synctest.Wait()
+			if !want.Matches(current) || writes != hour+1 {
+				t.Fatalf("hour %d: proxy=%+v writes=%d", hour+1, current, writes)
+			}
+		}
+		guard.Stop()
+		before := reads
+		current = Proxy{}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if reads != before || current.Enabled {
+			t.Fatal("guard re-enabled a manually disabled proxy")
+		}
+	})
+}
+
 func TestGuardTemporaryContention(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g Guard
@@ -146,6 +186,84 @@ func TestGuardEventBurstAndFallback(t *testing.T) {
 	})
 }
 
+func TestGuardContentionBacksOffWithoutGivingUp(t *testing.T) {
+	for _, mode := range []string{"poll", "notify"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				want := Proxy{Enabled: true, Host: "localhost", Port: 7897}
+				other := Proxy{Enabled: true, Host: "other", Port: 8888}
+				interval := time.Second
+				var events chan struct{}
+				if mode == "notify" {
+					interval = time.Hour
+					events = make(chan struct{}, 1)
+				}
+				notify := func() {
+					select {
+					case events <- struct{}{}:
+					default:
+					}
+				}
+				var writes, warnings int
+				g := Guard{
+					OnContention: func() { warnings++ },
+					OnFail:       func(error) { t.Error("successful repairs reported as failures") },
+				}
+				defer g.Stop()
+				cur := other
+				g.watchWith(want, interval, func() (Proxy, error) { return cur, nil }, func(p Proxy) error {
+					writes++
+					cur = p
+					notify() // our own write
+					return nil
+				}, func(context.Context) <-chan struct{} { return events })
+				advance := func(d time.Duration) {
+					time.Sleep(d)
+					synctest.Wait()
+				}
+				for burst := 1; burst <= 2; burst++ {
+					for i, seconds := range []int{1, 1, 1, 1, 1, 2, 4, 8, 15, 15} {
+						cur = other
+						notify()
+						synctest.Wait()
+						d := time.Duration(seconds) * time.Second
+						if i == 0 && events != nil {
+							d = 250 * time.Millisecond
+						}
+						before := writes
+						advance(d - time.Millisecond)
+						if writes != before {
+							t.Fatalf("repair %d ignored cooldown %v", i+1, d)
+						}
+						advance(time.Millisecond)
+						if writes != before+1 || !want.Matches(cur) {
+							t.Fatalf("guard stopped at repair %d", i+1)
+						}
+					}
+					if warnings != burst {
+						t.Fatalf("got %d contention warnings after %d bursts", warnings, burst)
+					}
+					if burst == 1 {
+						advance(time.Minute) // a quiet period resets the cooldown
+					}
+				}
+				cur = other
+				notify()
+				synctest.Wait()
+				start := time.Now()
+				g.Stop()
+				if time.Since(start) != 0 {
+					t.Fatal("Stop waited for the cooldown")
+				}
+				advance(time.Hour)
+				if writes != 20 || !other.Matches(cur) {
+					t.Fatal("pending repair survived Stop")
+				}
+			})
+		})
+	}
+}
+
 type changingLAN struct {
 	*fakeOS
 	onRead func()
@@ -161,6 +279,9 @@ func (b *changingLAN) read(k target) (value, error) {
 }
 
 func (b *changingLAN) plan(_ target, _ value, p Proxy) (value, error) {
+	if p.PAC != "" {
+		return value{Flags: 5, PAC: p.PAC}, nil
+	}
 	return value{Flags: 3, Server: p.Server(), Bypass: strings.Join(p.Bypass, ";")}, nil
 }
 

@@ -44,7 +44,7 @@ func AvoidStubDNS(cfg *yamlx.Map, upstreams []string) []LogEntry {
 		changed := false
 		for _, v := range list {
 			s, ok := v.(string)
-			if !ok || !isLocalNameServer(s) {
+			if !ok || !isStubNameServer(s) {
 				out = append(out, v)
 				continue
 			}
@@ -81,7 +81,11 @@ func AvoidStubDNS(cfg *yamlx.Map, upstreams []string) []LogEntry {
 		}
 		dns.Set(key, out)
 	}
-	if policy := dns.Map("nameserver-policy"); policy != nil {
+	for _, field := range []string{"nameserver-policy", "proxy-server-nameserver-policy"} {
+		policy := dns.Map(field)
+		if policy == nil {
+			continue
+		}
 		policy.Range(func(k string, v any) bool {
 			var list []any
 			switch x := v.(type) {
@@ -92,7 +96,7 @@ func AvoidStubDNS(cfg *yamlx.Map, upstreams []string) []LogEntry {
 			default:
 				return true
 			}
-			out, changed := fix("nameserver-policy."+k, list)
+			out, changed := fix(field+"."+k, list)
 			if changed {
 				if len(out) == 0 {
 					out = strAny(stubFallback["nameserver"])
@@ -120,11 +124,28 @@ func strAny(s []string) []any {
 	return out
 }
 
+// A loopback address alone does not identify the OS stub. In particular
+// preserve explicitly configured local DoH, DNSCrypt and custom ports.
+func isStubNameServer(s string) bool {
+	if isSystemNameServer(s) {
+		return true
+	}
+	host, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(s)), "#")
+	if scheme, rest, ok := strings.Cut(host, "://"); ok {
+		if scheme != "udp" && scheme != "tcp" {
+			return false
+		}
+		host = rest
+	}
+	host = strings.TrimSuffix(strings.TrimSuffix(host, "/"), ":53")
+	return host == "127.0.0.53" || host == "127.0.0.54"
+}
+
 // isLocalNameServer reports whether s, a name server as mihomo writes
 // one, is the system's resolver or a server on this machine.
 func isLocalNameServer(s string) bool {
 	s = strings.TrimSpace(s)
-	if s == "system" || s == "dhcp://system" || strings.HasPrefix(s, "system://") {
+	if isSystemNameServer(s) {
 		return true
 	}
 	host := s

@@ -1,11 +1,10 @@
 package enhance
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
@@ -23,6 +22,30 @@ type EasyTier struct {
 	// an extra exclusion only where the generated TUN would outrank them.
 	TunExclusions []string
 	MagicDNS      bool
+}
+
+// A process-local name prevents a profile's EasyTier outbound from claiming
+// the resolver slot. The GUI passes the same name over private IPC.
+var MeshDNSName = "mygo-" + strings.ToLower(rand.Text())
+
+// MeshDNSHosts includes only peers covered by effective EasyTier routes,
+// after route budgets and Tailscale priority have been applied.
+func MeshDNSHosts(t *Tailnet, e EasyTier) (map[string]netip.Addr, error) {
+	_, routes, err := MeshPrefixes(t, e)
+	if err != nil {
+		return nil, err
+	}
+	allowed, err := meshSet(routes)
+	if err != nil {
+		return nil, err
+	}
+	hosts := make(map[string]netip.Addr)
+	for name, ip := range e.MagicHosts {
+		if ip.Is4() && allowed.Contains(ip) && ValidMeshHost(name) && strings.HasSuffix(name, ".et.net") {
+			hosts[name] = ip
+		}
+	}
+	return hosts, nil
 }
 
 var ErrMeshConflict = errors.New("network routes overlap")
@@ -101,8 +124,8 @@ func ValidMeshHost(host string) bool {
 	if len(host) > 253 {
 		return false
 	}
-	host = strings.ToLower(host)
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
 		return false
 	}
 	letter := false
@@ -112,7 +135,7 @@ func ValidMeshHost(host string) bool {
 		}
 		for _, r := range label {
 			switch {
-			case r >= 'a' && r <= 'z':
+			case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
 				letter = true
 			case r == '-' || r >= '0' && r <= '9':
 			default:
@@ -132,13 +155,16 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 	if e.Zone == "" {
 		e.Zone = "et.net"
 	}
-	e.Zone = strings.ToLower(e.Zone)
-	if e.MagicDNS && !ValidMeshHost(e.Zone) {
-		return nil, errors.New("invalid EasyTier DNS zone")
+	if e.MagicDNS {
+		zone, ok := MeshSuffix(e.Zone)
+		if !ok {
+			return nil, errors.New("invalid EasyTier DNS zone")
+		}
+		e.Zone = zone
 	}
 	if t != nil {
-		for _, s := range suffixes(*t) {
-			if !ValidMeshHost(s) {
+		for _, s := range t.Suffixes {
+			if _, ok := MeshSuffix(s); !ok {
 				return nil, errors.New("invalid tailnet DNS suffix")
 			}
 		}
@@ -189,30 +215,13 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 		rules = append(rules, "DOMAIN,"+h+","+target)
 		meshRealIP(cfg.Map("dns"), h)
 	}
-	var logs []LogEntry
 	if e.MagicDNS {
 		rules = append(rules, "DOMAIN-SUFFIX,"+e.Zone+","+target)
 		if d := cfg.Map("dns"); d != nil {
-			// Hosts are checked before the policy. Never hand unknown or
-			// ambiguous private names to the default resolver, which may
-			// point back at this TUN or be rewritten to a public upstream.
-			meshDNSPolicy(d, e.Zone, "rcode://name_error")
+			// The local resolver is authoritative even with use-hosts off or
+			// before the first peer list arrives. No public fallback.
+			meshDNSPolicy(d, e.Zone, "et://"+MeshDNSName)
 			meshRealIP(d, "+."+e.Zone)
-			if enabled, explicit := d.Bool("use-hosts"); !explicit || enabled {
-				allowed, err := meshSet(et)
-				if err != nil {
-					return nil, err
-				}
-				for _, name := range slices.Sorted(maps.Keys(e.MagicHosts)) {
-					ip := e.MagicHosts[name]
-					if !ip.Is4() || !allowed.Contains(ip) || !ValidMeshHost(name) || !strings.HasSuffix(name, "."+e.Zone) {
-						continue
-					}
-					cfg.EnsureMap("hosts").Set(name, ip.String())
-				}
-			} else {
-				logs = append(logs, LogEntry{"warn", "EasyTier peer DNS requires dns.use-hosts; unresolved names stay local"})
-			}
 		}
 	}
 	active, _ := tun.Bool("enable")
@@ -230,7 +239,7 @@ func ApplyMesh(cfg *yamlx.Map, t *Tailnet, e EasyTier) ([]LogEntry, error) {
 		}
 	}
 	ApplySeq(cfg, "rules", SeqPatch{Prepend: rules})
-	return logs, nil
+	return nil, nil
 }
 
 // mihomo checks consecutive domain policies as a longest-match trie,

@@ -64,7 +64,7 @@ func TestWindowsProxyChangeNotification(t *testing.T) {
 		default:
 		}
 		return p, nil
-	}, lease.Set, func(ctx context.Context) <-chan struct{} {
+	}, lease.Repair, func(ctx context.Context) <-chan struct{} {
 		ch := make(chan struct{}, 1)
 		go func() { stopped <- notifyLAN(ctx, path, ch) }()
 		return ch
@@ -105,7 +105,7 @@ func TestWindowsProxyChangeNotification(t *testing.T) {
 		}
 	}
 	g.Stop()
-	if err := lease.Set(Proxy{}); err != nil || *lan.current.Load() != other {
-		t.Fatal("release failed to restore the last external route", err)
+	if err := lease.Set(Proxy{}); err != nil || *lan.current.Load() != (value{Flags: proxyTypeDirect}) {
+		t.Fatal("release failed to restore the original route", err)
 	}
 }

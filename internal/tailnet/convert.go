@@ -31,13 +31,18 @@ func FromStatus(st *ipnstate.Status, prefs *ipn.Prefs, source string) coreapi.Ta
 	out.AuthURL = st.AuthURL
 	out.Version = st.Version
 	out.Health = slices.Clone(st.Health)
-	out.MagicDNSSuffix = strings.TrimSuffix(st.MagicDNSSuffix, ".")
+	suffix := st.MagicDNSSuffix
 	if t := st.CurrentTailnet; t != nil {
 		out.TailnetName = t.Name
 		out.MagicDNS = t.MagicDNSEnabled
 		if t.MagicDNSSuffix != "" {
-			out.MagicDNSSuffix = strings.TrimSuffix(t.MagicDNSSuffix, ".")
+			suffix = t.MagicDNSSuffix
 		}
+	}
+	// Never normalize malformed double-root names into valid suffixes
+	// when the consumer also strips the optional final root dot.
+	if !strings.HasSuffix(suffix, "..") {
+		out.MagicDNSSuffix = strings.TrimSuffix(suffix, ".")
 	}
 	userName := func(id tailcfg.UserID) string {
 		if u, ok := st.User[id]; ok {

@@ -2,6 +2,23 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.9
+
+- 特权服务协议升级至 10。已安装服务的用户请在网络设置中手动更新服务。桌面进程异常退出后，服务会回收旧内核，不会因单次连接中断而停止仍在使用的内核。/ The helper protocol is now revision 10. If installed, update the helper manually in Network settings. It reclaims the core after the desktop process exits, not when a connection drops.
+- 首页切换接管方式失败时撤销本次临时设置。改进 macOS 退出时的代理恢复、IPv6 监听及端口冲突重试，避免端口被占用时反复重载配置。/ Revert temporary dashboard settings if a takeover switch fails. Improve proxy restoration on macOS exit, IPv6 binding and listener retries without repeatedly reloading a blocked configuration.
+- 订阅刷新时，若扩展分组仍有可用代理，可清理失效成员。粘贴或扫码得到的订阅链接会先打开确认窗口，可选择通过当前代理下载。/ On refresh, remove stale extension group members when a usable proxy remains. Review pasted or scanned subscription URLs and optionally download through the current proxy.
+- EasyTier MagicDNS 不再依赖 hosts 开关。仅名称记录变化时无需全量重载，配置回执迟到也不会因 DNS 序号变化而重复提交。/ EasyTier MagicDNS works independently of the hosts setting. Name-only changes avoid a full reload, and new DNS revision numbers no longer cause duplicate submissions after a delayed receipt.
+- WebDAV 启动同步与订阅刷新协调执行，删除与编辑冲突按所选策略处理。移除设备后清理统计副本。删除记录至少保留 180 天，且须所有在册设备确认后才回收。/ Coordinate startup sync with subscription refresh, respect the chosen policy for delete/edit conflicts and clear removed devices’ usage mirrors. Retain deletion records for at least 180 days and until every enrolled device acknowledges them.
+- 收紧外部控制器接口，及时释放断开的日志流。改进顺序选择组的 UDP 策略、文件节点复检及 Linux 密钥环断线恢复。/ Restrict the external controller and release disconnected log streams. Improve UDP policy and file-provider rechecks in sequential groups, and reconnect to the Linux keyring after a bus disconnect.
+
+## 1.2.5-test.8
+
+- Windows 系统代理守卫在代理被关闭、换址或被 PAC 接管后继续恢复，反复争抢时降低写入频率，不改写最初的恢复点。在应用内手动关闭仍会停止守卫。/ The Windows guard keeps restoring a disabled, replaced or PAC-controlled proxy, backs off during contention and preserves the original settings. Turning it off in the app still stops the guard.
+- 混合端口故障可单独修复，不再连带拆除健康的 TUN。唤醒时先检查接口和路由，持续异常才重建。改进 DNS 双协议监听、内核进程识别和序列组故障切换。已安装特权服务的用户请手动更新服务。/ Repair Mixed independently of a working TUN. Check interfaces and routes before rebuilding on wake. Improve TCP/UDP DNS binding, core process identification and group failover. Manually update an installed helper.
+- 导入和刷新订阅时拒绝空出口、歧义配置和失效引用。当前订阅的新内容通过内核确认后再同步，自动回滚只针对本次被拒绝的更新。/ Reject empty, ambiguous or broken subscriptions on import and refresh. Hold active subscription changes until core acceptance and roll back only the rejected update.
+- WebDAV 使用服务器时间校验写入权限，检测清单分叉，优先保存冲突副本。改进同步中断、账号切换和密钥轮换恢复。请先升级所有同步设备并保留独立备份。/ Use server time to validate WebDAV leases, detect divergent manifests and save conflict copies first. Improve interrupted sync, account changes and key rotation. Upgrade all devices and keep an independent backup.
+- 加强主密钥和历史设置保护。升级后需重新开启本地 Agent，默认只读，修改和主动测试需另行授权。改进 Tailscale 状态保存和 EasyTier 路由、DNS 边界。/ Protect master keys and legacy settings. Re-enable local agent access after upgrading; changes and active tests require separate permission. Improve Tailscale state persistence and EasyTier routing and DNS boundaries.
+
 ## 1.2.5-test.7
 
 - 混合端口检查失败时撤销未就绪的 TUN，拒绝不支持本机回环访问的绑定地址。调整外部控制器不再重启内部控制连接。使用特权服务的用户请手动更新服务。/ Roll back TUN when the mixed listener fails verification, reject incompatible binds and keep private IPC open across controller changes. Manually update an installed helper to use the new core.

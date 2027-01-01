@@ -110,6 +110,11 @@ func (c *Client) recordLimit(resp *http.Response) *LimitError {
 	} else if date, err := http.ParseTime(retry); err == nil && date.After(now) {
 		at = date
 	}
+	// A broken server clock or overflowing quota hint must not permanently
+	// silence the scheduler. Honor shorter deadlines and retry at most daily.
+	if ceiling := now.Add(24 * time.Hour); at.After(ceiling) {
+		at = ceiling
+	}
 	limit := LimitError{Status: resp.StatusCode, RetryAt: at}
 	c.mu.Lock()
 	defer c.mu.Unlock()

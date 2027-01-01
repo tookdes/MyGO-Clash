@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
@@ -118,7 +119,8 @@ type Settings struct {
 // Agent is the local control of the app by scripts and AI agents
 // (mygo-clash ctl, mygo-clash mcp): a socket only the user can reach.
 type Agent struct {
-	Enabled bool `json:"enabled"`
+	Enabled      bool `json:"enabled"`
+	AllowChanges bool `json:"allowChanges"`
 }
 
 // Updates is how the app looks for new versions of itself. Whether it
@@ -819,11 +821,20 @@ func (c *Clash) validateListeners() error {
 	return errors.Join(errs...)
 }
 
+// Multiplication by a scheduling unit must not wrap time.Duration.
+const (
+	maxMinutes = int((1<<63 - 1) / time.Minute)
+	maxHours   = int((1<<63 - 1) / time.Hour)
+)
+
 func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	d := Defaults()
 	var errs []error
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
+	if !s.Agent.Enabled {
+		s.Agent.AllowChanges = false
+	}
 	if !oneOf(s.Theme, "system", "light", "dark") {
 		s.Theme = d.Theme
 	}
@@ -906,6 +917,9 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	if err := c.validateListeners(); err != nil {
 		errs = append(errs, err)
 	}
+	if c.GeoUpdateInterval < 0 || c.GeoUpdateInterval > maxHours {
+		c.GeoUpdateInterval = 0
+	}
 	c.Controller.AllowOrigins = cleanList(c.Controller.AllowOrigins)
 
 	if s.DNS.Profiles == nil {
@@ -913,13 +927,13 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	}
 	if s.Latency.URL == "" {
 		s.Latency.URL = d.Latency.URL
-	} else if u, err := url.Parse(s.Latency.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		bad("the test URL %q is not an http(s) URL", s.Latency.URL)
+	} else if !validLatencyURL(s.Latency.URL) {
+		bad("the test URL must be an http(s) URL without credentials")
 	}
 	if s.Latency.TimeoutMs < 100 || s.Latency.TimeoutMs > 60000 {
 		s.Latency.TimeoutMs = d.Latency.TimeoutMs
 	}
-	if s.Latency.AutoCheckMinutes < 1 {
+	if s.Latency.AutoCheckMinutes < 1 || s.Latency.AutoCheckMinutes > maxMinutes {
 		s.Latency.AutoCheckMinutes = d.Latency.AutoCheckMinutes
 	}
 	if s.Hotkeys.Bindings == nil {
@@ -933,7 +947,7 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	if !oneOf(s.Tray.Groups, "submenu", "inline", "off") {
 		s.Tray.Groups = d.Tray.Groups
 	}
-	if s.Lightweight.DelayMinutes < 1 {
+	if s.Lightweight.DelayMinutes < 1 || s.Lightweight.DelayMinutes > maxMinutes {
 		s.Lightweight.DelayMinutes = d.Lightweight.DelayMinutes
 	}
 	if !slices.Contains(UpdateIntervals, s.Updates.Interval) {
@@ -942,10 +956,10 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	if !oneOf(s.Logs.Level, "debug", "info", "warn", "error") {
 		s.Logs.Level = d.Logs.Level
 	}
-	if s.Logs.MaxSizeMB < 1 {
+	if s.Logs.MaxSizeMB < 1 || int64(s.Logs.MaxSizeMB) > (1<<63-1)>>20 {
 		s.Logs.MaxSizeMB = d.Logs.MaxSizeMB
 	}
-	if s.Logs.MaxFiles < 1 {
+	if s.Logs.MaxFiles < 1 || s.Logs.MaxFiles > 1000 {
 		s.Logs.MaxFiles = d.Logs.MaxFiles
 	}
 
@@ -994,7 +1008,7 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 		}
 		seenNames[p.Name] = true
 		if p.Control != "" {
-			if u, err := url.Parse(p.Control); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			if u, err := url.Parse(p.Control); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
 				bad("the control server %q is not a URL", p.Control)
 			}
 		}
@@ -1023,13 +1037,13 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	if sy.Dir == "" {
 		sy.Dir = d.Sync.Dir
 	}
-	if sy.IntervalMinutes < 0 {
+	if sy.IntervalMinutes < 0 || sy.IntervalMinutes > maxMinutes {
 		sy.IntervalMinutes = 0
 	}
 	if sy.URL != "" {
 		u, err := url.Parse(sy.URL)
 		switch {
-		case err != nil || u.Host == "":
+		case err != nil || u.Hostname() == "":
 			bad("the WebDAV address %q is not a URL", sy.URL)
 		case u.Scheme == "http" && !sy.AllowInsecure:
 			bad("the WebDAV address uses http://, which sends the password in the clear; use https:// or allow insecure connections")
@@ -1054,17 +1068,22 @@ func (s *Settings) normalize(previous []coreapi.Sequence) error {
 	}
 	sub.SubStore = strings.TrimRight(strings.TrimSpace(sub.SubStore), "/")
 	if sub.SubStore != "" {
-		if u, err := url.Parse(sub.SubStore); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		if u, err := url.Parse(sub.SubStore); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
 			bad("the Sub-Store address %q is not a URL", sub.SubStore)
 		}
 	}
 	if s.Backup.Keep < 1 {
 		s.Backup.Keep = d.Backup.Keep
 	}
-	if s.Backup.AutoIntervalHours < 0 {
+	if s.Backup.AutoIntervalHours < 0 || s.Backup.AutoIntervalHours > maxHours {
 		s.Backup.AutoIntervalHours = 0
 	}
 	return errors.Join(errs...)
+}
+
+func validLatencyURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && u.User == nil && oneOf(u.Scheme, "https", "http")
 }
 
 func uniqueStrings(in []string) []string {
@@ -1121,6 +1140,8 @@ type diskSettings struct {
 	ListenerCredentials []byte            `json:"listenerCredentials,omitempty"`
 	// Local disk marker only. A subsequent opt-out must survive every restart.
 	WindowsGuardDefaults bool `json:"windowsGuardDefaults,omitempty"`
+	// Old releases enabled the agent by default, not by explicit consent.
+	AgentConsent bool `json:"agentConsent"`
 }
 
 // Store the exposure switches alongside their credentials. Older clients
@@ -1180,6 +1201,9 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 	if err := json.Unmarshal(data, &disk); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if !disk.AgentConsent {
+		disk.Agent = Agent{}
+	}
 	// Older builds serialized guard=false, interval=30 even when untouched.
 	// Upgrade that default, not a customized interval or the proxy switch.
 	if runtime.GOOS == "windows" && !disk.WindowsGuardDefaults && !disk.SystemProxy.Guard && disk.SystemProxy.GuardInterval == 30 {
@@ -1210,13 +1234,16 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 	if err := disk.Clash.validateListeners(); err != nil {
 		return nil, err
 	}
-	sealedIDs := make(map[string]bool)
+	seenIDs := make(map[string]bool)
 	for i := range disk.EasyTier.Profiles {
 		p := &disk.EasyTier.Profiles[i]
-		if sealedIDs[p.ID] {
-			return nil, errors.New("ambiguous sealed EasyTier profile ID")
-		}
 		sealed, ok := disk.EasyTierConfigs[p.ID]
+		// Recovery may discard invalid empty metadata, never user TOML.
+		protected := ok || p.ConfigTOML != ""
+		if wasProtected, seen := seenIDs[p.ID]; (protected && !validEasyTierID(p.ID)) || (seen && (protected || wasProtected)) {
+			return nil, errors.New("invalid or duplicate protected EasyTier profile ID")
+		}
+		seenIDs[p.ID] = protected
 		if !ok {
 			if p.ConfigTOML != "" && sealer == nil {
 				return nil, errors.New("cannot migrate EasyTier configuration without a sealer")
@@ -1235,7 +1262,6 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 			return nil, errors.New("invalid sealed EasyTier configuration")
 		}
 		p.ConfigTOML = string(plain)
-		sealedIDs[p.ID] = true
 		delete(disk.EasyTierConfigs, p.ID)
 	}
 	if len(disk.EasyTierConfigs) != 0 {
@@ -1248,15 +1274,19 @@ func LoadWithSealer(path string, sealer *secure.Sealer) (*Store, error) {
 		if err := disk.recoverSettings(); err != nil {
 			return nil, fmt.Errorf("recover settings: %w", err)
 		}
-		if err := s.backupOriginal(data); err != nil {
-			return nil, fmt.Errorf("back up settings: %w", err)
-		}
 		migrate = true
 	}
 	if migrate {
+		// A credential migration also rewrites the whole document; retain
+		// even fields a newer version understands but this one does not.
+		archive, err := s.backupOriginal(data)
+		if err != nil {
+			return nil, fmt.Errorf("back up settings: %w", err)
+		}
 		if err := s.save(disk.Settings); err != nil {
 			return nil, fmt.Errorf("save migrated settings: %w", err)
 		}
+		s.pruneOriginals(archive)
 	}
 	s.cur = disk.Settings
 	return s, nil
@@ -1343,7 +1373,7 @@ func (s *Store) Replace(next Settings) (old, cur Settings, err error) {
 }
 
 func (s *Store) save(st Settings) error {
-	disk := diskSettings{Settings: st, EasyTierConfigs: make(map[string][]byte), WindowsGuardDefaults: runtime.GOOS == "windows"}
+	disk := diskSettings{Settings: st, EasyTierConfigs: make(map[string][]byte), WindowsGuardDefaults: runtime.GOOS == "windows", AgentConsent: true}
 	if creds := st.Clash.credentials(); s.sealer != nil && creds != (listenerCredentials{}) {
 		plain, err := json.Marshal(protectedListeners{Credentials: creds, AllowLAN: st.Clash.AllowLAN, LANAuth: st.Clash.LANAuth.Enabled, Controller: st.Clash.Controller.Enabled})
 		if err != nil {

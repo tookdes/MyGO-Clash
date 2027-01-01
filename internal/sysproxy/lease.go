@@ -155,16 +155,21 @@ func (c change) restoreValue(cur value) (value, bool) {
 
 var errExternalChange = errors.New("system proxy changed externally; leaving it untouched")
 
-// Set serializes the guard with the ordinary switches. An explicit guard
-// repair captures any new external value as the new restoration point.
+// Set explicitly takes over the current route or releases the lease.
 func (l *Lease) Set(p Proxy) error {
-	return l.set(context.Background(), p, nil)
+	return l.set(context.Background(), p, nil, false)
+}
+
+// Repair reasserts a guarded route without adopting a competing client's
+// settings as the restoration point. New targets still need a snapshot.
+func (l *Lease) Repair(p Proxy) error {
+	return l.set(context.Background(), p, nil, true)
 }
 
 // Restore joins all native work before returning. The quit callbacks can
-// share one deadline rather than starting a fresh macOS budget on retry.
+// share one deadline rather than starting a fresh native budget on retry.
 func (l *Lease) Restore(ctx context.Context) error {
-	return l.set(ctx, Proxy{}, nil)
+	return l.set(ctx, Proxy{}, nil, false)
 }
 
 // UpdateBypass is not a takeover. Compare the full native settings, not
@@ -175,7 +180,7 @@ func (l *Lease) UpdateBypass(previous Proxy, bypass []string) error {
 	}
 	p := previous
 	p.Bypass = bypass
-	return l.set(context.Background(), p, &previous)
+	return l.set(context.Background(), p, &previous, false)
 }
 
 func (l *Lease) beginOperation(ctx context.Context) func() {
@@ -183,12 +188,12 @@ func (l *Lease) beginOperation(ctx context.Context) func() {
 		return b.begin(ctx)
 	}
 	if b, ok := l.os.(*desktopBackend); ok {
-		return b.beginOperation()
+		return b.beginOperation(ctx)
 	}
 	return func() {}
 }
 
-func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy) error {
+func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy, repair bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -311,6 +316,11 @@ func (l *Lease) set(ctx context.Context, p Proxy, previous *Proxy) error {
 				if cur != want {
 					c.Prior = &cur
 				}
+			} else if repair && cur != want && k.Field != domains {
+				// Keep the first route, but never claim an external value as
+				// Prior: a crash before the write must leave it untouched.
+				// Standalone bypass keys remain independently editable.
+				c.Original = old[i].Original
 			}
 			next[i] = c
 		} else if cur != want {

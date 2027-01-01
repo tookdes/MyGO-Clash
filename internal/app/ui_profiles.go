@@ -33,20 +33,21 @@ type profilesPage struct {
 	errOpenVer *ui.Signal[uint64]
 
 	// The profile dialog: a new profile, or one's properties.
-	dialog     *ui.Signal[bool]
-	dlgUID     *ui.Signal[string]
-	dlgType    *ui.Signal[int] // remote, local
-	dlgName    *ui.Signal[string]
-	dlgDesc    *ui.Signal[string]
-	dlgURL     *ui.Signal[string]
-	dlgUA      *ui.Signal[string]
-	dlgWithPxy *ui.Signal[bool]
-	dlgAuto    *ui.Signal[bool]
-	dlgInsec   *ui.Signal[bool]
-	dlgIntvl   *ui.Signal[string]
-	dlgTO      *ui.Signal[string]
-	dlgBusy    *ui.Signal[bool]
-	dlgSuggst  int
+	dialog      *ui.Signal[bool]
+	dlgUID      *ui.Signal[string]
+	dlgType     *ui.Signal[int] // remote, local
+	dlgName     *ui.Signal[string]
+	dlgDesc     *ui.Signal[string]
+	dlgURL      *ui.Signal[string]
+	importDraft string // only clear an unchanged paste after successful download
+	dlgUA       *ui.Signal[string]
+	dlgWithPxy  *ui.Signal[bool]
+	dlgAuto     *ui.Signal[bool]
+	dlgInsec    *ui.Signal[bool]
+	dlgIntvl    *ui.Signal[string]
+	dlgTO       *ui.Signal[string]
+	dlgBusy     *ui.Signal[bool]
+	dlgSuggst   int
 
 	// The text editor: a profile's YAML, an extension's YAML or JavaScript.
 	edit     *ui.Signal[bool]
@@ -323,14 +324,21 @@ func (m *mainUI) profilesView() {
 				})
 			})
 			m.spinButton("qr", icWebcam, func() string { return m.T("profiles.importQRCode") }, s.qrBusy).Style(style.Width(34), style.Height(34)).OnClick(func() {
+				if s.qrBusy.Peek() || s.importing.Peek() {
+					return
+				}
 				s.qrBusy.Set(true)
+				var result *profileImport
 				m.run(locales.ProfilesImportFailed(), func() error {
-					pr, err := (Profiles{a}).ImportQRCode(context.Background())
-					if err == nil && pr != nil {
-						m.noticeImported(pr)
-					}
+					var err error
+					result, err = (Profiles{a}).importQRCode(context.Background())
 					return err
-				}, func(error) { s.qrBusy.Set(false) })
+				}, func(err error) {
+					s.qrBusy.Set(false)
+					if err == nil {
+						m.finishProfileImport(result, "")
+					}
+				})
 			})
 			m.iconButton("file", icFileUp, locales.ProfilesFromFile).Style(style.Width(34), style.Height(34)).OnClick(func() {
 				m.run(locales.ProfilesImportFailed(), func() error { _, err := (Profiles{a}).ImportFile(context.Background()); return err }, nil)
@@ -435,7 +443,7 @@ func cardGridItems[T any, K comparable, V ui.ListValue[T]](m *mainUI, key any, l
 }
 
 // A single URL stays on one line. Unlike TextInput, a TextArea preserves
-// line breaks in pasted share lists and local YAML for ImportText.
+// line breaks in pasted share lists and local YAML for importText.
 func profileImportInput(value *ui.Signal[string], submit func()) {
 	in := ui.TextArea(value).Lines(1, 4).Placeholder(locales.ProfilesUrlPlaceholder).OnSubmit(submit)
 	in.OnPaste(func(raw string) bool {
@@ -466,22 +474,43 @@ func (m *mainUI) importURL() {
 	s, a := &m.profs, m.a
 	draft := s.url.Peek()
 	text := strings.TrimSpace(draft)
-	if text == "" || s.importing.Peek() {
+	if text == "" || s.importing.Peek() || s.qrBusy.Peek() {
 		return
 	}
 	s.importing.Set(true)
+	var result *profileImport
 	m.run(locales.ProfilesImportFailed(), func() error {
-		pr, err := (Profiles{a}).ImportText(context.Background(), text)
-		if err == nil {
-			m.noticeImported(pr)
-		}
+		var err error
+		result, err = (Profiles{a}).importText(context.Background(), text)
 		return err
 	}, func(err error) {
 		s.importing.Set(false)
-		if err == nil && s.url.Peek() == draft {
-			s.url.Set("")
+		if err == nil {
+			m.finishProfileImport(result, draft)
 		}
 	})
+}
+
+// UI thread only. A late file picker must never replace an edited dialog
+// or implicitly use the proxy or direct route chosen for another profile.
+func (m *mainUI) finishProfileImport(result *profileImport, draft string) {
+	if result == nil {
+		return
+	}
+	s := &m.profs
+	if result.local != nil {
+		m.noticeImported(result.local)
+		if s.url.Peek() == draft {
+			s.url.Set("")
+		}
+		return
+	}
+	if result.remote == "" || s.dialog.Peek() || s.dlgBusy.Peek() || (draft != "" && s.url.Peek() != draft) {
+		return
+	}
+	m.openProfileDialog(nil)
+	s.dlgURL.Set(result.remote)
+	s.importDraft = draft
 }
 
 // noticeImported tells that a profile was imported, and how many of its
@@ -799,6 +828,7 @@ func (m *mainUI) openProfileDialog(pr *profiles.Profile) {
 	s := &m.profs
 	s.ensure()
 	s.dlgBusy.Set(false)
+	s.importDraft = ""
 	if pr == nil {
 		s.dlgUID.Set("")
 		s.dlgType.Set(0)
@@ -1009,6 +1039,7 @@ func (m *mainUI) profileDialog() {
 					opt.UpdateInterval, _ = strconv.Atoi(strings.TrimSpace(s.dlgIntvl.Peek()))
 					opt.TimeoutSeconds, _ = strconv.Atoi(strings.TrimSpace(s.dlgTO.Peek()))
 					name, desc, url, uid := s.dlgName.Peek(), s.dlgDesc.Peek(), strings.TrimSpace(s.dlgURL.Peek()), s.dlgUID.Peek()
+					draft := s.importDraft
 					remote := s.dlgType.Peek() == 0
 					typ := "remote"
 					if !remote {
@@ -1033,6 +1064,10 @@ func (m *mainUI) profileDialog() {
 					}, func(err error) {
 						s.dlgBusy.Set(false)
 						if err == nil {
+							if remote && uid == "" && draft != "" && draft == s.url.Peek() && strings.TrimSpace(draft) == url {
+								s.url.Set("")
+							}
+							s.importDraft = ""
 							s.dialog.Set(false)
 						}
 					})

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"syscall"
 )
 
 // coreSDDL is the security descriptor of the core's pipe (Windows only).
@@ -51,8 +52,8 @@ func connContext(ctx context.Context, c net.Conn) context.Context {
 	}
 	peer := Peer{}
 	_ = raw.Control(func(fd uintptr) {
-		if uid, err := peerUID(int(fd)); err == nil {
-			peer = Peer{UID: uid, Known: true}
+		if uid, pid, err := peerCredentials(int(fd)); err == nil {
+			peer = Peer{UID: uid, PID: pid, Known: true}
 		}
 	})
 	return context.WithValue(ctx, peerKey{}, peer)
@@ -67,6 +68,22 @@ func allowed(ctx context.Context, owner string) error {
 		return nil
 	}
 	return fmt.Errorf("user %d may not use this service, which belongs to user %s", p.UID, owner)
+}
+
+func trackPeer(pid int) (*launchOwner, error) {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return nil, err
+	}
+	// Linux uses pidfds when available. With only a PID, reuse can delay
+	// cleanup but never authorizes it: only a definite absence counts.
+	return &launchOwner{
+		exited: func() bool {
+			err := p.Signal(syscall.Signal(0))
+			return errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH)
+		},
+		release: func() { _ = p.Release() },
+	}, nil
 }
 
 func hideWindow(*exec.Cmd) {}

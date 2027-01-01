@@ -95,6 +95,7 @@ func (m *Manager) draft() diskIndex {
 	next := m.index
 	next.Items = slices.Clone(next.Items)
 	next.Retries = maps.Clone(next.Retries)
+	next.Unconfirmed = maps.Clone(next.Unconfirmed)
 	return next
 }
 
@@ -145,6 +146,18 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 			return secure.WriteFileAtomic(path, old, 0o600)
 		})
 	}
+	// Removing an item releases its hold. Edits of a held item, including
+	// a rollback, must be confirmed for the new bytes, never the old hash.
+	for uid := range next.Unconfirmed {
+		if !slices.ContainsFunc(next.Items, func(p Profile) bool { return p.UID == uid && p.Type == TypeRemote }) {
+			delete(next.Unconfirmed, uid)
+		}
+	}
+	for _, w := range writes {
+		if _, held := next.Unconfirmed[w.uid]; held && !w.prev {
+			next.hold(w.uid, w.data)
+		}
+	}
 	before := m.index
 	m.index = next
 	if err := m.saveIndex(); err != nil {
@@ -159,7 +172,19 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 			flight.stale = true
 		}
 	}
+	if u := m.pending; u != nil {
+		i := m.find(u.profile.UID)
+		if i < 0 || next.Current != u.profile.UID || !next.Items[i].SameSyncProperties(u.profile) {
+			m.pending = nil
+		}
+	}
 	for _, w := range writes {
+		if i := m.find(w.uid); i >= 0 && !next.Items[i].IsProfile() {
+			m.extensionRevision++
+		}
+		if u := m.pending; u != nil && (w.uid == u.profile.UID || globalItem(w.uid) || slices.ContainsFunc(ExtensionKinds, func(k string) bool { return u.profile.Option.Extension(k) == w.uid })) {
+			m.pending = nil
+		}
 		if flight := m.updating[w.uid]; flight != nil {
 			flight.stale = true
 		}

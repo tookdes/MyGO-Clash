@@ -47,10 +47,10 @@ func TestListenerPreflightAndPartialFailure(t *testing.T) {
 	}
 	defer l.Close()
 	cfg.General.MixedPort = l.Addr().(*net.TCPAddr).Port
-	if err := preflightListeners(t.Context(), cfg, &listener.Ports{}, "", ""); err == nil {
-		t.Fatal("busy port accepted")
+	if err := preflightListeners(t.Context(), cfg, &listener.Ports{}); err == nil || preflightStatus(err) != 409 || !strings.HasPrefix(err.Error(), "mixed TCP:") {
+		t.Fatal("busy TCP port not classified as a temporary mixed conflict", err)
 	}
-	if err := preflightListeners(t.Context(), cfg, &listener.Ports{MixedPort: cfg.General.MixedPort}, "", ""); err != nil {
+	if err := preflightListeners(t.Context(), cfg, &listener.Ports{MixedPort: cfg.General.MixedPort}); err != nil {
 		t.Fatal("tried to rebind live listener", err)
 	}
 	cfg.General.SocksPort = 8888
@@ -62,8 +62,8 @@ func TestListenerPreflightAndPartialFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if err := checkBind(t.Context(), "mixed", p.LocalAddr().String(), true); err == nil {
-		t.Fatal("busy UDP port accepted")
+	if err := checkBind(t.Context(), "mixed", p.LocalAddr().String(), true); err == nil || preflightStatus(err) != 409 || !strings.HasPrefix(err.Error(), "mixed UDP:") {
+		t.Fatal("busy UDP port not classified as a temporary mixed conflict", err)
 	}
 }
 

@@ -23,6 +23,7 @@ type wakeCore struct {
 	privileged atomic.Bool
 	failStart  atomic.Bool
 	failTun    atomic.Bool
+	failRead   atomic.Bool
 	applies    atomic.Int32
 }
 
@@ -71,6 +72,13 @@ func wakeApp(t *testing.T) (*App, *wakeCore) {
 		}
 		l.applies.Add(1)
 		fmt.Fprintf(w, `{"mixedPort":7897,"tunEnabled":%t}`, tun && !l.failTun.Load())
+	})
+	mux.HandleFunc("/configs", func(w http.ResponseWriter, r *http.Request) {
+		if l.failRead.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		fmt.Fprintf(w, `{"mixed-port":7897,"tun":{"enable":%t}}`, l.privileged.Load() && !l.failTun.Load())
 	})
 	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"proxies":{"G":{"type":"Selector","now":"B","all":["A","B"]}}}`)
@@ -129,7 +137,7 @@ func startForOS(a *App, goos string) error {
 }
 
 func TestWakeEndToEndRecovery(t *testing.T) {
-	for _, scenario := range []string{"darwin active", "darwin cold", "windows fallback", "darwin listener", "windows failed start", "resume burst"} {
+	for _, scenario := range []string{"darwin active", "darwin cold", "windows fallback", "darwin listener", "windows failed start", "legacy healthy"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			a, l := wakeApp(t)
@@ -153,17 +161,20 @@ func TestWakeEndToEndRecovery(t *testing.T) {
 				if err := startForOS(a, "darwin"); !errors.Is(err, context.DeadlineExceeded) || a.core.State().Mode != "service" || a.stopCoreRetry != nil || l.starts.Load() != 0 {
 					t.Fatalf("unexpected cold fallback: %v %+v", err, a.snapshot())
 				}
-			case "darwin active", "resume burst":
+			case "darwin active", "legacy healthy":
 				l.available.Store(true)
 				if err := startForOS(a, "darwin"); err != nil || !a.snapshot().Tun {
 					t.Fatalf("initial: %v %+v", err, a.snapshot())
 				}
-				if scenario == "resume burst" {
-					watch.Store(true)
-					for range 4 {
-						a.scheduleWake()
+				if scenario == "legacy healthy" {
+					before := a.core.Client()
+					l.available.Store(false)
+					a.startMu.Lock()
+					defer a.startMu.Unlock()
+					if err := a.recoverLiveTunLocked(before, a.tunEpoch.Load(), true); err != nil || !a.snapshot().Tun || a.core.Client() != before || l.starts.Load() != 1 || l.applies.Load() != 1 || a.stopCoreRetry != nil {
+						t.Fatalf("healthy legacy listener disturbed: %v %+v", err, a.snapshot())
 					}
-					break
+					return
 				}
 				before := a.core.Client()
 				l.available.Store(false)
@@ -205,6 +216,45 @@ func TestWakeEndToEndRecovery(t *testing.T) {
 	}
 }
 
+func TestWakeLegacyUnknownKeepsCore(t *testing.T) {
+	a, l := wakeApp(t)
+	if err := a.core.Start(a.ctx, a.coreLauncher("service")); err != nil || !a.snapshot().Tun {
+		t.Fatal("initial service", err, a.snapshot())
+	}
+	l.available.Store(true)
+	l.failRead.Store(true)
+	before := a.core.Client()
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	err := a.recoverLiveTunLocked(before, a.tunEpoch.Load(), true)
+	if !errors.Is(err, errTunProbe) || a.core.Client() != before || l.starts.Load() != 1 || l.applies.Load() != 1 || !a.snapshot().Ready || a.stopCoreRetry != nil {
+		t.Fatal("inconclusive legacy check triggered a replacement", err, a.snapshot())
+	}
+}
+
+func TestTunSlowRetryAfterMissingListener(t *testing.T) {
+	a, l := wakeApp(t)
+	l.available.Store(true)
+	l.failTun.Store(true)
+	if err := startForOS(a, "darwin"); !errors.Is(err, errTunUnavailable) {
+		t.Fatal(err)
+	}
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	session, c := a.core.Checks()
+	now, epoch := time.Now(), a.tunEpoch.Load()
+	next := now.Add(tunSlowRetry)
+	l.failTun.Store(false)
+	a.pollTunLocked(session, c, epoch, now.Add(30*time.Second), next)
+	if l.applies.Load() != 1 || a.snapshot().Tun {
+		t.Fatal("early full apply")
+	}
+	a.pollTunLocked(session, c, epoch, next, next)
+	if !a.snapshot().Tun || a.core.Client() != c || l.applies.Load() != 2 || l.starts.Load() != 1 {
+		t.Fatal("no in-place recovery after fast retries", a.snapshot())
+	}
+}
+
 func TestWakeTimeoutThenLateInterface(t *testing.T) {
 	t.Parallel()
 	a, l := wakeApp(t)
@@ -238,21 +288,26 @@ func TestWakeTimeoutThenLateInterface(t *testing.T) {
 	}
 	before := a.core.Client()
 	l.failTun.Store(true)
-	a.scheduleWake()
+	a.startMu.Lock()
+	err := a.recoverLiveTunLocked(before, a.tunEpoch.Load(), true)
+	a.startMu.Unlock()
+	if !errors.Is(err, errTunUnavailable) || a.snapshot().Tun {
+		t.Fatal("disabled legacy listener advertised as healthy", err, a.snapshot())
+	}
 	await := func(ch <-chan struct{}) {
 		t.Helper()
 		select {
 		case <-ch:
-		case <-time.After(12 * time.Second):
+		case <-time.After(16 * time.Second):
 			t.Fatalf("stalled: probes=%d starts=%d applies=%d state=%+v", statusCalls.Load(), l.starts.Load(), l.applies.Load(), a.snapshot())
 		}
 	}
 	await(probeLost)
 	a.startMu.Lock() // the wake probe must finish without a replacement
-	// This legacy helper reported only tunEnabled at apply time, not the
-	// actual OS device. Keep the mixed proxy but don't promise takeover.
+	// The legacy core explicitly reported TUN off. A helper timeout must
+	// not retire its working mixed listener or start another supervisor.
 	s := a.snapshot()
-	preserved := a.core.Client() == before && s.Ready && !s.Tun && s.ConfigError == errTunProbe.Error() && a.stopCoreRetry != nil && l.starts.Load() == 1
+	preserved := a.core.Client() == before && s.Ready && !s.Tun && s.ConfigError == errTunUnavailable.Error() && a.stopCoreRetry == nil && l.starts.Load() == 1
 	a.startMu.Unlock()
 	if !preserved {
 		t.Fatal("wake retired the active service on a transient timeout")
@@ -261,10 +316,9 @@ func TestWakeTimeoutThenLateInterface(t *testing.T) {
 	if s := a.snapshot(); !s.Ready || s.Tun || s.ConfigError != errTunUnavailable.Error() || s.Core.Mode != "service" || s.SystemProxy {
 		t.Fatalf("false takeover: %+v", s)
 	}
-	mixed := a.core.Client()
 	l.failTun.Store(false)
 	await(restored)
-	if s := a.snapshot(); !s.Ready || !s.Tun || s.SystemProxy || s.ConfigError != "" || a.core.Client() != mixed || l.starts.Load() != 2 || l.applies.Load() != 3 {
+	if s := a.snapshot(); !s.Ready || !s.Tun || s.SystemProxy || s.ConfigError != "" || a.core.Client() != before || l.starts.Load() != 1 || l.applies.Load() != 3 {
 		t.Fatalf("recovery restarted the core again or failed: %+v", s)
 	}
 }

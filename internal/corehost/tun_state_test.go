@@ -63,6 +63,22 @@ func TestRefreshOnlyActiveOwnedTun(t *testing.T) {
 	}
 }
 
+func TestReopenKeepsRevisionAndMixedRepairTarget(t *testing.T) {
+	h := new(host)
+	h.recordApply("config", &coreapi.ApplyResponse{
+		ID: "live", TunEnabled: new(true), TunState: &coreapi.TunState{Device: "owned"},
+		MixedError: "failed", MixedRepairPort: 7897,
+	})
+	rev := h.receipt.TunState.Revision
+	if h.reopenPort(rev) != 7897 {
+		t.Fatal("mixed failure invalidated an owned tunnel")
+	}
+	h.recordApply("next", &coreapi.ApplyResponse{TunEnabled: new(true), MixedRepairPort: 7898})
+	if h.reopenPort(rev) != 0 || h.reopenPort(coreapi.RuleRevision{ConfigHash: h.hash, AppliedAt: h.appliedAt}) != 0 {
+		t.Fatal("stale or externally supplied tunnel accepted")
+	}
+}
+
 func TestReopenTunRejectsStaleRevision(t *testing.T) {
 	h := &host{hash: "current", appliedAt: time.Now()}
 	for _, rev := range []coreapi.RuleRevision{{}, {ConfigHash: "other", AppliedAt: h.appliedAt}, {ConfigHash: h.hash, AppliedAt: h.appliedAt.Add(-time.Second)}} {

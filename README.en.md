@@ -136,7 +136,7 @@ Security:
 
 - Nothing listens on the network. The socket sits in the data directory, which only the user can enter (mode 0600), and every call carries a random token the app writes beside it at each start (`control.token`, 0600)
 - The controller secret, the LAN password, the WebDAV address and user name and the Tailscale control server read `[redacted]`; subscription URLs keep only their scheme and host, and URLs in errors and logs are masked too. A patch holding `[redacted]` is refused, so a mask is never written back
-- Off on new installations. Opt in under advanced settings; existing saved choices are preserved. Turn it off with `mygo-clash ctl set agent.enabled=false`. This is a device-only setting. Generic `ctl set` accepts local preferences only; change network settings and credentials in the app
+- Local control is off by default. Opt in again on the first upgrade to `1.2.5-test.8` under Advanced → Agents. Access starts read-only; confirm “Allow changes and network tests” separately to switch proxies, test latency or edit profiles. These permissions apply to all authorized local clients and do not sync. Generic `ctl set` accepts local preferences only and cannot grant access.
 - `--dev` (`ctl --dev …`, `mcp --dev`) talks to the development build
 
 ## Download

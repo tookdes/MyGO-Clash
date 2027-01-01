@@ -805,16 +805,52 @@ func (msgs Messages) AdvAgentControl() string {
 	return Catalog.Format(msgs.locale, "advAgentControl", nil)
 }
 
-// AdvAgentControlDesc says "Lets the mygo-clash ctl command line and AI agents through its MCP server drive the app on this computer"
+// AdvAgentControlDesc says "Let local mygo-clash ctl and MCP clients read status, settings, connections and logs"
 // in the language the app shows.
 func AdvAgentControlDesc() string {
 	return Catalog.Say("advAgentControlDesc", nil)
 }
 
-// AdvAgentControlDesc says "Lets the mygo-clash ctl command line and AI agents through its MCP server drive the app on this computer"
+// AdvAgentControlDesc says "Let local mygo-clash ctl and MCP clients read status, settings, connections and logs"
 // in the language of msgs.
 func (msgs Messages) AdvAgentControlDesc() string {
 	return Catalog.Format(msgs.locale, "advAgentControlDesc", nil)
+}
+
+// AdvAgentChanges says "Allow changes and network tests"
+// in the language the app shows.
+func AdvAgentChanges() string {
+	return Catalog.Say("advAgentChanges", nil)
+}
+
+// AdvAgentChanges says "Allow changes and network tests"
+// in the language of msgs.
+func (msgs Messages) AdvAgentChanges() string {
+	return Catalog.Format(msgs.locale, "advAgentChanges", nil)
+}
+
+// AdvAgentChangesDesc says "Clients can also change settings, switch proxies, import or delete profiles and interrupt connections. Only allow tru…"
+// in the language the app shows.
+func AdvAgentChangesDesc() string {
+	return Catalog.Say("advAgentChangesDesc", nil)
+}
+
+// AdvAgentChangesDesc says "Clients can also change settings, switch proxies, import or delete profiles and interrupt connections. Only allow tru…"
+// in the language of msgs.
+func (msgs Messages) AdvAgentChangesDesc() string {
+	return Catalog.Format(msgs.locale, "advAgentChangesDesc", nil)
+}
+
+// SettingsGuardContention says "Another app keeps changing the system proxy. Protection remains active and will retry less often."
+// in the language the app shows.
+func SettingsGuardContention() string {
+	return Catalog.Say("settingsGuardContention", nil)
+}
+
+// SettingsGuardContention says "Another app keeps changing the system proxy. Protection remains active and will retry less often."
+// in the language of msgs.
+func (msgs Messages) SettingsGuardContention() string {
+	return Catalog.Format(msgs.locale, "settingsGuardContention", nil)
 }
 
 // AdvAppLogLevel says "Log level"

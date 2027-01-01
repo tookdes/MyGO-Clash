@@ -12,6 +12,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -54,32 +55,61 @@ func validPeerIP(ip netip.Addr) bool {
 	return ip.Is4() && ip.IsGlobalUnicast() && !peerFakeRange.Contains(ip)
 }
 
-func (c *peerDNSCache) endpoints(info easynet.ConfigInfo, refresh context.Context) (addrs, hosts []string) {
+// Keep private names as explicit DIRECT / real-IP endpoints, but never
+// bootstrap them through public DNS or reuse a cached public answer.
+func publicPeerName(host string, privateZones ...string) bool {
+	if !validPeerHost(host) || !strings.Contains(host, ".") {
+		return false
+	}
+	host = strings.ToLower(host)
+	for _, zone := range []string{"et.net", "ts.net", "local", "localdomain", "lan", "internal", "intranet", "private", "corp", "home", "arpa", "onion", "i2p"} {
+		if host == zone || strings.HasSuffix(host, "."+zone) {
+			return false
+		}
+	}
+	for _, zone := range privateZones {
+		if host == zone || strings.HasSuffix(host, "."+zone) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *peerDNSCache) endpoints(info easynet.ConfigInfo, refresh context.Context, privateZones ...string) (addrs, hosts []string) {
 	for _, peer := range append(info.Peer, info.Peers...) {
 		u, err := url.Parse(peer.URI)
 		if err != nil || u.Scheme == "" {
 			continue
 		}
-		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		host := strings.TrimSuffix(u.Hostname(), ".")
 		if ip, err := netip.ParseAddr(host); err == nil {
 			if validPeerIP(ip) {
 				addrs = append(addrs, ip.Unmap().String()+"/32")
 			}
 		} else if validPeerHost(host) {
-			hosts = append(hosts, host)
+			hosts = append(hosts, strings.ToLower(host))
 		}
 	}
 	slices.Sort(hosts)
 	hosts = slices.Compact(hosts)
 	if c != nil && len(hosts) != 0 {
-		if refresh != nil {
-			c.refresh(refresh, hosts)
+		var public []string
+		for _, host := range hosts {
+			if publicPeerName(host, privateZones...) {
+				public = append(public, host)
+			}
+		}
+		if refresh != nil && len(public) > 0 {
+			c.refresh(refresh, public)
 		}
 		c.mu.Lock()
 		now := c.clock()
-		for _, host := range hosts {
+		remaining := maxLearnedRoutes
+		for _, host := range public {
 			if entry := c.entries[host]; now.Before(entry.expires) {
-				addrs = append(addrs, entry.routes...)
+				n := min(remaining, len(entry.routes))
+				addrs = append(addrs, entry.routes[:n]...)
+				remaining -= n
 			}
 		}
 		c.mu.Unlock()
@@ -145,6 +175,11 @@ func (c *peerDNSCache) refreshHost(parent, ctx context.Context, host string) {
 			routes = append(routes, ip.Unmap().String()+"/32")
 		}
 	}
+	slices.Sort(routes)
+	routes = slices.Compact(routes)
+	if len(routes) > 32 {
+		routes = slices.Clone(routes[:32])
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry.inFlight = false
@@ -161,6 +196,15 @@ func (c *peerDNSCache) refreshHost(parent, ctx context.Context, host string) {
 }
 
 func directPeerLookup(ctx context.Context, host string) []netip.Addr {
+	if !publicPeerName(host) {
+		return nil
+	}
+	// An unknown single-label suffix is usually a private DNS root.
+	// Multi-label PSL entries (e.g. dynamic DNS providers) are public
+	// even when they are in the private section rather than ICANN's.
+	if suffix, icann := publicsuffix.PublicSuffix(strings.ToLower(host)); !icann && !strings.Contains(suffix, ".") {
+		return nil
+	}
 	for _, server := range []string{"223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53", "1.1.1.1:53"} {
 		if ctx.Err() != nil {
 			break

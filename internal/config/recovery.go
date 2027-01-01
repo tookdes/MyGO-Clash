@@ -3,14 +3,18 @@ package config
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
@@ -21,28 +25,89 @@ import (
 // never write a second plaintext copy of a legacy secret during migration.
 const recoveryLabel = "settings/pre-repair"
 
-func (s *Store) backupOriginal(data []byte) error {
-	path := fmt.Sprintf("%s.pre-repair-%x.bak", s.path, sha256.Sum256(data))
-	if info, err := os.Lstat(path); err == nil {
-		// Retrying after an interrupted migration must not overwrite a
-		// previous archive, including one sealed under another key.
-		if info.Mode().IsRegular() {
-			old, err := os.ReadFile(path)
-			if err == nil && s.sealer != nil {
-				old, err = s.sealer.Unseal(old, recoveryLabel)
+const recoveryKeep = 5
+
+var recoveryName = regexp.MustCompile(`^([0-9a-f]{64})(?:-[1-9][0-9]*)?\.bak$`)
+
+func (s *Store) backupOriginal(data []byte) (string, error) {
+	base := fmt.Sprintf("%s.pre-repair-%x", s.path, sha256.Sum256(data))
+	stored := data
+	if s.sealer != nil {
+		stored = s.sealer.Seal(data, recoveryLabel)
+	}
+	for n := 0; ; n++ {
+		path := base + ".bak"
+		if n > 0 {
+			path = fmt.Sprintf("%s-%d.bak", base, n)
+		}
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			err = secure.CreateFileAtomic(path, stored)
+			if errors.Is(err, os.ErrExist) {
+				continue // another writer got the name first
 			}
-			if err == nil && bytes.Equal(old, data) {
-				return nil
+			return path, err
+		}
+		if err != nil {
+			return "", err
+		}
+		// A collision (including a symlink, damaged or foreign archive)
+		// neither authorizes replacement nor prevents a fresh backup.
+		if info.Mode().IsRegular() && info.Size() == int64(len(stored)) {
+			if old, err := s.readOriginal(path); err == nil && bytes.Equal(old, data) {
+				return path, nil
 			}
 		}
-		return errors.New("recovery archive already exists: " + path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
+}
+
+func (s *Store) readOriginal(path string) ([]byte, error) {
 	if s.sealer != nil {
-		return s.sealer.WriteFile(path, data, recoveryLabel)
+		return s.sealer.ReadFile(path, recoveryLabel)
 	}
-	return secure.WriteFileAtomic(path, data, 0600)
+	return os.ReadFile(path)
+}
+
+// Only run after the repaired settings have committed. Never count unknown,
+// damaged or foreign files towards the limit, or evict the current original.
+func (s *Store) pruneOriginals(current string) {
+	dir, prefix := filepath.Dir(s.path), filepath.Base(s.path)+".pre-repair-"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var older []os.FileInfo
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok || entry.Name() == filepath.Base(current) || !recoveryName.MatchString(suffix) {
+			continue
+		}
+		if info, err := os.Lstat(filepath.Join(dir, entry.Name())); err == nil && info.Mode().IsRegular() {
+			older = append(older, info)
+		}
+	}
+	if len(older) < recoveryKeep {
+		return
+	}
+	slices.SortStableFunc(older, func(a, b os.FileInfo) int { return b.ModTime().Compare(a.ModTime()) })
+	keep := recoveryKeep - 1
+	for _, info := range older {
+		path := filepath.Join(dir, info.Name())
+		data, err := s.readOriginal(path)
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != info.Name()[len(prefix):len(prefix)+64] {
+			continue
+		}
+		if obj := bytes.TrimSpace(data); len(obj) == 0 || obj[0] != '{' || !utf8.Valid(obj) || !json.Valid(obj) {
+			continue
+		}
+		if keep > 0 {
+			keep--
+			continue
+		}
+		if now, err := os.Lstat(path); err == nil && os.SameFile(info, now) && now.ModTime().Equal(info.ModTime()) && now.Size() == info.Size() {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 // Only for decoded local files after listener validation and successful
@@ -64,9 +129,9 @@ func (s *Settings) recoverSettings() error {
 	})
 	validURL := func(raw string) bool {
 		u, err := url.Parse(raw)
-		return err == nil && u.Host != "" && oneOf(u.Scheme, "https", "http")
+		return err == nil && u.Hostname() != "" && oneOf(u.Scheme, "https", "http")
 	}
-	if !validURL(s.Latency.URL) {
+	if !validLatencyURL(s.Latency.URL) {
 		s.Latency.URL = d.Latency.URL
 	}
 	if !validURL(s.Subscriptions.SubStore) {

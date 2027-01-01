@@ -6,6 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
+
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
@@ -50,7 +53,14 @@ func ApplyTailscale(cfg *yamlx.Map, t Tailnet) []LogEntry {
 	if t.Mode == "embedded" {
 		routes = append(routes, t.Routes...)
 	}
-	return applyTailnet(cfg, t, routes)
+	var logs []LogEntry
+	for _, raw := range t.Suffixes {
+		if _, ok := MeshSuffix(raw); !ok {
+			logs = append(logs, LogEntry{"warn", "ignored invalid or public tailnet DNS suffix"})
+			break
+		}
+	}
+	return append(logs, applyTailnet(cfg, t, routes)...)
 }
 
 func applyTailnet(cfg *yamlx.Map, t Tailnet, routes []string) []LogEntry {
@@ -106,11 +116,30 @@ func applyTailnet(cfg *yamlx.Map, t Tailnet, routes []string) []LogEntry {
 	return logs
 }
 
+// MeshSuffix is shared by standalone and coexistence rules, DNS policies
+// and fake-IP filters. Validate before folding descendants into ts.net.
+func MeshSuffix(raw string) (string, bool) {
+	s := strings.TrimSuffix(raw, ".")
+	if !ValidMeshHost(s) {
+		return "", false
+	}
+	s = strings.ToLower(s)
+	if s == "ts.net" || s == "et.net" {
+		return s, true
+	}
+	if ascii, err := idna.Lookup.ToASCII(s); err != nil || ascii != s {
+		return "", false
+	}
+	if _, err := publicsuffix.EffectiveTLDPlusOne(s); err != nil || strings.Trim(s[strings.LastIndexByte(s, '.')+1:], "0123456789") == "" {
+		return "", false
+	}
+	return s, true
+}
+
 func suffixes(t Tailnet) []string {
 	out := []string{"ts.net"}
-	for _, s := range t.Suffixes {
-		s = strings.Trim(strings.ToLower(s), ".")
-		if s != "" && !slices.Contains(out, s) && !strings.HasSuffix(s, ".ts.net") {
+	for _, raw := range t.Suffixes {
+		if s, ok := MeshSuffix(raw); ok && !slices.Contains(out, s) && !strings.HasSuffix(s, ".ts.net") {
 			out = append(out, s)
 		}
 	}

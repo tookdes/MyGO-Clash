@@ -29,12 +29,8 @@ func (ServiceLauncher) Mode() string { return "service" }
 func (l ServiceLauncher) Start(ctx context.Context, boot coreapi.Bootstrap) (Process, error) {
 	req := service.StartRequest{LogLevel: boot.LogLevel, Nonce: rand.Text()}
 	st, err := l.Client.StartCore(ctx, req)
-	p := &serviceProc{client: l.Client, done: make(chan struct{}), coreID: req.CoreID(), pending: true, unowned: true}
-	if err == nil && st.CoreRunning && st.CorePID > 0 && st.CoreID == "" {
-		// Older services can establish ownership only by a direct reply.
-		p.coreID, p.pending, p.unowned = "", false, false
-		p.pid, p.servicePID, p.serviceStart = st.CorePID, st.PID, st.StartedAt
-	} else if err == nil {
+	p := &serviceProc{client: l.Client, done: make(chan struct{}), revoked: make(chan struct{}), coreID: req.CoreID(), pending: true, unowned: true}
+	if err == nil {
 		if idle, owned := p.observe(st); idle {
 			return nil, errors.New("service has no running core")
 		} else if !owned {
@@ -60,7 +56,7 @@ func (l ServiceLauncher) Start(ctx context.Context, boot coreapi.Bootstrap) (Pro
 
 type serviceControl interface {
 	Status(context.Context) (service.Status, error)
-	StopCore(context.Context, int) error
+	StopCoreInstance(context.Context, int, string) error
 }
 
 type serviceProc struct {
@@ -71,31 +67,75 @@ type serviceProc struct {
 	servicePID   int
 	serviceStart time.Time
 	done         chan struct{}
+	revoked      chan struct{} // replacement or external stop, not a crash
 
 	mu       sync.Mutex
+	control  *coreapi.Client
 	unowned  bool
 	err      error
 	stopping bool
 	once     sync.Once
 }
 
-// StartCore stops any incumbent. A replacement therefore revokes ownership
-// permanently but must keep blocking launches until the service is idle.
+// A replacement permanently revokes ownership. Keep the process guard
+// until idle, but immediately withdraw access to the reusable socket.
 func (p *serviceProc) observe(st service.Status) (idle, owned bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	idle = !st.CoreRunning && st.CorePID == 0
-	matches := st.CoreID == p.coreID && (p.coreID == "" ||
-		(st.Revision == service.Revision && st.UpdateKey == service.UpdateKey && st.Updates == (service.UpdateKey != "")))
+	idle = !st.CoreRunning && st.CorePID == 0 && st.CoreID == ""
+	matches := p.coreID != "" && st.CoreID == p.coreID && st.Revision == service.Revision &&
+		st.UpdateKey == service.UpdateKey && st.Updates == (service.UpdateKey != "")
 	if p.pending {
 		p.pending = false
 		p.pid, p.servicePID, p.serviceStart = st.CorePID, st.PID, st.StartedAt
 		p.unowned = !matches || p.coreID == "" || !st.CoreRunning || st.CorePID <= 0 || st.PID <= 0 || st.StartedAt.IsZero()
 	}
-	if idle || !matches || st.PID != p.servicePID || !st.StartedAt.Equal(p.serviceStart) || (st.CorePID > 0 && st.CorePID != p.pid) {
+	sameService := st.PID == p.servicePID && st.StartedAt.Equal(p.serviceStart)
+	owned = !p.unowned && matches && sameService && st.CoreRunning && st.CorePID == p.pid && p.pid > 0
+	if !owned {
+		if !idle || (!p.unowned && !p.stopping && (!sameService || st.CoreError == "")) {
+			p.revokeLocked()
+		}
 		p.unowned = true
+		if p.control != nil {
+			p.control.Close()
+			p.control = nil
+		}
 	}
-	return idle, !p.unowned && st.CoreRunning && st.CorePID == p.pid && p.pid > 0
+	return idle, owned
+}
+
+func (p *serviceProc) lostOwnership() bool {
+	select {
+	case <-p.revoked:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *serviceProc) revokeLocked() {
+	p.unowned = true
+	if p.revoked != nil && !p.lostOwnership() {
+		close(p.revoked)
+	}
+}
+
+// Health can identify a PID, not a launch. Check the service's own
+// generation again before publishing a client or sending configuration.
+func (p *serviceProc) bindControl(ctx context.Context, c *coreapi.Client) error {
+	st, err := p.client.Status(ctx)
+	if err != nil {
+		return err
+	}
+	_, owned := p.observe(st)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !owned || p.unowned {
+		return errors.New("service core ownership lost")
+	}
+	p.control = c
+	return nil
 }
 
 // watch asks the service about the core until it is gone.
@@ -164,9 +204,6 @@ func (p *serviceProc) verifiedLaunch() bool {
 }
 
 func (p *serviceProc) Stop(ctx context.Context) error {
-	p.mu.Lock()
-	p.stopping = true
-	p.mu.Unlock()
 	st, err := p.client.Status(ctx)
 	if err != nil {
 		return err
@@ -175,17 +212,14 @@ func (p *serviceProc) Stop(ctx context.Context) error {
 		if !owned {
 			return errors.New("service core ownership unknown")
 		}
-		if p.coreID != "" {
-			guard, ok := p.client.(interface {
-				StopCoreInstance(context.Context, int, string) error
-			})
-			if !ok {
-				return errors.New("service client cannot stop a specific launch")
-			}
-			err = guard.StopCoreInstance(ctx, st.CorePID, p.coreID)
-		} else {
-			err = p.client.StopCore(ctx, st.CorePID)
+		p.mu.Lock()
+		if p.unowned {
+			p.mu.Unlock()
+			return errors.New("service core ownership lost")
 		}
+		p.stopping = true
+		p.mu.Unlock()
+		err = p.client.StopCoreInstance(ctx, st.CorePID, p.coreID)
 		if err != nil {
 			return err
 		}

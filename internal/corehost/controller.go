@@ -7,10 +7,12 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/metacubex/chi"
 	mhttp "github.com/metacubex/http"
 	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/log"
 )
@@ -42,11 +44,13 @@ func dashboard(routes []chi.Route, c controller) mhttp.Handler {
 	}
 	for _, rt := range routes {
 		switch rt.Pattern {
-		case "/", "/logs", "/traffic", "/memory", "/version":
+		case "/logs":
+			r.Get(rt.Pattern, streamLogs)
+		case "/", "/traffic", "/memory", "/version":
 			if get := rt.Handlers["GET"]; get != nil {
 				r.Method("GET", rt.Pattern, get)
 			}
-		case "/configs/*", "/proxies/*", "/group/*", "/rules/*", "/connections/*", "/providers/proxies/*", "/providers/rules/*", "/cache/*", "/dns/*", "/storage/*", "/upgrade/*":
+		case "/configs/*", "/proxies/*", "/group/*", "/rules/*", "/connections/*", "/providers/proxies/*", "/providers/rules/*", "/cache/*", "/dns/*":
 			if sub, ok := rt.SubRoutes.(mhttp.Handler); ok {
 				r.Mount(strings.TrimSuffix(rt.Pattern, "/*"), sub)
 			}
@@ -57,9 +61,25 @@ func dashboard(routes []chi.Route, c controller) mhttp.Handler {
 
 type dashboardConn struct{}
 
+func dashboardConfig(c *config.Controller) controller {
+	if c == nil || c.ExternalController == "" {
+		return controller{}
+	}
+	return controller{Addr: c.ExternalController, Secret: c.Secret, Origins: c.Cors.AllowOrigins, Private: c.Cors.AllowPrivateNetwork}
+}
+
+// Hold the real listener across ApplyConfig. Never leave the previous
+// controller open with stale credentials after committing a change.
+func (h *host) prepareTCP(ctx context.Context, c controller) (net.Listener, error) {
+	if c.Addr == "" || c.Addr == h.ctrl.Addr {
+		return nil, nil
+	}
+	return inbound.NewListenConfig().Listen(ctx, "tcp", c.Addr)
+}
+
 // Serialized by applyMu. ReCreateServer also tears down unix/pipe servers,
 // so only call it once at bootstrap; own the optional TCP listener here.
-func (h *host) updateTCP(c controller) error {
+func (h *host) updateTCP(c controller, l net.Listener) error {
 	if c.Addr == h.ctrl.Addr && c.Secret == h.ctrl.Secret && slices.Equal(c.Origins, h.ctrl.Origins) && c.Private == h.ctrl.Private {
 		return nil
 	}
@@ -70,15 +90,20 @@ func (h *host) updateTCP(c controller) error {
 	if c.Addr == "" {
 		return nil
 	}
-	lc := inbound.NewListenConfig()
-	lc.SetRouteMark(0)
-	l, err := lc.Listen(h.life, "tcp", c.Addr)
-	if err != nil {
-		return err
+	if l == nil { // same-address secret or CORS rotation: fail closed
+		var err error
+		l, err = h.prepareTCP(h.life, c)
+		if err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithCancel(h.life)
 	api := dashboard(h.public, c)
 	s := &mhttp.Server{
+		// Bound incomplete headers and idle keep-alives, not live streams.
+		MaxHeaderBytes:    32 << 10,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, dashboardConn{}, conn)
 		},

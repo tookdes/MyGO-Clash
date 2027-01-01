@@ -30,16 +30,25 @@ type tunTrust struct {
 // sync puts TUN's interface, if TUN is on, in the trusted zone, and takes
 // out the one put there before if it changed.
 func (t *tunTrust) sync(ctx context.Context, device string) {
-	if !isPrivileged() || ctx.Err() != nil {
+	if !isPrivileged() {
 		return
 	}
+	t.schedule(ctx, device, t.set)
+}
+
+func (t *tunTrust) schedule(ctx context.Context, device string, set func(context.Context, string)) {
 	// Snapshot the listener under executorMu, never from a delayed worker.
-	t.want.Store(&device)
+	// Keep only one pending job, even when firewall-cmd stalls and Mixed
+	// recovery repeatedly verifies the same still-active tunnel.
+	if ctx.Err() != nil || t.want.Swap(&device) != nil {
+		return
+	}
 	go func() {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		want := t.want.Swap(nil)
 		if ctx.Err() == nil {
-			t.set(ctx, *t.want.Load())
+			set(ctx, *want)
 		}
 	}()
 }

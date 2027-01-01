@@ -59,36 +59,7 @@ type Sealer struct {
 // use. service names the app in the keyring; dataDir holds the key's file
 // on systems without a keyring.
 func Open(service, dataDir string) (*Sealer, error) {
-	return openWithKeyrings(DefaultKeyring(service, dataDir), FileKeyring(dataDir))
-}
-
-func openWithKeyrings(kr, fkr Keyring) (*Sealer, error) {
-	key, err := kr.Get("master-key")
-	if err == nil {
-		return NewSealer(key, kr)
-	}
-	// A previous fallback may be the only key that opens the data.
-	fk, ferr := fkr.Get("master-key")
-	if ferr == nil {
-		return NewSealer(fk, fkr)
-	}
-	if !errors.Is(ferr, ErrNotFound) {
-		return nil, fmt.Errorf("read the master key from file: %w", ferr)
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return nil, fmt.Errorf("read the master key from %s: %w", kr.Name(), err)
-	}
-	key = make([]byte, keySize)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
-	if err := kr.Set("master-key", key); err != nil {
-		if ferr := fkr.Set("master-key", key); ferr != nil {
-			return nil, fmt.Errorf("store the master key: %w", errors.Join(err, ferr))
-		}
-		kr = fkr
-	}
-	return NewSealer(key, kr)
+	return openWithKeyrings(DefaultKeyring(service, dataDir), fileKeyring{dir: dataDir})
 }
 
 // NewSealer returns a sealer of a 32-byte key.
@@ -162,6 +133,16 @@ func (s *Sealer) ReadFile(path, label string) ([]byte, error) {
 // WriteFileAtomic writes a file through a temporary file and a rename, so
 // that readers never see half of it.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeAtomic(path, data, perm, RenameAtomic)
+}
+
+// CreateFileAtomic publishes a private file only if the name is still free.
+// A failed or interrupted write can never truncate an existing key or archive.
+func CreateFileAtomic(path string, data []byte) error {
+	return writeAtomic(path, data, 0600, os.Link)
+}
+
+func writeAtomic(path string, data []byte, perm os.FileMode, publish func(string, string) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -190,7 +171,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.Chmod(tmp, perm); err != nil {
 		return err
 	}
-	return RenameAtomic(tmp, path)
+	return publish(tmp, path)
 }
 
 // Secrets is a small sealed store of named secrets: passwords, keys,

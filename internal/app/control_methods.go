@@ -95,10 +95,11 @@ func ctlStatus(ctx context.Context, a *App, _ json.RawMessage) (any, error) {
 	s := a.snapshot()
 	st := agentStatus{
 		App: a.name, Version: Version, Core: a.core.State(),
-		SystemProxy: s.SystemProxy, SystemProxyError: s.SystemProxyError, Tun: s.Tun, TunAvailable: s.TunAvailable,
+		SystemProxy: s.SystemProxy, SystemProxyError: maskLogPayload(s.SystemProxyError), Tun: s.Tun, TunAvailable: s.TunAvailable,
 		Mode: s.Mode, Profile: agentRef{s.ProfileUID, s.ProfileName}, MixedPort: s.MixedPort,
-		ConfigError: agent.ScrubURLs(s.ConfigError), Lightweight: s.Lightweight,
+		ConfigError: maskLogPayload(s.ConfigError), Lightweight: s.Lightweight,
 	}
+	st.Core.Error = maskLogPayload(st.Core.Error)
 	if t, ok := a.traffic.Last(); ok {
 		st.Speed = &agentSpeed{t.Up, t.Down}
 	}

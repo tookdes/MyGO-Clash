@@ -9,24 +9,38 @@ import (
 )
 
 // DefaultKeyring returns the desktop's Secret Service (GNOME Keyring,
-// KWallet), falling back to a file when the session has none.
+// KWallet). A failed connection is not evidence that the key is missing.
 func DefaultKeyring(service, dataDir string) Keyring {
 	if forceFile() {
 		return FileKeyring(dataDir)
 	}
+	return connectSecretService(service)
+}
+
+func connectSecretService(service string) secretService {
 	conn, err := dbus.SessionBus()
 	if err != nil {
-		return FileKeyring(dataDir)
+		return secretService{service: service, unavailable: fmt.Errorf("%w: %w", errNoSecretService, err)}
 	}
 	var owner string
 	if err := conn.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, ssName).Store(&owner); err != nil {
 		// Activate the service when it is installed but not running.
-		var ok bool
-		if err := conn.BusObject().Call("org.freedesktop.DBus.StartServiceByName", 0, ssName, uint32(0)).Store(&ok); err != nil {
-			return FileKeyring(dataDir)
+		var result uint32
+		if err := conn.BusObject().Call("org.freedesktop.DBus.StartServiceByName", 0, ssName, uint32(0)).Store(&result); err != nil {
+			return secretService{service: service, unavailable: fmt.Errorf("%w: %w", errNoSecretService, err)}
 		}
 	}
 	return secretService{conn: conn, service: service}
+}
+
+// SessionBus reuses an open shared connection or obtains a fresh one.
+// Resolve once at each operation boundary. Never replay a CreateItem or
+// Delete after losing its reply, or move a session path to a new bus.
+func (k secretService) live() secretService {
+	if k.conn != nil && !k.conn.Connected() {
+		return connectSecretService(k.service)
+	}
+	return k
 }
 
 const (
@@ -40,8 +54,9 @@ const (
 )
 
 type secretService struct {
-	conn    *dbus.Conn
-	service string
+	conn        *dbus.Conn
+	service     string
+	unavailable error
 }
 
 // ssSecret is the Secret structure of the Secret Service API.
@@ -57,6 +72,9 @@ func (k secretService) attrs(account string) map[string]string {
 }
 
 func (k secretService) session() (dbus.ObjectPath, error) {
+	if k.unavailable != nil {
+		return "", k.unavailable
+	}
 	var out dbus.Variant
 	var path dbus.ObjectPath
 	err := k.conn.Object(ssName, ssPath).Call(ssIface+".OpenSession", 0, "plain", dbus.MakeVariant("")).Store(&out, &path)
@@ -64,10 +82,16 @@ func (k secretService) session() (dbus.ObjectPath, error) {
 }
 
 func (k secretService) find(account string) (dbus.ObjectPath, error) {
+	if k.unavailable != nil {
+		return "", k.unavailable
+	}
 	svc := k.conn.Object(ssName, ssPath)
 	var unlocked, locked []dbus.ObjectPath
 	if err := svc.Call(ssIface+".SearchItems", 0, k.attrs(account)).Store(&unlocked, &locked); err != nil {
 		return "", err
+	}
+	if account == masterAccount && len(unlocked)+len(locked) > 1 {
+		return "", errors.New("multiple master keys in Secret Service")
 	}
 	if len(unlocked) > 0 {
 		return unlocked[0], nil
@@ -110,7 +134,10 @@ func (k secretService) prompt(path dbus.ObjectPath) error {
 	timeout := time.After(2 * time.Minute)
 	for {
 		select {
-		case sig := <-ch:
+		case sig, ok := <-ch:
+			if !ok || sig == nil {
+				return errors.New("Secret Service disconnected")
+			}
 			if sig.Path != path || sig.Name != promptIface+".Completed" {
 				continue
 			}
@@ -127,6 +154,7 @@ func (k secretService) prompt(path dbus.ObjectPath) error {
 }
 
 func (k secretService) Get(account string) ([]byte, error) {
+	k = k.live()
 	item, err := k.find(account)
 	if err != nil {
 		return nil, err
@@ -144,6 +172,7 @@ func (k secretService) Get(account string) ([]byte, error) {
 }
 
 func (k secretService) Set(account string, secret []byte) error {
+	k = k.live()
 	sess, err := k.session()
 	if err != nil {
 		return err
@@ -156,13 +185,15 @@ func (k secretService) Set(account string, secret []byte) error {
 	}
 	s := ssSecret{Session: sess, Value: secret, ContentType: "application/octet-stream"}
 	var item, prompt dbus.ObjectPath
-	call := coll.Call(collIface+".CreateItem", 0, props, s, true)
+	// Do not replace a master key which appeared since SearchItems.
+	replace := account != masterAccount
+	call := coll.Call(collIface+".CreateItem", 0, props, s, replace)
 	if call.Err != nil {
 		// The default collection may be locked.
 		if err := k.unlock([]dbus.ObjectPath{defaultAlias}); err != nil {
 			return call.Err
 		}
-		call = coll.Call(collIface+".CreateItem", 0, props, s, true)
+		call = coll.Call(collIface+".CreateItem", 0, props, s, replace)
 		if call.Err != nil {
 			return call.Err
 		}
@@ -180,6 +211,7 @@ func (k secretService) Set(account string, secret []byte) error {
 }
 
 func (k secretService) Delete(account string) error {
+	k = k.live()
 	item, err := k.find(account)
 	if errors.Is(err, ErrNotFound) {
 		return nil

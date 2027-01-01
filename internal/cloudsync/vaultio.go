@@ -77,12 +77,12 @@ func ReadVault(ctx context.Context, c *webdav.Client, dir string) (VaultMeta, er
 		return meta.VaultMeta, nil
 	}
 	e := vaultEngine(c, dir)
-	unlock, err := e.lock(ctx)
+	l, err := e.lock(ctx)
 	if err != nil {
 		return VaultMeta{}, err
 	}
-	defer unlock()
-	v, _, err := e.lockedVault(ctx)
+	defer l.release()
+	v, _, err := e.lockedVault(l)
 	return v, err
 }
 
@@ -91,12 +91,12 @@ func ReadVault(ctx context.Context, c *webdav.Client, dir string) (VaultMeta, er
 // passphrase.
 func ChangePassphrase(ctx context.Context, c *webdav.Client, dir string, keys *Keys, passphrase string) error {
 	e := vaultEngine(c, dir)
-	unlock, err := e.lock(ctx)
+	l, err := e.lock(ctx)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	meta, data, err := e.lockedVault(ctx)
+	defer l.release()
+	meta, data, err := e.lockedVault(l)
 	if err != nil {
 		return err
 	}
@@ -108,7 +108,7 @@ func ChangePassphrase(ctx context.Context, c *webdav.Client, dir string, keys *K
 		return err
 	}
 	out, _ := json.MarshalIndent(meta, "", "  ")
-	return e.replaceVault(ctx, data, out)
+	return e.replaceVault(l, data, out)
 }
 
 // exported is the format of backups exported to a file: a vault of its

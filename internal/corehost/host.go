@@ -30,6 +30,7 @@ import (
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
@@ -84,27 +85,31 @@ type host struct {
 	started time.Time
 	node    *tailnet.Node
 
-	applyMu sync.Mutex
+	applyMu     sync.Mutex
+	blockedBind *bindConflict // guarded by applyMu; just the last rejected socket
 
 	// Shutdown only needs to exclude live listener changes, not downloads,
 	// parsing, mesh startup, sequence workers or HTTP response writes.
 	executorMu sync.Mutex
 
-	geo       geoStore
-	etExt     *easynet.External
-	sequences atomic.Pointer[sequenceManager]
-	stateMu   sync.RWMutex // never held during parsing, downloads or network operations
-	stage     string
-	hash      string
-	appliedAt time.Time
-	receipt   *coreapi.ApplyResponse // immutable, guarded by stateMu; never retain request credentials
-	dnsListen string                 // guarded by applyMu
-	tsName    string
-	unregDNS  func()
-	ctrl      controller
-	public    []chi.Route // mihomo routes captured before registering /mygo
-	stopTCP   func()
-	trust     tunTrust
+	geo                     geoStore
+	etExt                   *easynet.External
+	etDNS                   meshDNSClient
+	sequences               atomic.Pointer[sequenceManager]
+	stateMu                 sync.RWMutex // never held during parsing, downloads or network operations
+	stage                   string
+	hash                    string
+	appliedAt               time.Time
+	receipt                 *coreapi.ApplyResponse // immutable, guarded by stateMu; never retain request credentials
+	shareMixed              bool                   // active tailnet forwards to Mixed; guarded by applyMu
+	wantTS, wantET, wantTun bool                   // committed requirements, not last observed listener state
+	dns                     dnsListeners           // actual owned sockets, guarded by applyMu
+	tsName                  string
+	unregDNS                func()
+	ctrl                    controller
+	public                  []chi.Route // mihomo routes captured before registering /mygo
+	stopTCP                 func()
+	trust                   tunTrust
 
 	life     context.Context
 	shutdown context.CancelFunc
@@ -247,6 +252,7 @@ func (h *host) cleanup(shutdown, drain func()) {
 }
 
 func (h *host) drain() {
+	h.dns.closeExcept(dnsListeners{})
 	if h.stopTCP != nil {
 		h.stopTCP()
 	}
@@ -256,6 +262,7 @@ func (h *host) drain() {
 	if h.unregDNS != nil {
 		h.unregDNS()
 	}
+	h.etDNS.bind(nil)
 	h.etExt.Close()
 	h.node.Close()
 	h.chown()
@@ -291,6 +298,7 @@ func (h *host) routes(r chi.Router) {
 	r.Post(coreapi.PathApply, h.apply)
 	r.Post(coreapi.PathReopenTun, h.reopenTun)
 	r.Post(coreapi.PathRepairMixed, h.repairMixed)
+	r.Post(coreapi.PathRetryBind, h.retryBind)
 	r.Post(coreapi.PathValidate, h.validate)
 	r.Patch(coreapi.PathGeneral, h.general)
 	r.Post(coreapi.PathGeoUpdate, h.geoUpdate)
@@ -300,9 +308,11 @@ func (h *host) routes(r chi.Router) {
 		h.applyMu.Unlock()
 		writeJSON(w, http.StatusOK, files)
 	})
+	r.Post(coreapi.PathEasyTierDNS, h.updateEasyTierDNS)
 	r.Get(coreapi.PathEasyTier, func(w mhttp.ResponseWriter, r *mhttp.Request) {
 		writeJSON(w, http.StatusOK, h.easyTierStatus())
 	})
+	r.Get(coreapi.PathLogs, streamLogs)
 	r.Get(coreapi.PathSequences, func(w mhttp.ResponseWriter, r *mhttp.Request) {
 		out := []coreapi.SequenceStatus{}
 		if sm := h.sequences.Load(); sm != nil {
@@ -448,6 +458,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	ctx, cancel := h.operation(r.Context())
 	defer cancel()
 	defer h.setStage("")
+	h.blockedBind = nil
 	h.setStage("geo")
 	plan, err := h.geo.prepare(ctx, h.boot.Mode, req.Config)
 	if err != nil {
@@ -478,11 +489,31 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
-	// A port conflict must not first tear down the current mixed proxy or
-	// disturb the embedded network. A later retry can use the same process.
-	if err := preflightListeners(ctx, cfg, listener.GetPorts(), h.ctrl.Addr, h.dnsListen); err != nil {
+	// Reserve the actual sockets before touching the live configuration.
+	// Include them in proxy preflight so a new DNS/controller port cannot
+	// silently displace the requested Mixed listener in the same apply.
+	c := dashboardConfig(cfg.Controller)
+	control, err := h.prepareTCP(ctx, c)
+	if err != nil {
 		closeCandidate(cfg)
-		writeError(w, http.StatusConflict, err)
+		h.rejectBind(w, req.ID, &bindConflict{network: "tcp", address: c.Addr, err: fmt.Errorf("controller TCP: %w", err)})
+		return
+	}
+	defer func() {
+		if control != nil {
+			_ = control.Close()
+		}
+	}()
+	pending, err := h.dns.prepare(ctx, cfg.DNS)
+	if err != nil {
+		closeCandidate(cfg)
+		h.rejectBind(w, req.ID, err)
+		return
+	}
+	defer func() { pending.closeExcept(h.dns) }()
+	if err := preflightListeners(ctx, cfg, listener.GetPorts()); err != nil {
+		closeCandidate(cfg)
+		h.rejectBind(w, req.ID, err)
 		return
 	}
 	next.inherit(h.sequences.Load(), req.Config)
@@ -501,16 +532,32 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	var res coreapi.ApplyResponse
 	err = h.commitListeners(ctx, func() {
 		h.bindTailscale(cfg, req.Tailscale)
+		var peers *coreapi.EasyTierDNS
+		if req.EasyTier != nil {
+			peers = req.EasyTier.DNS
+		}
+		h.etDNS.bind(peers)
 		h.setStage("listeners")
+		// Keep mihomo's resolver and TUN DNS service, but own the public
+		// sockets: ReCreateServer caches the address before either bind.
+		cfg.DNS.Listen = ""
 		executor.ApplyConfig(cfg, true)
-		h.dnsListen = ""
-		if cfg.DNS.Enable {
-			h.dnsListen = cfg.DNS.Listen
+		if err := h.publishDNS(pending, resolver.DefaultService); err != nil {
+			warnings = append(warnings, err.Error())
+		}
+		if err := h.updateTCP(c, control); err != nil {
+			warnings = append(warnings, "controller: "+err.Error())
+		}
+		control = nil
+		// A working TUN can already receive traffic while a stalled Mixed
+		// handshake retries. Do not make its new groups wait for that.
+		if h.life.Err() == nil && listener.GetTunConf().Enable {
+			next.start()
 		}
 		ports := listener.GetPorts()
 		warnings = append(warnings, secondaryWarnings(cfg.General, ports)...)
-		// Once committed, a lost caller must not cancel verification or rollback.
-		res = h.verifyLive(cfg.General.MixedPort)
+		// A lost caller must not cancel post-commit verification.
+		res = h.liveListeners().verify(h.life, cfg.General.MixedPort)
 	})
 	if err != nil {
 		closeCandidate(cfg)
@@ -518,7 +565,9 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		return
 	}
 	if h.life.Err() != nil {
-		// ApplyConfig took ownership; shutdown is already underway.
+		// ApplyConfig took ownership; shutdown is already underway. The
+		// early TUN workers have not yet been published for drain().
+		next.close()
 		writeError(w, http.StatusRequestTimeout, h.life.Err())
 		return
 	}
@@ -526,17 +575,18 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	if old := h.sequences.Swap(next); old != nil {
 		old.close()
 	}
-	// A working mixed proxy still needs its sequence workers when TUN
-	// failed. Keep the secondary TUN gated separately.
-	ready := res.MixedError == "" && mixedReady(cfg.General, res.MixedPort)
-	if ready {
-		next.start()
-	}
+	startSequences(next, &res)
 	ts, mesh := req.Tailscale, req.EasyTier
-	if ready && listenersReady(cfg.General, res.MixedPort, *res.TunEnabled) {
-		h.etExt.SetMixedPort(res.MixedPort)
-	} else {
-		ts, mesh = nil, nil
+	h.wantTS, h.wantET, h.wantTun = ts != nil && ts.Enabled, mesh != nil && mesh.Enabled && mesh.External, cfg.General.Tun.Enable
+	h.shareMixed = h.wantTS && ts.ShareProxyPort != 0 && ts.ShareProxyTarget != ""
+	h.etExt.SetMixedPort(verifiedMixed(&res))
+	allowTS, allowET := meshReady(&res, h.wantTun, h.shareMixed)
+	res.MeshPaused = h.wantTS && !allowTS || h.wantET && !allowET
+	if !allowTS {
+		ts = nil
+	}
+	if !allowET {
+		mesh = nil
 	}
 	if err := h.node.Configure(ts); err != nil {
 		warnings = append(warnings, "tailscale: "+err.Error())
@@ -546,18 +596,6 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}
 	h.geo.commit(plan)
 
-	var c controller // without a TCP address, secret and CORS do not matter
-	if cfg.Controller.ExternalController != "" {
-		c = controller{
-			Addr:    cfg.Controller.ExternalController,
-			Secret:  cfg.Controller.Secret,
-			Origins: cfg.Controller.Cors.AllowOrigins,
-			Private: cfg.Controller.Cors.AllowPrivateNetwork,
-		}
-	}
-	if err := h.updateTCP(c); err != nil {
-		warnings = append(warnings, "controller: "+err.Error())
-	}
 	res.ID, res.Warnings, res.Mode = req.ID, warnings, tunnel.Mode().String()
 	h.recordApply(req.Config, &res)
 	writeJSON(w, http.StatusOK, res)
@@ -605,12 +643,21 @@ func (h *host) bindTailscale(cfg *config.Config, ts *coreapi.TailscaleConfig) {
 	}
 }
 
-func mixedReady(g *config.General, mixed int) bool {
-	return mixed > 0 && (g.MixedPort == 0 || g.MixedPort == mixed)
+func startSequences(sm *sequenceManager, res *coreapi.ApplyResponse) {
+	if sm != nil && (verifiedMixed(res) != 0 || res.TunEnabled != nil && *res.TunEnabled) {
+		// start is idempotent. Never close the current manager on an outage:
+		// close permanently retires its groups and discards their providers.
+		sm.start()
+	}
 }
 
-func listenersReady(g *config.General, mixed int, tun bool) bool {
-	return mixedReady(g, mixed) && g.Tun.Enable == tun
+// A second tunnel still requires the requested Clash TUN to be up. An
+// owned TUN can carry traffic without Mixed, but not tailnet proxy shares.
+func meshReady(res *coreapi.ApplyResponse, wantTun, share bool) (ts, et bool) {
+	tun := res.TunEnabled != nil && *res.TunEnabled
+	mixed := verifiedMixed(res) != 0
+	ready := tun == wantTun && (mixed || tun && res.TunState != nil)
+	return ready && (mixed || !share), ready
 }
 
 func validateEasyTier(et *coreapi.EasyTierConfig) error {

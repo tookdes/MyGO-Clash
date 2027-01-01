@@ -19,7 +19,7 @@ func (k fileKeyring) path(account string) string {
 }
 
 func (k fileKeyring) Get(account string) ([]byte, error) {
-	data, err := os.ReadFile(k.path(account))
+	data, err := readRegular(k.path(account))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -30,7 +30,11 @@ func (k fileKeyring) Get(account string) ([]byte, error) {
 }
 
 func (k fileKeyring) Set(account string, secret []byte) error {
-	return WriteFileAtomic(k.path(account), []byte(base64.StdEncoding.EncodeToString(secret)), 0o600)
+	encoded := []byte(base64.StdEncoding.EncodeToString(secret))
+	if account == masterAccount {
+		return CreateFileAtomic(k.path(account), encoded)
+	}
+	return WriteFileAtomic(k.path(account), encoded, 0o600)
 }
 
 func (k fileKeyring) Delete(account string) error {

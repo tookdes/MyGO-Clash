@@ -1,10 +1,85 @@
 package service
 
 import (
+	"context"
+	"crypto/rand"
+	"io"
+	"os"
+	"os/exec"
 	"testing"
+	"time"
 
+	"github.com/metacubex/wireguard-go/ipc/namedpipe"
 	"golang.org/x/sys/windows"
 )
+
+// Verify the real pipe implementation exposes the *client* PID to the
+// helper. Use a disposable user-only pipe, not the installed service.
+func TestLaunchOwnerPipe(t *testing.T) {
+	const child = "MYGO_TEST_PIPE_PEER"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if addr := os.Getenv(child); addr != "" {
+		c, err := namedpipe.DialContext(ctx, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, c)
+		_ = c.Close()
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	addr := `\\.\pipe\mygo-test-peer-` + rand.Text()
+	sd, err := windows.SecurityDescriptorFromString("D:PAI(A;OICI;GWGR;;;" + CurrentOwner() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := (&namedpipe.ListenConfig{SecurityDescriptor: sd}).Listen(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLaunchOwnerPipe$")
+	hideWindow(cmd)
+	cmd.Env = append(os.Environ(), child+"="+addr)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := peerOf(connContext(ctx, c)).PID
+	_ = c.Close()
+	if pid != cmd.Process.Pid {
+		t.Fatalf("peer PID %d, want client %d", pid, cmd.Process.Pid)
+	}
+	owner, err := trackPeer(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.release()
+	if owner.exited() {
+		t.Fatal("RPC disconnect was treated as GUI exit")
+	}
+	_ = in.Close()
+	if err := cmd.Wait(); err != nil || !owner.exited() {
+		t.Fatalf("GUI exit not observed: %v", err)
+	}
+}
 
 func TestServiceSID(t *testing.T) {
 	for _, owner := range []string{CurrentOwner(), "S-1-5-18"} {

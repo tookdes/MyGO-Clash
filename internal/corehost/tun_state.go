@@ -64,6 +64,17 @@ func refreshListener(conf lc.Tun, active bool, set func(lc.Tun)) {
 	set(conf)
 }
 
+// A Mixed outage does not invalidate the revision of an owned tunnel.
+func (h *host) reopenPort(rev coreapi.RuleRevision) int {
+	if rev.ConfigHash == "" || rev.ConfigHash != h.hash || rev.AppliedAt.IsZero() || !rev.AppliedAt.Equal(h.appliedAt) {
+		return 0
+	}
+	if h.receipt == nil || h.receipt.TunEnabled == nil || !*h.receipt.TunEnabled || h.receipt.TunState == nil {
+		return 0
+	}
+	return repairPort(h.receipt)
+}
+
 // Only a private, revision-bound request can refresh an already enabled
 // listener. Never accept a device name, routes or an enable switch here.
 func (h *host) reopenTun(w mhttp.ResponseWriter, r *mhttp.Request) {
@@ -73,7 +84,8 @@ func (h *host) reopenTun(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
-	if h.receipt == nil || h.receipt.MixedError != "" || !h.receipt.MixedChecked || rev.ConfigHash == "" || rev.ConfigHash != h.hash || rev.AppliedAt.IsZero() || !rev.AppliedAt.Equal(h.appliedAt) {
+	port := h.reopenPort(rev)
+	if port == 0 {
 		writeError(w, http.StatusConflict, errors.New("TUN configuration changed"))
 		return
 	}
@@ -86,7 +98,7 @@ func (h *host) reopenTun(w mhttp.ResponseWriter, r *mhttp.Request) {
 		refreshListener(listener.LastTunConf, listener.GetTunConf().Enable, func(conf lc.Tun) {
 			listener.ReCreateTun(conf, tunnel.Tunnel)
 		})
-		res = h.verifyLive(h.receipt.MixedPort)
+		res = h.liveListeners().verify(h.life, port)
 	})
 	if err != nil {
 		writeError(w, http.StatusRequestTimeout, err)

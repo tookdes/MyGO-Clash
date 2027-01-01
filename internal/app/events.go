@@ -12,8 +12,9 @@ import (
 
 // AppState is the state of the app the interface shows everywhere.
 type AppState struct {
-	// Ready means the configured mixed proxy is available. Tun records
-	// actual TUN takeover independently; ConfigError also carries partial failures.
+	// Ready means the configured core can serve traffic. MixedPort is zero
+	// during an independently repairable mixed outage; callers that need
+	// that listener must also check MixedPort. Tun tracks actual takeover.
 	Ready bool          `json:"ready"`
 	Core  coremgr.State `json:"core"`
 	// Service is the privileged service, which TUN needs.

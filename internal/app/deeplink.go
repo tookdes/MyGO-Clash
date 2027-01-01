@@ -58,7 +58,7 @@ func (a *App) reviewSubscription(sub *url.URL) {
 			}
 			m.ensure()
 			m.connPage.ensure()
-			if m.connPage.asking.Peek() || m.profs.dialog.Peek() || m.profs.dlgBusy.Peek() || m.profs.importing.Peek() {
+			if m.connPage.asking.Peek() || m.profs.dialog.Peek() || m.profs.dlgBusy.Peek() || m.profs.importing.Peek() || m.profs.qrBusy.Peek() {
 				return
 			}
 			m.goTo("profiles", "")

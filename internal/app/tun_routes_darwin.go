@@ -21,7 +21,7 @@ func tunRoutes(index, _ int) (map[netip.Prefix]bool, error) {
 		}
 		for _, msg := range messages {
 			r, ok := msg.(*route.RouteMessage)
-			if !ok || r.Index != index || r.Flags&syscall.RTF_UP == 0 || r.Flags&(syscall.RTF_REJECT|syscall.RTF_BLACKHOLE) != 0 || len(r.Addrs) <= syscall.RTAX_NETMASK {
+			if !ok || r.Index != index || r.Flags&syscall.RTF_UP == 0 || r.Flags&(syscall.RTF_REJECT|syscall.RTF_BLACKHOLE|syscall.RTF_IFSCOPE|syscall.RTF_WASCLONED) != 0 || len(r.Addrs) <= syscall.RTAX_NETMASK {
 				continue
 			}
 			var addr netip.Addr
@@ -33,15 +33,19 @@ func tunRoutes(index, _ int) (map[netip.Prefix]bool, error) {
 			default:
 				continue
 			}
-			bits := 0
-			if r.Flags&syscall.RTF_HOST != 0 {
-				bits = addr.BitLen()
-			} else {
+			bits := addr.BitLen()
+			if r.Flags&syscall.RTF_HOST == 0 {
+				var width int
 				switch mask := r.Addrs[syscall.RTAX_NETMASK].(type) {
 				case *route.Inet4Addr:
-					bits, _ = net.IPMask(mask.IP[:]).Size()
+					bits, width = net.IPMask(mask.IP[:]).Size()
 				case *route.Inet6Addr:
-					bits, _ = net.IPMask(mask.IP[:]).Size()
+					bits, width = net.IPMask(mask.IP[:]).Size()
+				}
+				// Never turn an absent, non-contiguous or wrong-family
+				// mask into evidence of a covering default route.
+				if width != addr.BitLen() {
+					continue
 				}
 			}
 			out[netip.PrefixFrom(addr, bits).Masked()] = true

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"slices"
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
@@ -13,6 +15,9 @@ import (
 var errTunProbe = errors.New("cannot verify the TUN interface")
 
 func (a *App) checkLiveTun(want *coreapi.TunState) error {
+	if want == nil || want.Device == "" || len(want.Addresses)+len(want.Routes) == 0 {
+		return errTunProbe // a name alone can belong to a different VPN after sleep
+	}
 	probe := a.probeTun
 	if probe == nil {
 		probe = observeTun
@@ -29,12 +34,16 @@ func (a *App) sameTun(c *coreapi.Client, epoch uint64) bool {
 	return st.Tun.Enabled && st.CoreMode != "sidecar" && epoch == a.tunEpoch.Load() && c != nil && c == a.core.Client() && !a.stopping()
 }
 
-// Periodic verification is local only. Require two observations of a
-// missing device/route; an OS query error alone never forces a reopen.
+// The fast listener retries finish after 3+6+12+24 seconds. Keep checking
+// for passive recovery, but don't start another burst for a persistent fault.
+const tunSlowRetry = 5 * time.Minute
+
 func (a *App) watchTun(session context.Context, c *coreapi.Client) {
 	if !a.core.State().Privileged {
 		return
 	}
+	epoch := a.tunEpoch.Load()
+	next := time.Now().Add(tunSlowRetry)
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for {
@@ -43,88 +52,174 @@ func (a *App) watchTun(session context.Context, c *coreapi.Client) {
 			return
 		case <-session.Done():
 			return
-		case <-tick.C:
+		case now := <-tick.C:
+			if epoch != a.tunEpoch.Load() {
+				return
+			}
+			if a.startMu.TryLock() {
+				next = a.pollTunLocked(session, c, epoch, now, next)
+				a.startMu.Unlock()
+			}
 		}
-		if !a.snapshot().Tun {
-			continue
-		}
-		epoch := a.tunEpoch.Load()
-		a.applyMu.Lock()
-		want := a.tunState
-		active := want != nil && a.tunOwner == c && session.Err() == nil
-		a.applyMu.Unlock()
-		if !active {
-			continue
-		}
-		if err := a.checkLiveTun(want); err == nil || errors.Is(err, errTunProbe) {
-			continue
-		}
-		select {
-		case <-session.Done():
-			return
-		case <-a.ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
-		a.startMu.Lock()
-		if session.Err() == nil && a.stopCoreRetry == nil && a.snapshot().Tun {
-			_ = a.recoverLiveTunLocked(c, epoch, false)
-		}
-		a.startMu.Unlock()
 	}
 }
 
+func (a *App) pollTunLocked(session context.Context, c *coreapi.Client, epoch uint64, now, next time.Time) time.Time {
+	if session.Err() != nil || !a.sameTun(c, epoch) {
+		return next
+	}
+	if a.stopCoreRetry != nil {
+		return next // the deferred operation rechecks its own evidence, including DNS
+	}
+	if a.snapshot().Tun {
+		_ = a.recoverLiveTunLocked(c, epoch, false)
+		return now.Add(tunSlowRetry)
+	}
+	if now.Before(next) {
+		a.applyMu.Lock()
+		defer a.applyMu.Unlock()
+		if session.Err() != nil || a.tunOwner != c || a.tunState == nil || a.applyRetry != nil || a.snapshot().Tun {
+			return next
+		}
+		if a.checkLiveTun(a.tunState) == nil && session.Err() == nil && a.sameTun(c, epoch) {
+			a.publishTunCheck(c, nil)
+		}
+		return next
+	}
+	// Use the exhausted attempt number: one repair, never another fast loop.
+	if !a.retryLiveTunLocked(c, session, 4) {
+		_ = a.applyAttempt(a.ctx, nil, false, session, 4)
+	}
+	return now.Add(tunSlowRetry)
+}
+
+// A missing interface, address or route must persist across two samples.
+// Never hold applyMu during the grace period. A later apply can replace the
+// listener even when it keeps the same process, session and interface name.
+func (a *App) confirmTun(session context.Context, check func() error) error {
+	first := check()
+	if first == nil || errors.Is(first, errTunProbe) {
+		return first
+	}
+	select {
+	case <-session.Done():
+		return context.Canceled
+	case <-a.ctx.Done():
+		return context.Canceled
+	case <-time.After(time.Second):
+	}
+	second := check()
+	if second != nil && !errors.Is(second, first) {
+		return errTunProbe // still changing, or the second read was inconclusive
+	}
+	return second
+}
+
+// Older services expose only the live listener bit. A read error does not
+// justify replacing the process, and a disabled listener is not healthy.
+func legacyTunCheck(session context.Context, c *coreapi.Client) error {
+	ctx, cancel := context.WithTimeout(session, 2*time.Second)
+	defer cancel()
+	rc, err := c.Configs(ctx)
+	if err != nil {
+		return errTunProbe
+	}
+	if !rc.Tun.Enable {
+		return errTunUnavailable
+	}
+	return nil
+}
+
 // The wake timer may have expired while BeginSwitch hid Client(). Wait for
-// that apply first. A live mixed listener survives even if service IPC is
-// temporarily unavailable; do not keep advertising a lost TUN as healthy.
+// that apply first. Do not disturb a healthy device or a working mixed proxy.
 func (a *App) recoverLiveTunLocked(c *coreapi.Client, epoch uint64, wake bool) error {
 	a.applyMu.Lock()
-	if !a.sameTun(c, epoch) {
+	if !a.sameTun(c, epoch) || a.tunOwner != c || a.applyRetry != nil {
 		a.applyMu.Unlock()
 		return context.Canceled
 	}
-	want := a.tunState
-	if want == nil || a.tunOwner != c {
-		// Older services do not implement the revision-bound operation.
-		// A deferred restart cannot confirm that the pre-sleep TUN survived.
-		previous := a.snapshot()
-		a.applyMu.Unlock()
-		if !wake {
+	session, owner := a.core.Checks()
+	want, previous := a.tunState, a.snapshot()
+	a.applyMu.Unlock()
+	if session == nil || owner != c {
+		return context.Canceled
+	}
+	if !previous.Core.Privileged {
+		// A mixed-only sidecar can be promoted, but never restart it just
+		// because the helper is still missing.
+		if !wake || a.stopCoreRetry != nil {
 			return context.Canceled
 		}
-		err := a.startCoreLocked(a.ctx)
-		if errors.Is(err, errServiceRestartDeferred) && previous.Tun {
-			a.applyMu.Lock()
-			if a.sameTun(c, epoch) && a.snapshot().AppliedAt.Equal(previous.AppliedAt) {
-				a.publishTunCheck(c, errTunProbe)
+		return a.startWithRecoveryLocked(a.ctx, a.coreRestartIntent, a.launcher, func(ctx context.Context, p coreLaunchPlan) error {
+			if session.Err() != nil || !a.sameTun(c, epoch) {
+				return context.Canceled
 			}
-			a.applyMu.Unlock()
-		}
-		return err
+			if !p.serviceReady {
+				return errServiceRestartDeferred
+			}
+			return a.launchCorePlan(ctx, p)
+		})
 	}
-	err := a.checkLiveTun(want)
-	if !a.sameTun(c, epoch) {
+	if want == nil && !wake {
+		return nil // no kernel identity to monitor on older services
+	}
+	check := func() error {
+		if want == nil {
+			return legacyTunCheck(session, c)
+		}
+		if err := a.checkLiveTun(want); err != nil || !wake {
+			return err
+		}
+		return a.checkWakeDNS(session, want)
+	}
+	current := func() bool {
+		return session.Err() == nil && a.sameTun(c, epoch) && a.tunOwner == c && a.tunState == want && a.applyRetry == nil && a.snapshot().AppliedAt.Equal(previous.AppliedAt)
+	}
+	err := a.confirmTun(session, check)
+	a.applyMu.Lock()
+	if !current() {
 		a.applyMu.Unlock()
 		return context.Canceled
 	}
-	if !wake && (err == nil || errors.Is(err, errTunProbe)) {
+	if err == nil || errors.Is(err, errTunProbe) {
+		if err == nil && want != nil && !a.snapshot().Tun {
+			a.publishTunCheck(c, nil)
+		}
 		a.applyMu.Unlock()
 		return err
 	}
-	if err != nil {
-		a.publishTunCheck(c, err)
+	a.publishTunCheck(c, err)
+	if want == nil {
+		// No revision-bound operation: retry the confirmed missing listener
+		// on this session, never replace the whole core on resume.
+		if previous.Tun {
+			a.retryTunListener(c, 0)
+		}
+		a.applyMu.Unlock()
+		return err
 	}
 	a.applyMu.Unlock()
-	// Wake also repairs DNS and other device state not visible in a route
-	// snapshot. Never replace the process just to refresh one interface.
 	return a.startWithRecoveryLocked(a.ctx, a.coreRestartIntent, a.launcher, func(ctx context.Context, plan coreLaunchPlan) error {
 		a.applyMu.Lock()
 		defer a.applyMu.Unlock()
-		if !a.sameTun(c, epoch) || a.tunOwner != c || a.tunState != want {
+		if !current() {
 			return context.Canceled
 		}
 		if !plan.serviceReady {
 			return errServiceRestartDeferred
+		}
+		// The service probe or a deferred retry may have taken minutes.
+		// Recheck before submitting the destructive operation.
+		latest := check()
+		if !current() {
+			return context.Canceled
+		}
+		if latest == nil {
+			a.publishTunCheck(c, nil)
+			return nil
+		}
+		if !errors.Is(latest, err) {
+			return errTunProbe
 		}
 		return a.reopenTun(ctx, c, epoch, 0)
 	})
@@ -134,6 +229,9 @@ func (a *App) recoverLiveTunLocked(c *coreapi.Client, epoch uint64, wake bool) e
 // to kill a process or to label an unconfirmed reopen successful.
 func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, attempt int) error {
 	want := a.tunState
+	if want == nil || want.Revision.ConfigHash == "" || want.Revision.AppliedAt.IsZero() {
+		return errTunProbe
+	}
 	job, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res, err := c.ReopenTun(job, want.Revision)
@@ -144,6 +242,9 @@ func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, at
 		a.publishTunCheck(c, err)
 		var api *coreapi.APIError
 		if errors.As(err, &api) && api.Status >= 400 && api.Status < 500 {
+			if api.Status == http.StatusConflict {
+				a.tunOwner = nil // a later apply must establish ownership again
+			}
 			return err
 		}
 		return errServiceRestartDeferred
@@ -151,61 +252,91 @@ func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, at
 	for _, warning := range res.Warnings {
 		a.notify(Notice{Level: "warning", Message: warning, Page: "settings/network"})
 	}
-	if res.MixedError != "" || res.MixedPort != a.snapshot().MixedPort || res.MixedPort <= 0 {
-		err = errors.New("mixed listener changed during TUN recovery")
-		if res.MixedError != "" {
-			err = errors.New(res.MixedError)
-		}
-		if a.core.Configured(c, err) && a.applyRetry == nil {
-			a.scheduleApplyRecovery(&applyRecovery{client: c, epoch: epoch})
-		}
-		return err
-	}
-	if res.TunEnabled == nil || !*res.TunEnabled || res.TunState == nil {
-		a.tunState = nil // the next retry needs a full apply
+	if res.TunEnabled != nil && !*res.TunEnabled {
+		a.tunState = nil // a confirmed failure needs a fresh apply
 		err = errTunUnavailable
-	} else if res.TunState.Revision.ConfigHash != want.Revision.ConfigHash || !res.TunState.Revision.AppliedAt.Equal(want.Revision.AppliedAt) {
+	} else if got := res.TunState; res.TunEnabled == nil || got == nil || got.Device == "" ||
+		got.Revision.ConfigHash != want.Revision.ConfigHash || !got.Revision.AppliedAt.Equal(want.Revision.AppliedAt) ||
+		got.Table != want.Table || !slices.Equal(got.Addresses, want.Addresses) || !slices.Equal(got.Routes, want.Routes) {
+		// The auto-assigned name can change, but never accept a reply
+		// that quietly drops IPv6 or changes the route exclusions.
+		a.tunOwner = nil
 		a.publishTunCheck(c, errTunProbe)
 		return context.Canceled
 	} else {
 		a.tunState = res.TunState
 		err = a.checkLiveTun(res.TunState)
 	}
+	if !a.sameTun(c, epoch) {
+		return context.Canceled
+	}
 	a.publishTunCheck(c, err)
+	// Let the mixed handler see the independently verified TUN result.
+	mixedErr := a.noteReopenMixedLocked(c, res)
 	if err != nil {
 		a.retryTunListener(c, attempt)
 	}
-	return err
+	return errors.Join(err, mixedErr)
 }
 
-// A successful create can precede OS address/route propagation. Check
-// again before disturbing the interface, especially after a resume.
+// Recheck the exact listener before any destructive retry. Return false
+// only when the same ready session really needs a fresh apply.
 func (a *App) retryLiveTunLocked(c *coreapi.Client, session context.Context, attempt int) bool {
-	a.applyMu.Lock()
-	defer a.applyMu.Unlock()
-	if a.tunOwner != c || a.tunState == nil {
-		return false
+	if a.stopCoreRetry != nil {
+		return true
 	}
 	epoch := a.tunEpoch.Load()
-	if session.Err() != nil || !a.sameTun(c, epoch) || a.snapshot().Tun {
+	a.applyMu.Lock()
+	want, applied := a.tunState, a.snapshot().AppliedAt
+	current := func() bool {
+		s := a.snapshot()
+		return session.Err() == nil && a.sameTun(c, epoch) && a.tunOwner == c && a.tunState == want && !s.Tun && s.AppliedAt.Equal(applied) && a.applyRetry == nil
+	}
+	if !current() {
+		a.applyMu.Unlock()
 		return true
 	}
-	err := a.checkLiveTun(a.tunState)
-	if session.Err() != nil || !a.sameTun(c, epoch) {
+	a.applyMu.Unlock()
+	var loss error
+	if want != nil {
+		loss = a.confirmTun(session, func() error { return a.checkLiveTun(want) })
+	}
+	// The helper probe may block while the user changes mode or profiles.
+	// Only query it if a write could actually be necessary.
+	usable := false
+	if (want == nil || loss != nil) && !errors.Is(loss, errTunProbe) && session.Err() == nil && a.sameTun(c, epoch) {
+		usable = a.checkService(a.ctx).Usable()
+	}
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	if !current() {
 		return true
 	}
-	if err == nil {
+	if want != nil && loss == nil {
 		a.publishTunCheck(c, nil)
 		return true
 	}
-	if errors.Is(err, errTunProbe) || !a.checkService(a.ctx).Usable() {
+	if !usable {
 		a.retryTunListener(c, attempt)
 		return true
 	}
-	if session.Err() == nil && a.sameTun(c, epoch) {
-		if err := a.reopenTun(a.ctx, c, epoch, attempt); errors.Is(err, errServiceRestartDeferred) {
-			a.retryTunListener(c, attempt)
-		}
+	if want == nil {
+		return false
+	}
+	latest := a.checkLiveTun(want)
+	if !current() {
+		return true
+	}
+	if latest == nil {
+		a.publishTunCheck(c, nil)
+		return true
+	}
+	if !errors.Is(latest, loss) {
+		a.retryTunListener(c, attempt)
+		return true
+	}
+	if err := a.reopenTun(a.ctx, c, epoch, attempt); errors.Is(err, errServiceRestartDeferred) {
+		a.retryTunListener(c, attempt)
 	}
 	return true
 }
@@ -218,7 +349,10 @@ func (a *App) publishTunCheck(c *coreapi.Client, err error) {
 		}
 		warn = err != nil && s.Tun
 		changed = s.Tun != (err == nil)
-		s.Tun, s.ConfigError = err == nil, errString(err)
+		s.Tun = err == nil
+		if err != nil || s.MixedPort != 0 {
+			s.ConfigError = errString(err)
+		}
 	})
 	if changed {
 		a.applyWebRTC(a.settings.Get())

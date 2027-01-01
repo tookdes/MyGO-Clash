@@ -13,6 +13,51 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 )
 
+func TestControlRequiresSeparateWritePermission(t *testing.T) {
+	for _, method := range agent.Methods {
+		if allowControlMethod(config.Agent{AllowChanges: true}, method.Name) {
+			t.Errorf("%s permitted while disabled", method.Name)
+		}
+		read := config.Agent{Enabled: true}
+		if allowControlMethod(read, method.Name) != (method.ReadOnly && method.Name != "proxies.delay") {
+			t.Errorf("wrong read-only permission: %s", method.Name)
+		}
+		read.AllowChanges = true
+		if !allowControlMethod(read, method.Name) {
+			t.Errorf("not available after consent: %s", method.Name)
+		}
+	}
+	if allowControlMethod(config.Agent{Enabled: true, AllowChanges: true}, "unknown") || checkControlPatch(map[string]any{"agent": map[string]any{"allowChanges": true}}) == nil {
+		t.Fatal("agent consent can be bypassed")
+	}
+	a := newDashTestApp(t)
+	if _, _, err := a.settings.Update(func(st *config.Settings) { st.Agent.Enabled = true }); err != nil {
+		t.Fatal(err)
+	}
+	a.ready = make(chan struct{})
+	close(a.ready)
+	for _, m := range []string{"profiles.delete", "tun.set", "sysproxy.set", "settings.patch", "proxies.delay", "core.restart"} {
+		r := httptest.NewRequest(http.MethodPost, agent.CallPath, strings.NewReader(`{"method":"`+m+`"}`))
+		r.Header.Set(agent.TokenHeader, "good")
+		w := httptest.NewRecorder()
+		a.serveControl(w, r, "good")
+		if w.Code != http.StatusForbidden {
+			t.Fatal(m, w.Code)
+		}
+	}
+}
+
+func TestDiagnosticsRedactState(t *testing.T) {
+	const secret = "private marker"
+	state := AppState{ProfileName: secret, ProfileUID: secret, ConfigError: secret, SystemProxyError: secret, Ready: true, MixedPort: 7897}
+	state.Core.Error, state.Service.Error = secret, secret
+	masked := diagnosticState(state)
+	b, err := json.Marshal(masked)
+	if err != nil || strings.Contains(string(b), secret) || !masked.Ready || masked.MixedPort != 7897 || state.Service.Error != secret {
+		t.Fatal("wrong diagnostic snapshot")
+	}
+}
+
 func TestControlHandlersMatchMethods(t *testing.T) {
 	for _, m := range agent.Methods {
 		if controlHandlers[m.Name] == nil {

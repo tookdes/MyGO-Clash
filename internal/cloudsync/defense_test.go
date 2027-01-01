@@ -1,6 +1,7 @@
 package cloudsync
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,8 @@ func TestGCRechecksManifestAndNames(t *testing.T) {
 	for _, mode := range []string{"stable", "changed", "missing", "same-revision-reference"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
-			d := newDevice(t, newServer(t, true), "a", "", "ask")
+			s := newServer(t, true)
+			d := newDevice(t, s, "a", "", "ask")
 			d.src.set("live", "keep")
 			d.sync(t)
 			e := d.eng
@@ -61,6 +63,11 @@ func TestGCRechecksManifestAndNames(t *testing.T) {
 				}
 			}
 			e.Now = func() time.Time { return time.Now().Add(48 * time.Hour) }
+			// Age the objects on the server, not just the collecting device.
+			interceptDAV(t, s, d, func(w http.ResponseWriter, r *http.Request, h http.Handler) {
+				w.Header().Set("Date", e.now().UTC().Format(http.TimeFormat))
+				h.ServeHTTP(w, r)
+			})
 			e.maybeGC(ctx, m)
 			for _, n := range []string{name, "notes.bin", strings.ToUpper(hash) + ".bin", hash + ".bak", m.Entries["live"].Hash + ".bin"} {
 				_, _, err := e.Client.Get(ctx, e.p("objects", n))
