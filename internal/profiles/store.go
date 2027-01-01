@@ -53,7 +53,8 @@ type Manager struct {
 
 	mu          sync.Mutex
 	index       diskIndex
-	recoveryErr error // preserve a failed undo for the next Open
+	indexDigest [32]byte // exact published ciphertext, not normalized JSON
+	recoveryErr error    // preserve a failed undo for the next Open
 
 	// ProxyAddr returns the address of the core's mixed proxy, for
 	// downloads through it ("" when the core is not running).
@@ -125,8 +126,18 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	lock, err := lockDirectory(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	m := &Manager{dir: dir, sealer: sealer, updating: make(map[string]*updateFlight)}
-	data, err := sealer.ReadFile(m.indexPath(), indexLabel)
+	sealed, err := os.ReadFile(m.indexPath())
+	var data []byte
+	if err == nil {
+		m.indexDigest = sha256.Sum256(sealed)
+		data, err = sealer.Unseal(sealed, indexLabel)
+	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
@@ -181,7 +192,7 @@ func Open(dir string, sealer *secure.Sealer) (*Manager, error) {
 		}
 	}
 	if changed {
-		if err := m.saveIndex(); err != nil {
+		if err := m.writeIndex(m.index); err != nil {
 			return nil, err
 		}
 	}
@@ -209,6 +220,11 @@ func (m *Manager) find(uid string) int {
 }
 
 func (m *Manager) saveIndex() error {
+	lock, err := m.beginPublication()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	return m.writeIndex(m.index)
 }
 
@@ -220,7 +236,12 @@ func (m *Manager) writeIndex(idx diskIndex) error {
 	if err != nil {
 		return err
 	}
-	return m.sealer.WriteFile(m.indexPath(), data, indexLabel)
+	sealed := m.sealer.Seal(data, indexLabel)
+	if err := secure.WriteFileAtomic(m.indexPath(), sealed, 0600); err != nil {
+		return err
+	}
+	m.indexDigest = sha256.Sum256(sealed)
+	return nil
 }
 
 func (m *Manager) writeContent(uid string, data []byte) error {
@@ -954,12 +975,18 @@ func globalItem(uid string) bool {
 	return reserved
 }
 
+// DeleteAutomatic is a local deletion requested by automation. It still
+// cascades and syncs, but must not grant a manual configuration retry.
+func (m *Manager) DeleteAutomatic(uid string) error {
+	return m.removeItem(uid, true, true, nil, false)
+}
+
 func (m *Manager) deleteItem(uid string, local bool) error {
-	return m.removeItem(uid, local, true, nil)
+	return m.removeItem(uid, local, true, nil, local)
 }
 
 // Sync tombstones address one document at a time, unlike profile deletion.
-func (m *Manager) removeItem(uid string, local, cascade bool, expected *SyncHold) error {
+func (m *Manager) removeItem(uid string, local, cascade bool, expected *SyncHold, manual bool) error {
 	if globalItem(uid) {
 		return errors.New("the global extensions cannot be deleted")
 	}
@@ -1017,11 +1044,8 @@ func (m *Manager) removeItem(uid string, local, cascade bool, expected *SyncHold
 		m.mu.Unlock()
 		return err
 	}
-	for _, g := range gone {
-		m.removeFilesLocked(g)
-	}
 	m.mu.Unlock()
-	if affectsCurrent && local {
+	if affectsCurrent && manual {
 		m.edited("")
 	} else if affectsCurrent {
 		m.changed("", true) // the deleted UID no longer resolves in the runtime
@@ -1224,6 +1248,13 @@ func (m *Manager) checkSyncHoldLocked(uid string, expected *SyncHold) error {
 }
 
 func (m *Manager) exportLocked() (Bundle, error) {
+	// Backups and sync must read the bodies of the same generation as
+	// the in-memory index, even when a second process has this store open.
+	lock, err := m.beginPublication()
+	if err != nil {
+		return Bundle{}, err
+	}
+	defer lock.Close()
 	idx := Index{Current: m.index.Current, Items: slices.Clone(m.index.Items)}
 	b := Bundle{Index: idx, Contents: map[string][]byte{}}
 	for _, p := range idx.Items {
@@ -1302,13 +1333,6 @@ func (m *Manager) Import(b Bundle) error {
 		m.mu.Unlock()
 		return err
 	}
-	for _, p := range old {
-		if !keep[p.UID] {
-			m.removeFilesLocked(p.UID)
-		} else if p.Prev != nil {
-			_ = os.Remove(m.prevPath(p.UID))
-		}
-	}
 	m.mu.Unlock()
 	m.changed(b.Index.Current, true)
 	m.syncChanged(nil, changed)
@@ -1329,7 +1353,7 @@ func (m *Manager) ApplySyncedItem(p *Profile, uid string, content []byte, expect
 		return fmt.Errorf("invalid item %q", uid)
 	}
 	if p == nil {
-		return m.removeItem(uid, false, false, expected)
+		return m.removeItem(uid, false, false, expected, false)
 	}
 	m.mu.Lock()
 	if err := m.checkSyncHoldLocked(uid, expected); err != nil {
@@ -1368,9 +1392,6 @@ func (m *Manager) ApplySyncedItem(p *Profile, uid string, content []byte, expect
 		next.Items = append(next.Items, incoming)
 	}
 	err := m.commitLocked(next, itemWrite{uid: uid, data: content})
-	if err == nil && incoming.Prev == nil {
-		_ = os.Remove(m.prevPath(uid))
-	}
 	m.mu.Unlock()
 	if err == nil {
 		m.changed(uid, true)

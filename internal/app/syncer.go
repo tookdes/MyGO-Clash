@@ -389,7 +389,7 @@ func (s *syncer) engine() (*cloudsync.Engine, error) {
 	if ident != nil {
 		self.PubKey = ident.Public()
 	}
-	src := appSource{a: s.a, held: make(map[string]bool), ignored: make(map[string]bool), projected: make(map[string]projectedRefresh)}
+	src := appSource{a: s.a, held: make(map[string]bool), ignored: make(map[string]bool), projected: make(map[string]projectedRefresh), heldURLs: make(map[string]string)}
 	src.syncCats = src.categories()
 	return &cloudsync.Engine{
 		Client: c, Dir: st.Sync.Dir, Keys: keys, Source: src,
@@ -397,8 +397,9 @@ func (s *syncer) engine() (*cloudsync.Engine, error) {
 		Mergeable: func(p string) bool {
 			return p == "settings" || p == "dns" || p == "tailscale" || strings.HasPrefix(p, itemPrefix)
 		},
-		Wanted: src.wanted, InspectItem: src.inspectItem, FilterItems: src.filterItems,
-		Self: self, Identity: ident, Label: syncLabel, OnKeys: s.keepKeys,
+		Wanted: src.wanted, InspectItem: src.inspectItem, FilterItems: src.filterItems, Duplicates: subscriptionDuplicates,
+		HoldUnavailable: func(path string) { src.ignored[path], src.ignored[pathOrder] = true, true },
+		Self:            self, Identity: ident, Label: syncLabel, OnKeys: s.keepKeys,
 	}, nil
 }
 
@@ -594,6 +595,7 @@ type appSource struct {
 	held      map[string]bool             // snapshot holds, shared with Wanted; not used for backups
 	ignored   map[string]bool             // unsupported remote items survive local rechecks
 	syncCats  map[string]bool             // never enable a category absent from the snapshot
+	heldURLs  map[string]string           // a private edit cannot compete with a different UID
 	projected map[string]projectedRefresh // pins the original inactive download through Apply
 }
 
@@ -673,11 +675,20 @@ func (s appSource) inspectItem(path string, local, remote []byte) (bool, string)
 	var r struct {
 		Meta struct {
 			UID  string `json:"uid"`
+			URL  string `json:"url"`
 			Type string `json:"type"`
 		} `json:"meta"`
 	}
 	if json.Unmarshal(remote, &r) != nil || r.Meta.UID != uid {
 		return false, "" // malformed known items still fail normal validation
+	}
+	if r.Meta.Type == profiles.TypeRemote {
+		if owner := s.heldURLs[strings.TrimSpace(r.Meta.URL)]; owner != "" && owner != uid {
+			// No materialized copy means no baseline either. Reconsider
+			// after confirmation, never tombstone the other device's copy.
+			s.ignored[path], s.ignored[pathOrder] = true, true
+			return false, ""
+		}
 	}
 	if r.Meta.Type != "" && !knownItemType(r.Meta.Type) {
 		s.ignored[path], s.ignored[pathOrder] = true, true
@@ -695,6 +706,45 @@ func (s appSource) inspectItem(path string, local, remote []byte) (bool, string)
 	}
 	l.Meta.Updated = peer.Meta.Updated
 	return bytes.Equal(canonical(l), remote), ""
+}
+
+// Use the bytes to be committed, not the local index: a no-op refresh and
+// a quarantined download both advance only the device's timestamp. Validate
+// every participant before allowing a duplicate to remove another item.
+func subscriptionDuplicates(live map[string][]byte) (map[string]string, error) {
+	byURL := map[string][]profiles.Profile{}
+	for path, data := range live {
+		var header struct {
+			Meta profiles.Profile `json:"meta"`
+		}
+		if json.Unmarshal(data, &header) != nil || header.Meta.Type != profiles.TypeRemote {
+			continue
+		}
+		p := header.Meta
+		if url := strings.TrimSpace(p.URL); url != "" && path == itemPrefix+p.UID {
+			byURL[url] = append(byURL[url], p)
+		}
+	}
+	losers := map[string]string{}
+	for _, group := range byURL {
+		if len(group) < 2 {
+			continue
+		}
+		winner := group[0]
+		for _, p := range group {
+			var it itemFile
+			if json.Unmarshal(live[itemPrefix+p.UID], &it) != nil || !it.valid(p.UID) || profiles.CheckRemote(it.Content, p.URL) != nil {
+				return nil, errors.New("invalid duplicate subscription")
+			}
+			winner = profiles.SameURLWinner(winner, p)
+		}
+		for _, p := range group {
+			if p.UID != winner.UID {
+				losers[itemPrefix+p.UID] = itemPrefix + winner.UID
+			}
+		}
+	}
+	return losers, nil
 }
 
 func canonical(v any) []byte {
@@ -802,10 +852,13 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 						prior.Meta.Name, prior.Meta.Desc, prior.Meta.Option = hold.Meta.Name, hold.Meta.Desc, hold.Meta.Option
 						raw = canonical(prior)
 					}
-					out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0)}
+					out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0), ConflictContent: prior.Content}
 					continue
 				}
 				s.held[path] = true
+				if u := strings.TrimSpace(hold.Meta.URL); u != "" && s.heldURLs != nil {
+					s.heldURLs[u] = uid
+				}
 			}
 		} else {
 			b, err = s.a.profiles.Export()
@@ -838,7 +891,7 @@ func (s appSource) snapshotWithBase(cats map[string]bool, base map[string][]byte
 			// works for old vaults without an object rewrite on upgrade.
 			var prior itemFile
 			if raw := base[path]; p.Type == profiles.TypeRemote && len(raw) > 0 && json.Unmarshal(raw, &prior) == nil && prior.valid(p.UID) && p.SameSyncProperties(prior.Meta) && bytes.Equal(content, prior.Content) {
-				out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0)}
+				out[path] = cloudsync.Item{Data: raw, Modified: time.Unix(prior.Meta.Updated, 0), ConflictContent: prior.Content}
 				continue
 			}
 			p.Selected, p.LastError, p.Prev = nil, "", nil
@@ -982,11 +1035,9 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 		case strings.HasPrefix(path, itemPrefix) && data != nil:
 			uid := strings.TrimPrefix(path, itemPrefix)
 			it := items[uid]
-			// The same subscription added on two devices twice exists twice
-			// in the vault. Keep one, the same one everywhere, by the winner
-			// rule; a copy dropped here is deleted from the server by the
-			// next sync, which no longer finds it on this device.
-			if it.Meta.Type == profiles.TypeRemote {
+			// Sync already chose a winner using the final wire documents.
+			// Standalone backup restore has no manifest or shared baseline.
+			if s.projected == nil && it.Meta.Type == profiles.TypeRemote {
 				if url := strings.TrimSpace(it.Meta.URL); url != "" {
 					dups := s.a.profiles.SameURL(url, uid)
 					// A tombstone cannot win: restore may replace a newer
@@ -1050,6 +1101,7 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 			return err
 		}
 	}
+	previous, _ := s.a.profiles.Current()
 	for _, uid := range remove {
 		if err := s.applyItem(nil, uid, nil); err != nil {
 			return err
@@ -1058,6 +1110,15 @@ func (s appSource) apply(ctx context.Context, changes map[string][]byte, local *
 	if order != nil {
 		if err := s.a.profiles.ReorderFromSync(order); err != nil {
 			return err
+		}
+	}
+	if _, ok := s.a.profiles.Current(); !ok && previous.Type == profiles.TypeRemote && previous.URL != "" {
+		// A duplicate of the active feed was retired. Stay on the same
+		// subscription rather than silently activating the first unrelated one.
+		if matches := s.a.profiles.SameURL(previous.URL, ""); len(matches) == 1 && !s.held[itemPrefix+matches[0].UID] {
+			if err := s.a.profiles.SetCurrentQuiet(matches[0].UID); err != nil {
+				return err
+			}
 		}
 	}
 	if _, ok := s.a.profiles.Current(); !ok {

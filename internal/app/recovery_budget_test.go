@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -42,10 +43,23 @@ func TestBoundFullApplyRecovery(t *testing.T) {
 				if p == nil || p.failures != i {
 					t.Fatalf("lost retry budget at %d", i)
 				}
-				if err := a.applyTo(t.Context(), nil, false); err != nil || a.applyRetry != p || attempts.Load() != int32(i) {
+				if i == 2 {
+					// A TUN change during a lightweight probe must not retire
+					// the budget or let the next automatic request start over.
+					a.tunEpoch.Add(1)
+					a.applyMu.Lock()
+					a.scheduleApplyRecovery(p)
+					next := a.applyRetry
+					a.applyMu.Unlock()
+					if next == nil || p == next || next.failures != i || !next.timer.Stop() {
+						t.Fatal("lost pending automatic budget across TUN change")
+					}
+					p = next
+				}
+				if err := a.applyTo(t.Context(), nil, false); !errors.Is(err, errApplyDeferred) || a.applyRetry != p || attempts.Load() != int32(i) {
 					t.Fatal("automatic refresh displaced pending timer", err)
 				}
-				if err := a.applyConfig(from(t.Context(), "sync")); err != nil || a.applyRetry != p || attempts.Load() != int32(i) {
+				if err := a.applyConfig(from(t.Context(), "sync")); !errors.Is(err, errApplyDeferred) || a.applyRetry != p || attempts.Load() != int32(i) {
 					t.Fatal("sync spent pending budget", err)
 				}
 				if err := a.runApply(t.Context(), nil, false, nil, 0, p); err == nil {
@@ -60,6 +74,11 @@ func TestBoundFullApplyRecovery(t *testing.T) {
 			}
 			if !a.snapshot().ApplyPaused || a.snapshot().configProblem() == a.snapshot().ConfigError {
 				t.Fatal("pause missing from persistent error")
+			}
+			for _, source := range []string{"sync", "wifi", "agent", "service install", "service available", "other"} {
+				if err := a.applyConfig(from(t.Context(), source)); !errors.Is(err, errApplyDeferred) {
+					t.Fatal(source, "falsely reported success", err)
+				}
 			}
 			for range 10 {
 				_ = a.applyTo(t.Context(), nil, false)

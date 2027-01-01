@@ -123,6 +123,11 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 	if next.Current != "" && !slices.ContainsFunc(next.Items, func(p Profile) bool { return p.UID == next.Current && p.IsProfile() }) {
 		return errors.New("invalid current profile UID")
 	}
+	lock, err := m.beginPublication()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if len(writes) != 0 {
 		journal, prepErr := m.prepareJournal(writes)
 		if prepErr != nil {
@@ -162,9 +167,22 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 	}
 	before := m.index
 	m.index = next
-	if err := m.saveIndex(); err != nil {
+	if err := m.writeIndex(next); err != nil {
 		m.index = before
 		return err
+	}
+	// A concurrent publisher may recreate a removed UID. Retire its old
+	// files only while this commit still owns the directory lock.
+	live := make(map[string]*Version, len(next.Items))
+	for _, p := range next.Items {
+		live[p.UID] = p.Prev
+	}
+	for _, p := range before.Items {
+		if prev, ok := live[p.UID]; !ok {
+			m.removeFilesLocked(p.UID)
+		} else if prev == nil && p.Prev != nil {
+			_ = os.Remove(m.prevPath(p.UID))
+		}
 	}
 	// Invalidate only after publication. Comparing timestamps or content
 	// alone misses same-second edits and a rollback followed by its undo.

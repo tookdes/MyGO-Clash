@@ -61,7 +61,7 @@ func (m *Manager) discardOrphanUndos() {
 		var header [64]byte
 		count, _ := file.Read(header[:])
 		_ = file.Close()
-		if secure.IsSealed(header[:count]) {
+		if secure.HasCurrentEnvelope(header[:count]) {
 			_ = os.Remove(p)
 		}
 	}

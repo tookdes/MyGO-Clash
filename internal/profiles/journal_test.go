@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"reflect"
 	"testing"
 )
@@ -68,6 +69,68 @@ func TestProfileJournalCrashBoundaries(t *testing.T) {
 	}
 }
 
+func TestProfileJournalPublicationLock(t *testing.T) {
+	if dir := os.Getenv("MYGO_PROFILE_LOCK_TEST_DIR"); dir != "" {
+		if lock, err := lockDirectory(dir); err == nil {
+			lock.Close()
+			t.Fatal("concurrent writer acquired lock")
+		}
+		return
+	}
+	m := newManager(t)
+	peer, err := Open(m.dir, m.sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := m.beginPublication()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	// Stop between writing the undo file and installing the marker.
+	if err := m.sealer.WriteFile(m.undoPath(0), []byte("original"), "transaction"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProfileJournalPublicationLock$")
+	cmd.Env = append(os.Environ(), "MYGO_PROFILE_LOCK_TEST_DIR="+m.dir)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(b))
+	}
+	if _, err := Open(m.dir, m.sealer); err == nil {
+		t.Fatal("second Open crossed a pending commit")
+	}
+	if _, err := os.Stat(m.undoPath(0)); err != nil {
+		t.Fatal("in-flight undo deleted", err)
+	}
+	if err := peer.saveIndex(); err == nil {
+		t.Fatal("concurrent metadata writer")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetContent(GlobalRules, []byte("rules: []")); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SetContent(GlobalRules, []byte("rules: [stale]")); err == nil {
+		t.Fatal("stale manager overwrote newer index")
+	}
+	if _, err := peer.Export(); err == nil {
+		t.Fatal("backed up a mixed-generation snapshot")
+	}
+	if _, _, err := peer.SyncView(); err == nil {
+		t.Fatal("exported a mixed-generation snapshot")
+	}
+	if _, _, err := peer.runtimeSnapshot(); err == nil {
+		t.Fatal("applied a mixed-generation snapshot")
+	}
+	if err := peer.saveIndex(); err == nil {
+		t.Fatal("stale metadata replaced newer index")
+	}
+	if got, err := m.Content(GlobalRules); err != nil || string(got) != "rules: []" {
+		t.Fatal(string(got), err)
+	}
+}
+
 func TestProfileJournalOrphans(t *testing.T) {
 	m := newManager(t)
 	if err := m.sealer.WriteFile(m.undoPath(42), []byte("old body"), "old transaction"); err != nil {
@@ -78,6 +141,11 @@ func TestProfileJournalOrphans(t *testing.T) {
 		if err := os.WriteFile(name, []byte("unrelated"), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	bad := m.sealer.Seal([]byte("unrelated"), "other")
+	bad[4]++
+	if err := os.WriteFile(m.undoPath(1), bad, 0600); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := Open(m.dir, m.sealer); err != nil {
 		t.Fatal(err)

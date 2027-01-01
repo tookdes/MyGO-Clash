@@ -2,6 +2,14 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.12
+
+- 修复多台设备各自添加同一订阅后，后台刷新时间不同导致两份订阅互相删除的问题。同一份云端清单统一保留一份，未确认的本机手工编辑不会被自动去重删除。/ Fix duplicate subscriptions deleting each other after devices refresh at different times. Choose one survivor in the same cloud manifest and protect unconfirmed local edits.
+- 备用订阅后台刷新不再使已有冲突选择失效。首次遇到无法读取的新订阅对象时保留远端对象和排序，允许无关项目同步并报告未完成。/ Keep conflict choices stable during inactive feed refreshes. Preserve unreadable new objects and their ordering, sync independent changes and report incomplete syncs.
+- 订阅页增加重试按钮。手动更新当前订阅、首次导入可以重试；Wi-Fi 规则、同步和自动化不能重置重载次数。端口在首次暂停检查前释放也能恢复。/ Retry directly from Profiles or by refreshing the current feed or importing the first profile. Wi-Fi, sync and automation share the existing reload limit. Detect ports released before the first paused check.
+- 修复扩展清理误拒仅由内联节点提供的策略组。订阅目录的写入和恢复使用跨进程锁，防止误清理其他进程正在使用的恢复文件。/ Accept valid groups backed only by inline providers after extension cleanup. Serialize profile publication and recovery across processes to protect in-flight undo files.
+- DNS 重绑退避期间继续检查 TCP 和 UDP，修复时仅使用本次提交的解析器。已安装特权服务的用户请在网络设置中手动更新至 Revision 13。/ Keep sampling TCP and UDP during DNS rebind backoff. Only use the committed resolver for repairs. If installed, update the privileged helper to revision 13 in Network settings.
+
 ## 1.2.5-test.11
 
 - 系统代理守卫在写入期间也会记住唤醒请求。切换接管方式时，旧请求不再覆盖后来修改的代理地址、绕过列表、端口或 TUN 参数。/ Queue wake checks even during system proxy writes. A pending handoff no longer overrides newer proxy addresses, bypass lists, ports or TUN settings.

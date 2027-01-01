@@ -8,7 +8,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/log"
 	D "github.com/miekg/dns"
@@ -190,7 +189,7 @@ func (h *host) checkListeners(ctx context.Context, watch *socketWatch, now time.
 		watch.generation, watch.suspect, watch.dns = d, dnsListeners{}, socketBackoff{}
 	}
 	h.applyMu.Unlock()
-	if ctx.Err() != nil || d.addr == "" || now.Before(watch.dns.until) {
+	if ctx.Err() != nil || d.addr == "" {
 		return controllerErr
 	}
 	suspect := &watch.suspect
@@ -206,7 +205,12 @@ func (h *host) checkListeners(ctx context.Context, watch *socketWatch, now time.
 	lostTCP := !d.tcp.alive() || bad.tcp != nil && suspect.tcp == bad.tcp
 	lostUDP := !d.udp.alive() || bad.udp != nil && suspect.udp == bad.udp
 	*suspect = bad
-	if (!lostTCP && !lostUDP) || ctx.Err() != nil || !h.applyMu.TryLock() {
+	// Throttle rebinds only. A failure of the other transport must still
+	// be sampled during backoff, and a recovered pair clears the penalty.
+	if !lostTCP && !lostUDP && bad.tcp == nil && bad.udp == nil && ctx.Err() == nil {
+		watch.dns = socketBackoff{}
+	}
+	if now.Before(watch.dns.until) || (!lostTCP && !lostUDP) || ctx.Err() != nil || !h.applyMu.TryLock() {
 		return controllerErr
 	}
 	defer h.applyMu.Unlock()
@@ -215,14 +219,11 @@ func (h *host) checkListeners(ctx context.Context, watch *socketWatch, now time.
 	}
 	service := h.dnsService
 	if service == nil {
-		// A committed enabled DNS listener requires the core's resolver.
-		// Never reuse the resolver of an earlier configuration.
-		service = resolver.DefaultService
-		if service == nil {
-			err := fmt.Errorf("DNS resolver unavailable at %s", d.addr)
-			watch.dns.record(now, err)
-			return errors.Join(controllerErr, err)
-		}
+		// Only the synchronous executor commit can attach its own resolver.
+		// A later global variable is not proof of ownership.
+		err := fmt.Errorf("DNS resolver unavailable at %s", d.addr)
+		watch.dns.record(now, err)
+		return errors.Join(controllerErr, err)
 	}
 	keep := d
 	if lostTCP {

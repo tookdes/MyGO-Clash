@@ -204,16 +204,13 @@ func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.L
 		if len(opt.Proxies) > 0 && providers.Has(opt.Name) || opt.EmptyFallback != "" && !names[opt.EmptyFallback] {
 			return bad
 		}
-		guard, ok := newGroupGuard(opt, uses)
+		guard, ok := newGroupGuard(opt)
 		if !ok {
 			return bad
 		}
-		if uses != 0 {
-			used := opt.Use
-			if opt.IncludeAll || opt.IncludeAllProviders {
-				used = providers.Keys()
-			}
-			guard.uncertain = !knownProviderExits(providers, used)
+		if opt.IncludeAll || opt.IncludeAllProviders {
+			guard.providers = slices.Clone(providers.Keys())
+			slices.Sort(guard.providers)
 		}
 		if opt.Type == "select" {
 			var selector outboundgroup.SelectorOption
@@ -283,7 +280,7 @@ func validateEffective(cfg *yamlx.Map, source *groupMembers, warn func(enhance.L
 	if cleaned {
 		// Match mihomo's AllProxies, not group declaration or map order.
 		slices.Sort(pool)
-		if !safeCleanup(order, groups, guards, kinds, exits, pool) {
+		if !safeCleanup(order, groups, guards, kinds, exits, pool, providers) {
 			return bad
 		}
 	}

@@ -75,10 +75,28 @@ func (s Profiles) Create(ctx context.Context, np profiles.NewProfile) (profiles.
 	if err != nil {
 		return p, err
 	}
-	if cur, _ := s.a.profiles.Current(); cur.UID == p.UID {
-		s.a.scheduleApply()
-	}
+	s.queueManualProfile(ctx, p.UID, false)
 	return p, nil
+}
+
+// A manual refresh of unchanged bytes is also a retry when the prior
+// apply is pending. A successful, healthy no-op download is not a reload.
+func (s Profiles) queueManualProfile(ctx context.Context, uid string, refresh bool) {
+	if !manualApply(ctx) || ctx.Err() != nil {
+		return
+	}
+	if cur, ok := s.a.profiles.Current(); !ok || cur.UID != uid {
+		return
+	}
+	if refresh {
+		s.a.applyMu.Lock()
+		pending := s.a.applyPaused != nil || s.a.applyRetry != nil
+		s.a.applyMu.Unlock()
+		if !pending {
+			return
+		}
+	}
+	s.a.queueApply(false, true)
 }
 
 // ImportFile asks for a file and creates a local profile from it.
@@ -111,6 +129,7 @@ func (s Profiles) ImportFile(ctx context.Context) (*profiles.Profile, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.queueManualProfile(ctx, p.UID, false)
 	return &p, nil
 }
 
@@ -168,9 +187,7 @@ func (s Profiles) importText(ctx context.Context, text string) (*profileImport, 
 	if err != nil {
 		return nil, err
 	}
-	if cur, _ := s.a.profiles.Current(); cur.UID == p.UID {
-		s.a.scheduleApply()
-	}
+	s.queueManualProfile(ctx, p.UID, false)
 	return &profileImport{local: &p}, nil
 }
 
@@ -223,6 +240,7 @@ func (s Profiles) Update(ctx context.Context, uid string, withProxy *bool) (prof
 	s.a.main.refresh()
 	p, err := s.a.profiles.Update(ctx, uid, withProxy)
 	if err == nil {
+		s.queueManualProfile(ctx, uid, true)
 		go s.a.checkQuotas()
 	}
 	return p, err
@@ -240,9 +258,11 @@ func (s Profiles) UpdateAll(ctx context.Context) (map[string]string, error) {
 		}
 		if _, err := s.a.profiles.Update(ctx, p.UID, nil); err != nil {
 			failed[p.UID] = err.Error()
+		} else {
+			s.queueManualProfile(ctx, p.UID, true)
 		}
 	}
-	return failed, nil
+	return failed, ctx.Err()
 }
 
 // Patch changes a profile's name, description, URL or options.
@@ -257,6 +277,9 @@ func (s Profiles) Patch(ctx context.Context, uid string, p profiles.Patch) (prof
 func (s Profiles) Delete(ctx context.Context, uid string) error {
 	if err := s.a.waitReady(ctx); err != nil {
 		return err
+	}
+	if !manualApply(ctx) {
+		return s.a.profiles.DeleteAutomatic(uid)
 	}
 	return s.a.profiles.Delete(uid)
 }
@@ -289,7 +312,10 @@ func (s Profiles) Activate(ctx context.Context, uid string) error {
 			if undo := s.a.profiles.SetCurrentForApply(prev.UID); undo != nil {
 				return errors.Join(err, undo)
 			}
-			return errors.Join(err, s.a.applyConfig(s.a.ctx))
+			if errors.Is(err, errApplyDeferred) {
+				return err
+			}
+			return errors.Join(err, s.a.applyConfig(from(s.a.ctx, sourceOf(ctx))))
 		}
 		return err
 	}

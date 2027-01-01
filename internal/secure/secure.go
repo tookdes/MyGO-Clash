@@ -94,6 +94,12 @@ func (s *Sealer) Seal(data []byte, label string) []byte {
 // IsSealed reports whether data starts like sealed data.
 func IsSealed(data []byte) bool { return len(data) >= headerSize && bytes.Equal(data[:4], magic) }
 
+// HasCurrentEnvelope checks framing only, not authenticity. A lost journal
+// no longer has the per-transaction label required to unseal its side files.
+func HasCurrentEnvelope(data []byte) bool {
+	return IsSealed(data) && data[4] == formatVersion && len(data) >= headerSize+chacha20poly1305.Overhead
+}
+
 // Unseal decrypts data sealed with label.
 func (s *Sealer) Unseal(data []byte, label string) ([]byte, error) {
 	if !IsSealed(data) {

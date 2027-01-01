@@ -194,8 +194,31 @@ func TestSecondaryBindOnlyProbesWhileOccupied(t *testing.T) {
 	if err := a.runApply(ctx, nil, false, nil, 0, p); err != nil || applies.Load() != 2 || !a.snapshot().Ready {
 		t.Fatal(err)
 	}
+	// No post-pause busy sample: the actual fifth 409 must be enough
+	// when the other program exits before the first 15-minute probe.
 	a.applyMu.Lock()
-	paused := &applyRecovery{client: a.core.Control(), epoch: a.tunEpoch.Load(), conflicts: 5, bindID: p.bindID}
+	paused := &applyRecovery{client: a.core.Control(), epoch: a.tunEpoch.Load(), conflicts: 4, failures: 4, bindID: p.bindID}
+	a.prepareApplyRetry(paused, &coreapi.APIError{Status: http.StatusConflict}, 7897)
+	a.scheduleApplyRecovery(paused)
+	a.applyMu.Unlock()
+	if !paused.timer.Stop() {
+		t.Fatal("no probe after fifth rejection")
+	}
+	// A rejected TUN request can advance the epoch without applying any
+	// new configuration. The old callback must not send, or strand the pause.
+	a.tunEpoch.Add(1)
+	a.probePausedApply(paused)
+	if a.pausedProbe == nil || a.pausedProbe == paused || a.pausedProbe.epoch != a.tunEpoch.Load() || !a.pausedProbe.timer.Stop() || applies.Load() != 2 {
+		t.Fatal("TUN change lost the paused check or replayed a stale apply")
+	}
+	paused = a.pausedProbe
+	a.probePausedApply(paused)
+	if applies.Load() != 3 || a.snapshot().ApplyPaused {
+		t.Fatal("release before first probe was missed")
+	}
+	applies.Store(2)
+	a.applyMu.Lock()
+	paused = &applyRecovery{client: a.core.Control(), epoch: a.tunEpoch.Load(), conflicts: 5, failures: 5, bindID: p.bindID}
 	a.scheduleApplyRecovery(paused)
 	a.applyMu.Unlock()
 	probe := func() {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	lc "github.com/metacubex/mihomo/listener/config"
 	D "github.com/miekg/dns"
@@ -143,8 +144,9 @@ func TestDNSRepairWithoutApply(t *testing.T) {
 			if err == nil || h.dns != before || healthy.checkSocket(t.Context()) != nil {
 				t.Fatal("a failed UDP repair displaced the TCP listener")
 			}
-			if err := h.checkListeners(t.Context(), &watch, now.Add(30*time.Second)); err != nil || h.dns != before {
-				t.Fatal("retry bypassed DNS backoff", err)
+			watch.suspect = dnsListeners{tcp: healthy}
+			if err := h.checkListeners(t.Context(), &watch, now.Add(30*time.Second)); err != nil || h.dns != before || watch.suspect.tcp != nil || watch.suspect.udp != lost {
+				t.Fatal("DNS backoff skipped health samples or allowed early rebind", err)
 			}
 			now = now.Add(time.Minute)
 		}
@@ -165,6 +167,25 @@ func TestDNSRepairWithoutApply(t *testing.T) {
 	cancel()
 	if err := h.checkListeners(ctx, &watch, now); err != nil || h.dns != before {
 		t.Fatal("shutdown allowed a new listener")
+	}
+}
+
+func TestDNSRepairDoesNotBorrowGlobalResolver(t *testing.T) {
+	old := resolver.DefaultService
+	defer func() { resolver.DefaultService = old }()
+	resolver.DefaultService = dnsReply(D.RcodeNameError)
+	h := &host{life: t.Context(), dns: dnsListeners{addr: "127.0.0.1:0"}}
+	defer func() { h.dns.closeExcept(dnsListeners{}) }()
+	var w socketWatch
+	now := time.Now()
+	if err := h.checkListeners(t.Context(), &w, now); err == nil || h.dnsService != nil || h.dns.tcp != nil || w.dns.delay != time.Minute {
+		t.Fatal("borrowed unowned resolver", err)
+	}
+	if err := h.checkListeners(t.Context(), &w, now.Add(30*time.Second)); err != nil || w.dns.delay != time.Minute {
+		t.Fatal("missing sockets cleared repair backoff", err)
+	}
+	if err := h.checkListeners(t.Context(), &w, now.Add(time.Minute)); err == nil || w.dns.delay != 2*time.Minute {
+		t.Fatal("missing resolver did not increase backoff", err)
 	}
 }
 

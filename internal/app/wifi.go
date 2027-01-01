@@ -173,7 +173,7 @@ func (a *App) applyWiFiRule(ssid string, r *config.WiFiRule) {
 	}
 	var parts []string
 	if r.ProfileUID != "" {
-		if err := (Profiles{a}).Activate(ctx, r.ProfileUID); err == nil {
+		if err := (Profiles{a}).Activate(from(ctx, "wifi"), r.ProfileUID); err == nil {
 			parts = append(parts, tr(a, "profile"))
 		}
 	}

@@ -27,6 +27,7 @@ type profilesPage struct {
 	importing  *ui.Signal[bool]
 	qrBusy     *ui.Signal[bool]
 	updating   *ui.Signal[bool]
+	reapplying *ui.Signal[bool]
 	busy       map[string]string // what a profile does, by UID
 	busyVer    *ui.Signal[uint64]
 	errOpen    map[string]bool
@@ -106,6 +107,9 @@ func (s *profilesPage) ensure() {
 	}
 	if s.qrBusy == nil {
 		s.qrBusy = ui.NewSignal(false)
+	}
+	if s.reapplying == nil {
+		s.reapplying = ui.NewSignal(false)
 	}
 	if s.updating == nil {
 		s.updating = ui.NewSignal(false)
@@ -311,7 +315,17 @@ func (m *mainUI) profilesView() {
 
 	ui.ScrollView().Key("profiles").TrackScroll(m.keepScroll("profiles")).Style(style.Grow(1), style.Gap(14), style.Padding(4, 22, 22)).Children(func() {
 		ui.Show(func() bool { return m.stateRead().configProblem() != "" }, func() {
-			m.banner("danger", func() string { return m.stateRead().configProblem() }, nil)
+			m.banner("danger", func() string { return m.stateRead().configProblem() }, func() {
+				m.busySwap("reapply-busy", s.reapplying, func() {
+					m.button("reapply", locales.ProfilesRetry, icRefreshCw, "").OnClick(func() {
+						if s.reapplying.Peek() {
+							return
+						}
+						s.reapplying.Set(true)
+						m.run(locales.HomeConfigError(), func() error { return Core{a}.Reapply(context.Background()) }, func(error) { s.reapplying.Set(false) })
+					})
+				})
+			})
 		})
 		// Importing: a URL, a file, a new profile, or Sub-Store.
 		ui.Row().Style(style.Padding(10), style.Gap(8), style.Radius(tileRadius), style.Background(m.cCard), style.Align(style.Center)).Children(func() {

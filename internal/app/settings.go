@@ -242,8 +242,9 @@ func (a *App) applySettingsChange(ctx context.Context, old, cur config.Settings,
 		a.syncer.restart()
 		// The core's node forwards the port of word between devices.
 		if cur.Tailscale.Mode == "embedded" && changed(func(s config.Settings) any { return autoSync(s.Sync) && s.Sync.Tailnet }) && !needRestart {
+			explicit := manualApply(ctx)
 			go func() {
-				if err := a.applyTo(a.ctx, nil, false); err != nil {
+				if err := a.applyWithIntent(a.ctx, nil, false, nil, 0, nil, explicit); err != nil {
 					log.Printf("apply the configuration for sync: %v", err)
 				}
 			}()
@@ -570,7 +571,7 @@ func (a *App) installServiceForTun() {
 	}
 	if svc.Usable() || a.snapshot().Core.Privileged {
 		if a.retryMissingTun() {
-			a.notifyErr("settings/network", tr(a, "applyFailed"), a.retryTun(a.ctx))
+			a.notifyErr("settings/network", tr(a, "applyFailed"), a.retryTun(from(a.ctx, "service available")))
 		} else {
 			_, err := a.updateSettings(from(a.ctx, "service available"), func(s *config.Settings) { s.Tun.Enabled = true })
 			a.notifyErr("settings/network", tr(a, "applyFailed"), err)

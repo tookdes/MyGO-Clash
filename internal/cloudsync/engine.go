@@ -33,6 +33,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -368,6 +369,9 @@ type Report struct {
 	Retries   int        `json:"retries"`
 	Devices   int        `json:"devices"`
 	Duration  time.Duration
+	// A first-seen profile could not be inspected. Other independent
+	// paths can still commit, but the caller must see a partial failure.
+	deferred error
 	// Labels names the paths sent and received, for people.
 	Labels map[string]string `json:"labels,omitempty"`
 }
@@ -397,6 +401,12 @@ type Engine struct {
 	// FilterItems rebuilds the per-manifest exclusions, including order,
 	// before an idle check and again after every conditional retry.
 	FilterItems func(Manifest, map[string]IgnoredProfile)
+	// HoldUnavailable withholds a first-seen unreadable item and order via Wanted.
+	HoldUnavailable func(path string)
+	// Duplicates compares the exact documents that would coexist after
+	// this plan. Return loser -> winner; never infer deletions from a
+	// skipped local write on the next sync.
+	Duplicates func(live map[string][]byte) (map[string]string, error)
 	// Now is the clock, for tests.
 	Now func() time.Time
 	// Self is what the manifest says of this device, beside its name, OS
@@ -518,6 +528,7 @@ const (
 	actMerge
 	actCopy // keep both: copy remote aside, then push local
 	actConflict
+	actDedup // delete in the same manifest as the winning document
 )
 
 type step struct {
@@ -686,6 +697,9 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		if err := e.checkCopies(steps, planned, &rep); err != nil {
 			return rep, err
 		}
+		if err := e.planDuplicates(steps, planned); err != nil {
+			return rep, err
+		}
 		next, err := e.buildManifest(ctx, rm.m, steps, planned)
 		if err != nil {
 			return rep, err
@@ -697,7 +711,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 		}
 		changedRemote := false
 		for _, s := range steps {
-			if s.act == actPush || s.act == actMerge || s.act == actCopy {
+			if s.act == actPush || s.act == actMerge || s.act == actCopy || s.act == actDedup {
 				changedRemote = true
 			}
 		}
@@ -775,7 +789,7 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 			switch {
 			case s.act == actConflict:
 				// A conflict keeps its base until it is resolved.
-			case s.act == actPull && s.data == nil:
+			case s.act == actDedup || s.act == actPull && s.data == nil:
 				delete(e.State.BaseData, s.path) // the server deleted it
 			case s.data != nil:
 				e.State.BaseData[s.path] = s.data // merged, pulled or pushed data
@@ -822,6 +836,9 @@ func (e *Engine) Sync(ctx context.Context) (Report, error) {
 				}
 			}
 		}
+		if rep.deferred != nil {
+			return rep, rep.deferred
+		}
 		if rm.exists {
 			e.maybeGC(ctx, next)
 		} else {
@@ -857,6 +874,7 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 	sorted := slices.Sorted(maps.Keys(paths))
 	// Pull and merge results stay resident until the entire plan is applied.
 	remaining := 256 << 20
+	rep.deferred = nil
 	var steps []step
 	var conflicts []Conflict
 	previous := make(map[string]Conflict, len(e.State.Conflicts))
@@ -911,14 +929,31 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 		if e.InspectItem != nil && strings.HasPrefix(p, "profiles/item/") && rLive && hashes[p] != r.Hash && !cachedConflict {
 			inspected = e.State.BaseData[p]
 			if inspected == nil || e.Keys.Hash(inspected) != r.Hash {
-				if r.Size > remaining {
-					return nil, errors.New("too much data to download in one sync")
-				}
-				remaining -= r.Size
 				var err error
-				inspected, err = e.download(ctx, r)
+				if !validObject(r) || r.Size > remaining {
+					err = errors.New("invalid or oversized sync object")
+				} else {
+					remaining -= r.Size
+					inspected, err = e.download(ctx, r)
+				}
+				if err == nil && !json.Valid(inspected) {
+					err = errors.New("unrecognized profile envelope")
+				}
 				if err != nil {
-					return nil, err
+					// Never mask a change to an owned path, a user decision,
+					// cancellation, or a server-wide cooldown. No negative
+					// caching: retry the same hash after remote repair.
+					if e.HoldUnavailable == nil || e.Wanted == nil || hasBase || lExists || pending || ctx.Err() != nil || e.Client.RetryAt().After(e.now()) {
+						return nil, err
+					}
+					e.HoldUnavailable(p)
+					if e.Wanted(p) {
+						return nil, err
+					}
+					if rep.deferred == nil {
+						rep.deferred = fmt.Errorf("sync incomplete: cannot inspect %s: %w", p, err)
+					}
+					continue
 				}
 			}
 			var unsupported string
@@ -1020,6 +1055,52 @@ func (e *Engine) plan(ctx context.Context, local map[string]Item, hashes map[str
 	}
 	rep.Conflicts = conflicts
 	return steps, nil
+}
+
+// Compare only resolved documents. A stale local observation, a conflicting
+// item or a tombstone cannot elect a winner. Recompute after every replan.
+func (e *Engine) planDuplicates(steps []step, hashes map[string]string) error {
+	if e.Duplicates == nil || e.InspectItem == nil {
+		return nil
+	}
+	// A cached idle check must never turn into a manifest write. Only
+	// resolve duplicates on a plan introducing or changing a profile.
+	changed := slices.ContainsFunc(steps, func(s step) bool {
+		return strings.HasPrefix(s.path, "profiles/item/") && (s.act == actPull && s.data != nil || s.act == actPush && s.local != nil || s.act == actMerge)
+	})
+	if !changed {
+		return nil
+	}
+	live := make(map[string][]byte)
+	for _, s := range steps {
+		if !strings.HasPrefix(s.path, "profiles/item/") || s.act == actConflict || s.act == actCopy || e.State.Resolutions[s.path] != "" {
+			continue
+		}
+		data := s.data
+		if data == nil && s.act != actPull && s.local != nil {
+			data = s.local.Data
+		}
+		if data != nil {
+			live[s.path] = data
+		}
+	}
+	losers, err := e.Duplicates(live)
+	if err != nil {
+		return err
+	}
+	for i := range steps {
+		s := &steps[i]
+		winner, drop := losers[s.path]
+		if !drop {
+			continue
+		}
+		if live[s.path] == nil || live[winner] == nil || losers[winner] != "" {
+			return errors.New("invalid subscription deduplication plan")
+		}
+		s.act, s.data = actDedup, nil
+		delete(hashes, s.path)
+	}
+	return nil
 }
 
 // resolve decides a path changed differently on both sides.
@@ -1167,7 +1248,7 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 	for i := range steps {
 		s := &steps[i]
 		switch s.act {
-		case actPush, actMerge, actCopy:
+		case actPush, actMerge, actCopy, actDedup:
 			clock := e.State.Base[s.path].Clock
 			if s.remote != nil {
 				clock = clock.Merge(s.remote.Clock)
@@ -1177,7 +1258,7 @@ func (e *Engine) buildManifest(ctx context.Context, remote Manifest, steps []ste
 			if data == nil && s.local != nil {
 				data = s.local.Data
 			}
-			if s.local == nil && s.act == actPush {
+			if s.act == actDedup || s.local == nil && s.act == actPush {
 				en.Deleted = true
 				if s.remote != nil {
 					en.Label = s.remote.Label
@@ -1523,6 +1604,12 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 		case actMerge:
 			changes[s.path] = s.data
 			rep.Merged = append(rep.Merged, s.path)
+		case actDedup:
+			if s.local != nil {
+				changes[s.path] = nil
+				rep.Pulled = append(rep.Pulled, s.path)
+			}
+			rep.Pushed = append(rep.Pushed, s.path)
 		case actCopy, actPush:
 			rep.Pushed = append(rep.Pushed, s.path)
 		}
@@ -1538,7 +1625,7 @@ func (e *Engine) applyLocal(ctx context.Context, steps []step, rep *Report) erro
 		return err
 	}
 	for _, s := range steps {
-		if s.act != actPull && s.act != actMerge {
+		if s.act != actPull && s.act != actMerge && !(s.act == actDedup && s.local != nil) {
 			continue
 		}
 		it, exists := fresh[s.path]

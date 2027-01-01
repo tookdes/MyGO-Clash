@@ -6,6 +6,7 @@ import (
 
 	"github.com/dlclark/regexp2"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/common/structure"
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
@@ -34,11 +35,11 @@ type groupGuard struct {
 	excludeTypes []string
 	selected     string
 	directFirst  bool
-	reordered    bool
+	providers    []string
 	cleaned      bool
 }
 
-func newGroupGuard(opt outboundgroup.GroupCommonOption, uses int) (*groupGuard, bool) {
+func newGroupGuard(opt outboundgroup.GroupCommonOption) (*groupGuard, bool) {
 	filters, ok := compileFilters(opt.Filter)
 	if !ok {
 		return nil, false
@@ -53,9 +54,7 @@ func newGroupGuard(opt outboundgroup.GroupCommonOption, uses int) (*groupGuard, 
 		exclude:      exclude,
 		excludeTypes: strings.Split(opt.ExcludeType, "|"),
 		directFirst:  len(opt.Proxies) > 0 && opt.Proxies[0] == "DIRECT",
-		// Explicit members form a compatible provider. Positive filters
-		// skip it, except for multi-filter sorting across providers.
-		reordered: uses > 0 && len(filters) > 1,
+		providers:    opt.Use,
 	}, true
 }
 
@@ -72,21 +71,125 @@ func adapterKind(kind string) string {
 	return strings.ReplaceAll(kind, "-", "")
 }
 
-// HTTP and file payloads are not available at admission time. Validated
-// inline nodes can prove that an automatic group cannot pick a direct adapter.
-func knownProviderExits(providers *yamlx.Map, used []string) bool {
-	for _, name := range used {
-		p := providers.Map(name)
-		if field(p, "type") != "inline" {
-			return false
-		}
-		for _, raw := range p.Slice("payload") {
-			if policyAdapter(raw.(*yamlx.Map)) {
-				return false
+// Inline names live in a provider, not in the top-level policy namespace.
+// Keeping the type and exit proof on the member avoids name collisions.
+type groupMember struct {
+	name, kind string
+	exit       bool
+	compatible bool // an explicit or include-all-proxies member
+}
+
+// Providers and group multi-filters are stable, filter-first, first name
+// wins. The cross-provider reorder keeps unmatched explicit members last.
+func selectMembers(in []groupMember, filters []*regexp2.Regexp, keepRest bool) ([]groupMember, bool) {
+	if len(filters) == 0 && keepRest {
+		return in, true
+	}
+	seen := map[string]bool{}
+	var out []groupMember
+	for _, re := range filters {
+		for _, p := range in {
+			if seen[p.name] {
+				continue
+			}
+			match, err := re.MatchString(p.name)
+			if err != nil {
+				return nil, false
+			}
+			if match {
+				seen[p.name] = true
+				out = append(out, p)
 			}
 		}
 	}
-	return true
+	if keepRest || len(filters) == 0 {
+		for _, p := range in {
+			if !seen[p.name] {
+				seen[p.name] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out, true
+}
+
+func excludeMembers(in []groupMember, filters []*regexp2.Regexp, types []string) ([]groupMember, bool) {
+	out := in[:0]
+next:
+	for _, p := range in {
+		for _, kind := range types {
+			if strings.EqualFold(kind, p.kind) {
+				continue next
+			}
+		}
+		for _, re := range filters {
+			match, err := re.MatchString(p.name)
+			if err != nil {
+				return nil, false
+			}
+			if match {
+				continue next
+			}
+		}
+		out = append(out, p)
+	}
+	return out, true
+}
+
+// Don't run arbitrary provider transformations to prove an exit. Provider
+// exclude-type uses the raw YAML type; group exclude-type uses AdapterType.
+func inlineMembers(p *yamlx.Map) ([]groupMember, bool) {
+	if field(p, "type") != "inline" {
+		return nil, false
+	}
+	var opt struct {
+		Filter   string `provider:"filter,omitempty"`
+		Exclude  string `provider:"exclude-filter,omitempty"`
+		Types    string `provider:"exclude-type,omitempty"`
+		Override struct {
+			Prefix      string `provider:"additional-prefix,omitempty"`
+			Suffix      string `provider:"additional-suffix,omitempty"`
+			Rename      []any  `provider:"proxy-name,omitempty"`
+			Expressions []any  `provider:"override-expr,omitempty"`
+		} `provider:"override,omitempty"`
+	}
+	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
+	if decoder.Decode(p.ToStd(), &opt) != nil || len(opt.Override.Rename)+len(opt.Override.Expressions) > 0 {
+		return nil, false
+	}
+	filters, ok := compileFilters(opt.Filter)
+	if !ok {
+		return nil, false
+	}
+	exclude, ok := compileFilters(opt.Exclude)
+	if !ok {
+		return nil, false
+	}
+	var members []groupMember
+	for _, raw := range p.Slice("payload") {
+		n, ok := raw.(*yamlx.Map)
+		if !ok {
+			return nil, false
+		}
+		name, ok := n.Value("name").(string)
+		if !ok {
+			continue
+		}
+		members = append(members, groupMember{name: name, kind: field(n, "type"), exit: !policyAdapter(n)})
+	}
+	members, ok = excludeMembers(members, exclude, strings.Split(opt.Types, "|"))
+	if !ok {
+		return nil, false
+	}
+	members, ok = selectMembers(members, filters, false)
+	if !ok || len(members) == 0 {
+		return nil, false
+	}
+	for i := range members {
+		members[i].name = opt.Override.Prefix + members[i].name + opt.Override.Suffix
+		members[i].kind = adapterKind(members[i].kind)
+	}
+	return members, true
 }
 
 // Positive filters apply to include-all expansion but not to the explicit
@@ -116,7 +219,8 @@ func (g *groupGuard) expansion(pool []string) ([]string, bool) {
 
 // Resolve only static members, bottom up. A dynamic provider or the core's
 // COMPATIBLE empty fallback is not evidence of a surviving exit.
-func safeCleanup(order []string, groups dependencies, guards map[string]*groupGuard, kinds map[string]string, exits map[string]bool, pool []string) bool {
+func safeCleanup(order []string, groups dependencies, guards map[string]*groupGuard, kinds map[string]string, exits map[string]bool, pool []string, providers *yamlx.Map) bool {
+	cache := map[string][]groupMember{}
 	needed := make(map[string]bool)
 	for _, name := range order {
 		if guards[name].cleaned || needed[name] {
@@ -131,44 +235,64 @@ func safeCleanup(order []string, groups dependencies, guards map[string]*groupGu
 		if !guard.cleaned && !needed[name] {
 			continue
 		}
-		first, hasExit, allExits := "", false, !guard.uncertain
-		if !guard.reordered {
-			extra, ok := guard.expansion(pool)
+		extra, ok := guard.expansion(pool)
+		if !ok {
+			return false
+		}
+		var members []groupMember
+		for _, list := range [][]string{groups[name], extra} {
+			for _, member := range list {
+				members = append(members, groupMember{name: member, kind: kinds[member], exit: exits[member], compatible: true})
+			}
+		}
+		count := len(guard.providers)
+		if len(members) > 0 {
+			count++
+		}
+		for _, id := range guard.providers {
+			nodes, seen := cache[id]
+			if !seen {
+				nodes, _ = inlineMembers(providers.Map(id))
+				cache[id] = nodes
+			}
+			if nodes == nil {
+				guard.uncertain = true
+				continue
+			}
+			if len(guard.filters) > 0 {
+				nodes, ok = selectMembers(nodes, guard.filters, false)
+				if !ok {
+					return false
+				}
+			}
+			members = append(members, nodes...)
+		}
+		if count > 1 && len(guard.filters) > 1 {
+			if guard.uncertain {
+				return false
+			}
+			members, ok = selectMembers(members, guard.filters, true)
 			if !ok {
 				return false
 			}
-			for _, list := range [][]string{groups[name], extra} {
-			members:
-				for _, member := range list {
-					for _, excluded := range guard.excludeTypes {
-						if strings.EqualFold(kinds[member], excluded) {
-							continue members
-						}
-					}
-					for _, re := range guard.exclude {
-						match, err := re.MatchString(member)
-						if err != nil {
-							return false
-						}
-						if match {
-							continue members
-						}
-					}
-					if first == "" || member == guard.selected {
-						first = member
-					}
-					hasExit = hasExit || exits[member]
-					allExits = allExits && exits[member]
-				}
+		}
+		members, ok = excludeMembers(members, guard.exclude, guard.excludeTypes)
+		if !ok {
+			return false
+		}
+		first, hasExit, allExits := groupMember{}, false, !guard.uncertain
+		for _, member := range members {
+			if first.name == "" || (member.name == guard.selected && first.name != guard.selected) {
+				first = member
 			}
+			hasExit = hasExit || member.exit
+			allExits = allExits && member.exit
 		}
-		if guard.uncertain && guard.selected != "" && guard.selected != first {
-			first = "" // default might be supplied by a dynamic provider
+		if guard.uncertain && (!first.compatible || guard.selected != "" && guard.selected != first.name) {
+			first = groupMember{}
 		}
-		// An automatic child can choose a non-first member. Do not
-		// promote it as a known exit if that could select DIRECT.
-		exits[name] = exits[first] && (kinds[name] == "Selector" || allExits)
-		if guard.cleaned && !exits[name] && !(guard.directFirst && first == "DIRECT" && hasExit) {
+		exits[name] = first.exit && (kinds[name] == "Selector" || allExits)
+		if guard.cleaned && !exits[name] && !(guard.directFirst && first.compatible && first.name == "DIRECT" && hasExit) {
 			return false
 		}
 	}

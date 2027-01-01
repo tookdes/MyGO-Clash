@@ -120,6 +120,12 @@ func (a *App) prepareApplyRetry(p *applyRecovery, err error, port int) {
 			p.busyPort = port
 		}
 	}
+	// The last confirmed bind rejection is already an occupied sample.
+	// Credit it only on initially opening the circuit; another rejection
+	// on the recovery attempt must not create an endless free/retry loop.
+	if (p.conflicts == 5 && p.failures <= maxApplyFailures || p.failures == maxApplyFailures && p.conflicts < 5) && (p.bindID != "" || p.busyPort != 0) {
+		p.sawBusy = true
+	}
 }
 
 // Never send probes (let alone credentials) to an unknown owner. This
@@ -187,6 +193,32 @@ func (a *App) retireApplyRetry(p *applyRecovery) {
 	}
 }
 
+// Under applyMu. A TUN transition can be rejected before a new apply.
+// Replace stale callbacks, not the budget of the same core. Never mutate
+// a generation already being probed outside the lock.
+func (a *App) refreshApplyEpoch(c *coreapi.Client) {
+	epoch := a.tunEpoch.Load()
+	if p := a.applyRetry; p != nil && (p.client != c || p.epoch != epoch) {
+		a.retireApplyRetry(p)
+		if c != nil && c == p.client && !a.stopping() {
+			next := *p
+			next.epoch, next.timer = epoch, nil
+			if a.applyPaused == c {
+				// A probe was handed off just before the epoch changed.
+				a.armPausedProbe(&next)
+			} else {
+				a.scheduleApplyRecovery(&next)
+			}
+		}
+	}
+	if p := a.pausedProbe; p != nil && p.epoch != epoch && p.client == c && a.applyPaused == c && !a.stopping() {
+		p.timer.Stop()
+		next := *p
+		next.epoch = epoch
+		a.armPausedProbe(&next)
+	}
+}
+
 // Called with applyMu held. Clearing the pointer also fences callbacks
 // which have already left the timer and are waiting for an IPC response.
 func (a *App) clearApplyPause() {
@@ -212,7 +244,11 @@ func (a *App) armPausedProbe(p *applyRecovery) {
 // occupied *and then* released. Carry the spent budget across that attempt.
 func (a *App) probePausedApply(p *applyRecovery) {
 	current := func() bool {
-		return a.pausedProbe == p && a.applyPaused == p.client && !a.stopping() && a.core.Control() == p.client && p.epoch == a.tunEpoch.Load()
+		if a.pausedProbe != p || a.applyPaused != p.client || a.stopping() || a.core.Control() != p.client {
+			return false
+		}
+		a.refreshApplyEpoch(p.client)
+		return a.pausedProbe == p
 	}
 	a.applyMu.Lock()
 	live := current()
@@ -227,6 +263,12 @@ func (a *App) probePausedApply(p *applyRecovery) {
 	case p.bindID != "":
 		ok, err := p.client.BindAvailable(ctx, p.bindID)
 		checked, free = err == nil, ok
+		var api *coreapi.APIError
+		if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusConflict) {
+			// Lost binding record: allow one regeneration on the initial
+			// rejection credit, never interpret repeated errors as busy.
+			checked, free = true, true
+		}
 	case p.busyPort != 0:
 		free = mixedPortAvailable(ctx, p.busyPort)
 		checked = ctx.Err() == nil && a.settings.Get().Clash.MixedPort == p.busyPort
@@ -265,8 +307,14 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	if a.applyRetry != nil && a.applyRetry != p {
 		return
 	}
-	if a.stopping() || a.core.Control() != p.client || p.epoch != a.tunEpoch.Load() {
+	if a.stopping() || a.core.Control() != p.client {
 		a.retireApplyRetry(p)
+		return
+	}
+	if p.epoch != a.tunEpoch.Load() {
+		if a.applyRetry == p {
+			a.refreshApplyEpoch(p.client)
+		}
 		return
 	}
 	if p.conflicts >= 5 || p.failures >= maxApplyFailures {
@@ -287,7 +335,9 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 		defer cancel()
 		if a.stopping() || a.core.Control() != p.client || a.tunEpoch.Load() != p.epoch {
 			a.applyMu.Lock()
-			a.retireApplyRetry(p)
+			if a.applyRetry == p {
+				a.scheduleApplyRecovery(p)
+			}
 			a.applyMu.Unlock()
 			return
 		}

@@ -66,6 +66,52 @@ func TestAutoChildAfterExtensionCleanup(t *testing.T) {
 	}
 }
 
+func TestInlineProviderAfterCleanup(t *testing.T) {
+	for _, tt := range []struct{ name, provider, group, want string }{
+		{"inline only", ", exclude-type: direct", "use: [P]", "HK,US"},
+		{"cleanup self", ", exclude-filter: Local", "proxies: [gone], use: [P]", "HK,US"},
+		{"multi filter", ", filter: 'US`HK'", "include-all-providers: true, filter: 'HK`US'", "HK,US"},
+		{"override prefix", ", override: {additional-prefix: 'node-'}", "use: [P], filter: '^node-US'", "node-US"},
+		{"group exclusion", "", "use: [P], exclude-type: Direct, exclude-filter: HK", "US"},
+		{"unfiltered direct", "", "use: [P]", ""},
+		{"group empty", ", filter: HK", "use: [P], filter: US", ""},
+		{"group type empty", ", exclude-type: direct", "use: [P], exclude-type: Socks5", ""},
+		{"provider empty", ", filter: absent", "use: [P]", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := "proxy-providers: {P: {type: inline, payload: [{name: HK, type: socks5, server: 192.0.2.1, port: 1080}, {name: Local, type: direct}, {name: US, type: socks5, server: 192.0.2.2, port: 1080}]" + tt.provider + "}}\nproxy-groups: [{name: auto, type: url-test, " + tt.group + "}, {name: outer, type: select, proxies: [gone, auto, DIRECT]}]\nrules: ['MATCH,outer']\n"
+			cfg, err := parseProfile([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = validateEffective(cfg, sourceMembers(yamlx.NewMap()), nil)
+			if (err == nil) != (tt.want != "") {
+				t.Fatal(tt.want, err)
+			}
+			if err != nil {
+				return
+			}
+			enhance.GuardRuntime(cfg)
+			data, err := yamlx.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := mihomo.Parse(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			group := parsed.Proxies["auto"].Adapter().(*outboundgroup.URLTest)
+			var names []string
+			for _, p := range group.GetProxies(false) {
+				names = append(names, p.Name())
+			}
+			if strings.Join(names, ",") != tt.want || parsed.Proxies["outer"].Adapter().(*outboundgroup.Selector).Now() != "auto" {
+				t.Fatal("provider selection mismatch", names)
+			}
+		})
+	}
+}
+
 func TestFeedModesAfterRestart(t *testing.T) {
 	for _, mode := range []string{"rule", "global", "direct"} {
 		for _, tc := range []struct {

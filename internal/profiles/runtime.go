@@ -103,6 +103,11 @@ func (m *Manager) runtimeSnapshot() (Profile, map[string][]byte, error) {
 
 func (m *Manager) runtimeSnapshotLocked() (Profile, map[string][]byte, error) {
 	var cur Profile
+	lock, err := m.beginPublication()
+	if err != nil {
+		return cur, nil, err
+	}
+	defer lock.Close()
 	if uid := m.index.Current; uid != "" {
 		i := m.find(uid)
 		if i < 0 || !m.index.Items[i].IsProfile() {

@@ -112,10 +112,17 @@ func TestFailedWritesLeaveStoreUnchanged(t *testing.T) {
 		restore := blockIndex(t, m)
 		check := func(err error) {
 			t.Helper()
+			// The index is deliberately unreadable. A backup must not mix
+			// its cached metadata with files from an unknown generation.
+			if _, readErr := m.Export(); readErr == nil {
+				t.Fatal("export accepted an unverifiable index")
+			}
+			restore()
 			after, readErr := m.Export()
 			if err == nil || readErr != nil || !reflect.DeepEqual(before, after) {
 				t.Fatalf("mutation err=%v, export err=%v, store changed=%t", err, readErr, !reflect.DeepEqual(before, after))
 			}
+			restore = blockIndex(t, m)
 		}
 		_, err = m.Create(t.Context(), NewProfile{Type: TypeLocal})
 		check(err)

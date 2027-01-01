@@ -72,7 +72,9 @@ const (
 // an unavailable EasyTier system resolver from an authoritative negative.
 // Revision 12 distinguishes failed DNS self-checks from bind conflicts
 // and backs off independent DNS and controller repairs.
-const Revision = 12
+// Revision 13 keeps DNS repair bound to its committed resolver even
+// after a failed publication, and samples both sockets during backoff.
+const Revision = 13
 
 // Status describes the service.
 type Status struct {

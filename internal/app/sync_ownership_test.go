@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"path"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/mygo-clash/mygo-clash/internal/cloudsync"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
+	"github.com/mygo-clash/mygo-clash/internal/webdav"
 )
 
 func TestSyncPathOwnership(t *testing.T) {
@@ -53,6 +55,66 @@ type futureSyncSource struct {
 
 func (s futureSyncSource) Snapshot(context.Context) (map[string]cloudsync.Item, error) {
 	return s.files, nil
+}
+
+func TestUnreadableFirstProfileDoesNotBlockKnownChanges(t *testing.T) {
+	for _, fault := range []string{"missing", "opaque"} {
+		t.Run(fault, func(t *testing.T) {
+			a, _ := newSyncTestApp(t)
+			peer, err := a.syncer.engine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Client.CloseIdleConnections()
+			const future = itemPrefix + "future"
+			files := map[string]cloudsync.Item{future: {Data: []byte("future binary envelope")}, pathOrder: {Data: canonical([]string{"future"})}}
+			if fault == "missing" {
+				files[future] = cloudsync.Item{Data: canonical(itemFile{Meta: profiles.Profile{UID: "future", Type: "next"}, Content: []byte("remote")})}
+			}
+			peer.Source = futureSyncSource{Source: peer.Source, files: files}
+			peer.State = &cloudsync.State{DeviceID: "future-device"}
+			peer.Wanted, peer.InspectItem = nil, nil
+			ctx := t.Context()
+			if _, err := peer.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			m := peer.Current()
+			object := path.Join(peer.Dir, "objects", m.Entries[future].Hash+".bin")
+			var saved []byte
+			if fault == "missing" {
+				saved, _, err = peer.Client.GetLimited(ctx, object, 1<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = peer.Client.Delete(ctx, object, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			putPeerItem(t, a, profiles.Profile{UID: "known", Type: profiles.TypeLocal, Name: "known"}, "local")
+			r, err := a.syncer.run(ctx)
+			if err == nil || !slices.Contains(r.Pushed, itemPrefix+"known") {
+				t.Fatal("missing partial result", r, err)
+			}
+			for _, p := range []string{future, pathOrder} {
+				if _, ok := a.syncer.state.Base[p]; ok {
+					t.Fatal("claimed unreadable data", p)
+				}
+			}
+			now, err := peer.Manifest(ctx)
+			if err != nil || now.Entries[future].Hash != m.Entries[future].Hash || now.Entries[pathOrder].Hash != m.Entries[pathOrder].Hash || now.Entries[itemPrefix+"known"].Hash == "" {
+				t.Fatal("changed unowned data or blocked independent upload", err)
+			}
+			if fault == "missing" {
+				if _, err := peer.Client.Put(ctx, object, saved, webdav.Condition{IfNoneMatch: true}); err != nil {
+					t.Fatal(err)
+				}
+				syncPeer(t, a)
+				if a.syncer.state.IgnoredProfiles[future].Kind != "next" {
+					t.Fatal("failed to reinspect repaired hash")
+				}
+			}
+		})
+	}
 }
 
 func TestUnknownSyncEntriesSurviveRestartAndKnownEdits(t *testing.T) {

@@ -504,9 +504,20 @@ func (a *App) dnsOverride(st config.Settings, uid string) bool {
 	return st.DNS.DefaultOverride
 }
 
-// applyConfig generates the runtime configuration and applies it.
+// Only local interactions may discard backoff. Keep the default local
+// binding ("app"); network and automation callers must carry their source.
+func manualApply(ctx context.Context) bool {
+	switch sourceOf(ctx) {
+	case "app", "window", "tray", "quick panel", "hotkey":
+		return true
+	}
+	return false
+}
+
+var errApplyDeferred = errors.New("configuration not applied: automatic retries are delayed or paused")
+
 func (a *App) applyConfig(ctx context.Context) error {
-	return a.applyWithIntent(ctx, nil, false, nil, 0, nil, sourceOf(ctx) != "sync")
+	return a.applyWithIntent(ctx, nil, false, nil, 0, nil, manualApply(ctx))
 }
 
 // Only status-driven changes may be elided. A user-requested reload must
@@ -540,9 +551,7 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
 	c := a.core.Control()
-	if p := a.applyRetry; p != nil && (p.client != c || p.epoch != a.tunEpoch.Load()) {
-		a.retireApplyRetry(p)
-	}
+	a.refreshApplyEpoch(c)
 	if ctx.Err() != nil {
 		a.retireApplyRetry(retry)
 		return ctx.Err()
@@ -567,10 +576,15 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 	// Automatic callers neither replace a running timer (which will read
 	// current settings) nor get a fresh budget after the circuit opens.
 	if !explicit && retry == nil && (a.applyRetry != nil || c != nil && a.applyPaused == c) {
-		return nil
+		if routesOnly || retrySession != nil {
+			return nil
+		}
+		return errApplyDeferred
 	}
-	a.retireApplyRetry(a.applyRetry)
-	a.clearApplyPause()
+	if retry != nil || a.applyPaused != c {
+		a.retireApplyRetry(retry)
+		a.clearApplyPause()
+	}
 	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load()}
 	if retry != nil {
 		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
@@ -681,6 +695,10 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 		}
 		switching = true
 	}
+	// A bad local edit may fail before a request exists. Preserve any
+	// previous timer or pause until we actually have a replacement.
+	a.retireApplyRetry(a.applyRetry)
+	a.clearApplyPause()
 	sent = true
 	res, err := a.sendApply(ctx, req, pending)
 	if err != nil {
@@ -905,7 +923,7 @@ func (a *App) queueApply(routesOnly, explicit bool) {
 		q.Unlock()
 		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
 		defer cancel()
-		if err := a.applyWithIntent(ctx, nil, only, nil, 0, nil, manual); err != nil && !errors.Is(err, context.Canceled) {
+		if err := a.applyWithIntent(ctx, nil, only, nil, 0, nil, manual); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errApplyDeferred) {
 			if !only && a.rollbackRejectedApply(err) {
 				return
 			}
