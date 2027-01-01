@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -43,10 +44,11 @@ func (k flowKey) get(dim string) string {
 
 // dayFlows are the combinations of a day.
 type dayFlows struct {
-	m       map[flowKey]Entry
-	dirty   bool
-	loadErr error
-	writing bool // retain the snapshot in memory until disk has caught up
+	m          map[flowKey]Entry
+	dirty      bool
+	loadErr    error
+	incomplete bool // recovered rows are usable locally, not a complete sync source
+	writing    bool // retain the snapshot in memory until disk has caught up
 }
 
 func (f *dayFlows) add(k flowKey, e Entry) {
@@ -65,7 +67,8 @@ func (f *dayFlows) add(k flowKey, e Entry) {
 type flowRow []any
 
 type flowFile struct {
-	Rows []flowRow `json:"rows"`
+	Rows       []flowRow `json:"rows"`
+	Incomplete bool      `json:"incomplete,omitempty"`
 }
 
 func compareFlow(a, b flowKey) int {
@@ -75,19 +78,32 @@ func compareFlow(a, b flowKey) int {
 }
 
 func encodeFlows(m map[flowKey]Entry) []byte {
+	return encodeFlowFile(m, false)
+}
+
+func encodeFlowFile(m map[flowKey]Entry, incomplete bool) []byte {
 	rows := make([]flowRow, 0, len(m))
 	for _, k := range slices.SortedFunc(maps.Keys(m), compareFlow) {
 		e := m[k]
 		rows = append(rows, flowRow{k.App, k.Site, k.Node, k.Rule, k.Policy, k.Country, k.Hour, e.Up, e.Down, e.Conns})
 	}
-	data, _ := json.Marshal(flowFile{rows})
+	data, _ := json.Marshal(flowFile{Rows: rows, Incomplete: incomplete})
 	return data
 }
 
-// decodeFlows optimizes the compact shape produced by encodeFlows. Imported
-// or older files can use any of encoding/json's accepted representations;
-// defer to the original decoder whenever the fast path does not match.
+var errIncompleteHistory = errors.New("incomplete statistics history")
+
+// Keep the original best-effort semantics for local queries and legacy data.
+// Snapshot builders must instead check the error even with usable rows.
 func decodeFlows(data []byte) (map[flowKey]Entry, error) {
+	m, err := decodeFlowFile(data)
+	if m != nil {
+		return m, nil
+	}
+	return nil, err
+}
+
+func decodeFlowFile(data []byte) (map[flowKey]Entry, error) {
 	if m, ok := decodeCompactFlows(data); ok {
 		return m, nil
 	}
@@ -204,7 +220,7 @@ func decodeCompactFlows(data []byte) (map[flowKey]Entry, bool) {
 					return nil, false
 				}
 			}
-			if !d.take(']') {
+			if !d.take(']') || h < 0 || h >= 24 || up < 0 || down < 0 || conns < 0 {
 				return nil, false
 			}
 			k.Hour = int8(h)
@@ -227,15 +243,23 @@ func decodeCompactFlows(data []byte) (map[flowKey]Entry, bool) {
 
 func decodeFlowsCompat(data []byte) (map[flowKey]Entry, error) {
 	var raw struct {
-		Rows [][]json.RawMessage `json:"rows"`
+		Rows       [][]json.RawMessage `json:"rows"`
+		Incomplete bool                `json:"incomplete"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
+	bad := raw.Rows == nil
 	m := make(map[flowKey]Entry, len(raw.Rows))
 	for _, r := range raw.Rows {
 		if len(r) < 9 {
+			bad = true
 			continue
+		}
+		for _, field := range r[:min(len(r), 10)] {
+			if bytes.Equal(field, []byte("null")) {
+				bad = true
+			}
 		}
 		var k flowKey
 		var e Entry
@@ -248,15 +272,25 @@ func decodeFlowsCompat(data []byte) (map[flowKey]Entry, error) {
 			}
 		}
 		if !ok || json.Unmarshal(r[6], &hour) != nil || json.Unmarshal(r[7], &e.Up) != nil || json.Unmarshal(r[8], &e.Down) != nil {
+			bad = true
 			continue
 		}
-		if len(r) > 9 {
-			_ = json.Unmarshal(r[9], &e.Conns)
+		if len(r) > 9 && json.Unmarshal(r[9], &e.Conns) != nil {
+			bad = true
+		}
+		if hour < 0 || hour >= 24 || e.Up < 0 || e.Down < 0 || e.Conns < 0 {
+			bad = true
 		}
 		k.Hour = int8(hour)
 		cur := m[k]
 		cur.addEntry(e)
 		m[k] = cur
+	}
+	if raw.Incomplete {
+		return m, errIncompleteHistory
+	}
+	if bad {
+		return m, errStatistics
 	}
 	return m, nil
 }
@@ -272,14 +306,23 @@ func (s *Store) flowsFor(date string) *dayFlows {
 		return f
 	}
 	f := &dayFlows{m: map[flowKey]Entry{}}
-	if data, err := os.ReadFile(s.flowPath(date)); err == nil {
-		if m, err := decodeFlows(data); err == nil {
+	path := s.flowPath(date)
+	if data, err := os.ReadFile(path); err == nil {
+		m, err := decodeFlowFile(data)
+		if m != nil {
 			f.m = m
-		} else {
-			f.loadErr = preserveDamaged(s.flowPath(date))
 		}
-	} else if !os.IsNotExist(err) {
+		if err != nil {
+			f.incomplete = true
+			if !errors.Is(err, errIncompleteHistory) {
+				f.loadErr = replaceDamaged(path, data, encodeFlowFile(f.m, true))
+			}
+		}
+	} else if d := s.days[date]; !os.IsNotExist(err) || d != nil && d.hasFlows {
 		f.loadErr = err
+	}
+	if f.incomplete || f.loadErr != nil {
+		s.snapshotGen++ // do not let an in-flight rebuild miss this failure
 	}
 	s.flows[date] = f
 	// Only the days being counted stay in memory; queries read the others.
@@ -295,15 +338,21 @@ func (s *Store) flowsFor(date string) *dayFlows {
 // readFlows reads and decodes the combinations of a day from disk without
 // holding s.mu, returning nil when the day has none recorded or was removed.
 func (s *Store) readFlows(date string) map[flowKey]Entry {
-	data, err := os.ReadFile(s.flowPath(date))
-	if err != nil {
-		return nil
-	}
-	m, err := decodeFlows(data)
-	if err != nil {
-		return nil
-	}
+	m, _ := s.loadFlows(date)
 	return m
+}
+
+// Legacy and totals-only days need not have a detail file. Other read
+// errors and even partially decoded files must reach the sync caller.
+func (s *Store) loadFlows(date string) (map[flowKey]Entry, error) {
+	data, err := os.ReadFile(s.flowPath(date))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeFlowFile(data)
 }
 
 // dirtyFlows encodes the days whose combinations changed.
@@ -321,7 +370,7 @@ func (s *Store) dirtyFlows() (map[string][]byte, error) {
 		if out == nil {
 			out = map[string][]byte{}
 		}
-		out[date] = encodeFlows(f.m)
+		out[date] = encodeFlowFile(f.m, f.incomplete)
 		f.dirty, f.writing = false, true
 	}
 	return out, err

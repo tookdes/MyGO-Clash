@@ -401,6 +401,39 @@ func TestRemoteUsageCacheIdentityAndRegularFiles(t *testing.T) {
 	}
 }
 
+func TestRemoteUsageCacheBadDevicesDoNotDisplaceGoodOnes(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "mirror")
+	if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &remoteUsageCache{}
+	gen := c.generation()
+	for i := range maxCachedDevices {
+		c.put(gen, strconv.Itoa(i), info, remoteStats{})
+	}
+	for i := range 2 * maxCachedDevices {
+		c.store(gen, "bad"+strconv.Itoa(i), remoteUsageEntry{info: info, invalidUntil: time.Now().Add(time.Minute)})
+	}
+	for i := range maxCachedDevices {
+		if _, ok := c.get(gen, strconv.Itoa(i), info); !ok {
+			t.Fatalf("bad mirrors evicted healthy device %d", i)
+		}
+	}
+	if len(c.entries) > 2*maxCachedDevices {
+		t.Fatal("unbounded negative cache")
+	}
+	if _, ok := c.get(gen, "bad0", info); ok {
+		t.Fatal("oldest invalid mirror retained")
+	}
+	if _, ok := c.get(gen, "bad"+strconv.Itoa(2*maxCachedDevices-1), info); !ok {
+		t.Fatal("newest invalid mirror not cached")
+	}
+}
+
 func TestRemoteUsageCacheBudgetsAndInvalidatedGeneration(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "fixture")
 	if err := os.WriteFile(p, []byte("x"), 0600); err != nil {

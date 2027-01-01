@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +78,7 @@ type Day struct {
 	Rules     map[string]Entry `json:"rules,omitempty"`
 	Policies  map[string]Entry `json:"policies,omitempty"`
 	Countries map[string]Entry `json:"countries,omitempty"`
+	hasFlows  bool             // persisted separately in the local index, never in exported days
 }
 
 func newDay() *Day { return (&Day{}).fixed() }
@@ -156,10 +158,24 @@ type Store struct {
 	// snapshotGen invalidates pending publications on Clear, prune or Import.
 	snapshotGen        uint64
 	loadErr, closedErr error // a failed read protects only its own file
+	incomplete         bool  // salvaged local totals must not replace the cloud copy
 }
 
 type file struct {
-	Days map[string]*Day `json:"days"`
+	Days       map[string]*Day `json:"days"`
+	Incomplete bool            `json:"incomplete,omitempty"` // local only; persists across flush and restart
+	FlowDays   []string        `json:"flowDays,omitempty"`   // older and totals-only histories may lack detail
+}
+
+func (s *Store) encodeHistory() ([]byte, error) {
+	f := file{Days: s.days, Incomplete: s.incomplete}
+	for date, day := range s.days {
+		if day.hasFlows {
+			f.FlowDays = append(f.FlowDays, date)
+		}
+	}
+	slices.Sort(f.FlowDays)
+	return json.Marshal(f)
 }
 
 // Open loads the history in path, which may not exist yet.
@@ -171,10 +187,9 @@ func Open(path string) *Store {
 	}
 	if data, err := os.ReadFile(path); err == nil {
 		var f file
-		if json.Unmarshal(data, &f) != nil || f.Days == nil {
-			s.loadErr = preserveDamaged(path)
-		} else {
-			damaged := false
+		damaged := json.Unmarshal(data, &f) != nil || f.Days == nil
+		if !damaged {
+			s.incomplete = f.Incomplete
 			for k, d := range f.Days {
 				if _, err := time.Parse(dateFormat, k); err != nil || d == nil {
 					damaged = true
@@ -182,10 +197,21 @@ func Open(path string) *Store {
 				}
 				s.days[k] = d.fixed()
 			}
-			if damaged {
-				s.loadErr = preserveDamaged(path)
-				s.dirty = true
+			for _, date := range f.FlowDays {
+				if d := s.days[date]; d != nil {
+					d.hasFlows = true
+				} else {
+					damaged = true
+				}
 			}
+		}
+		if damaged {
+			s.incomplete = true
+			partial, err := s.encodeHistory()
+			if err == nil {
+				err = replaceDamaged(path, data, partial)
+			}
+			s.loadErr = err
 		}
 	} else if !os.IsNotExist(err) {
 		s.loadErr = err
@@ -193,6 +219,17 @@ func Open(path string) *Store {
 	s.loadClosed()
 	s.pruneAt(s.now())
 	return s
+}
+
+// Save the original bytes before installing a marked, writable recovery file.
+// Never leave a gap in which a restart could mistake damage for first use.
+func replaceDamaged(path string, original, partial []byte) error {
+	backup := path + ".corrupt-" + time.Now().UTC().Format("20060102-150405.000000000")
+	if err := writeAtomic(backup, original); err != nil {
+		return err
+	}
+	log.Printf("statistics: preserved damaged history at %s", backup)
+	return writeAtomic(path, partial)
 }
 
 // Keep damaged input for recovery before a later flush can replace it.
@@ -322,6 +359,7 @@ func (s *Store) Observe(snap coreapi.Connections) {
 	k := now.Format(dateFormat)
 	day := s.day(now)
 	fl := s.flowsFor(k)
+	day.hasFlows = true
 	hour := now.Hour()
 	day.add(moved.Up, moved.Down)
 	day.Conns += opened
@@ -545,7 +583,7 @@ func (s *Store) flush() error {
 	var data []byte
 	err := s.loadErr
 	if s.dirty && err == nil {
-		data, err = json.Marshal(file{s.days})
+		data, err = s.encodeHistory()
 		s.dirty = err != nil
 	}
 	flows, flowErr := s.dirtyFlows()
@@ -618,7 +656,7 @@ func (s *Store) Clear() error {
 		s.mu.Unlock()
 		return err
 	}
-	s.loadErr, s.closedErr = nil, nil
+	s.loadErr, s.closedErr, s.incomplete = nil, nil, false
 	s.days = map[string]*Day{}
 	s.flows = map[string]*dayFlows{}
 	s.closed, s.closedHead = nil, 0

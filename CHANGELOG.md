@@ -2,6 +2,11 @@
 
 The section of each version is what the app's update window shows.
 
+## 1.2.5-test.16
+
+- 本机统计历史损坏，或近 31 天内已记录的明细无法读取时，暂停包含统计的同步，避免覆盖其他设备上的完整历史。保留损坏文件供恢复，重启后仍会识别不完整的数据。/ Pause syncs that include statistics if local history is damaged or recorded details from the last 31 days are unreadable. Preserve the original files and keep incomplete data from overwriting other devices’ history across restarts.
+- 损坏的远端统计文件不再挤占正常设备的缓存名额。/ Keep damaged remote statistics files from evicting healthy devices from the cache.
+
 ## 1.2.5-test.15
 
 - 本机统计历史读取失败时，暂停包含统计的同步，避免用空数据覆盖云端历史。修复文件后重新启动即可重试。/ Stop syncs that include statistics when local history cannot be read, so an empty snapshot cannot overwrite cloud history. Reopen the app after restoring access to retry.

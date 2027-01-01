@@ -98,6 +98,71 @@ func TestCompactStableFlowTies(t *testing.T) {
 	}
 }
 
+func TestDailyDamageSurvivesFlushAndClearResetsProtection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	raw := []byte(`{"days":{"invalid":null}}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := Open(path)
+	s.Observe(snap(0, 0))
+	s.Observe(snap(1, 2))
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	s = Open(path)
+	if s.Query(StatsQuery{Range: "today"}).Down != 2 || !errors.Is(s.SnapshotError(), errIncompleteHistory) {
+		t.Fatal("partial history must remain locally usable but not publishable")
+	}
+	if err := s.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := requireDaily(t, Open(path), 60)
+	if !bytes.Equal(data, []byte(`{"days":{}}`)) {
+		t.Fatalf("unexpected cleared snapshot %s", data)
+	}
+	files, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(files) != 1 {
+		t.Fatal("duplicated or lost the original history", err, files)
+	}
+	if saved, err := os.ReadFile(files[0]); err != nil || !bytes.Equal(saved, raw) {
+		t.Fatal("damaged bytes were not preserved", err)
+	}
+}
+
+func TestDailyDetailWindowAndRecovery(t *testing.T) {
+	s := newStore(t)
+	s.SetOptions(Options{Keep: 0})
+	// A legacy day or import with totals only must not require a flows file.
+	s.day(noon).Down = 42
+	then := noon.AddDate(0, 0, -compactFlowDays)
+	s.day(then).Down = 7
+	if err := writeAtomic(s.flowPath(then.Format(dateFormat)), []byte(`{"rows":`)); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := requireDaily(t, s, 60)
+	if !bytes.Contains(data, []byte(`"down":42`)) || !bytes.Contains(data, []byte(`"down":7`)) {
+		t.Fatal("missing totals")
+	}
+	// The oldest date inside the window is still required. A cold file
+	// repaired in place must be retried without a restart or cache fill.
+	date := then.AddDate(0, 0, 1)
+	s.day(date).Down = 11
+	p := s.flowPath(date.Format(dateFormat))
+	if err := writeAtomic(p, []byte(`{"rows":[["bad"]]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.DailyCompact(61); err == nil {
+		t.Fatal("incomplete day made it into snapshot")
+	}
+	if err := writeAtomic(p, []byte(`{"rows":[["ok","b","c","d","e","f",1,0,11]]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := requireDaily(t, s, 61); !bytes.Contains(data, []byte(`"ok"`)) {
+		t.Fatal("valid legacy detail did not recover")
+	}
+}
+
 func TestDailyCannotPublishOldGenerationAfterClear(t *testing.T) {
 	s := Open(filepath.Join(t.TempDir(), "usage.json"))
 	gen := s.snapshotGen

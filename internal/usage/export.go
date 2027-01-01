@@ -2,6 +2,7 @@ package usage
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -240,6 +241,7 @@ func (s *Store) Import(data []byte) (int, error) {
 		}
 		f.dirty = true
 		s.flows[date] = f
+		s.days[date].hasFlows = true
 	}
 	s.dirty = true
 	s.pruneAt(s.now())
@@ -298,9 +300,15 @@ const (
 // another device to show and narrow.
 func (s *Store) Compact(top int) []byte {
 	s.mu.Lock()
-	days, resident, since := s.snapshotCompactLocked(s.now())
+	now := s.now()
+	if s.snapshotErrorLocked(now) != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	days, resident, since := s.snapshotCompactLocked(now)
 	s.mu.Unlock()
-	return s.buildCompact(top, since, days, resident)
+	data, _ := s.buildCompact(top, since, days, resident)
+	return data
 }
 
 func (s *Store) snapshotCompactLocked(now time.Time) (map[string]*Day, map[string]map[flowKey]Entry, string) {
@@ -318,7 +326,7 @@ func (s *Store) snapshotCompactLocked(now time.Time) (map[string]*Day, map[strin
 	return days, resident, since
 }
 
-func (s *Store) buildCompact(top int, since string, days map[string]*Day, resident map[string]map[flowKey]Entry) []byte {
+func (s *Store) buildCompact(top int, since string, days map[string]*Day, resident map[string]map[flowKey]Entry) ([]byte, error) {
 	out := compactFile{Days: map[string]*Day{}, Flows: map[string]json.RawMessage{}}
 	for k, d := range days {
 		if d == nil {
@@ -333,15 +341,42 @@ func (s *Store) buildCompact(top int, since string, days map[string]*Day, reside
 		if k >= since {
 			m, ok := resident[k]
 			if !ok {
-				m = s.readFlows(k)
+				var err error
+				m, err = s.loadFlows(k)
+				if err == nil && m == nil && d.hasFlows {
+					err = os.ErrNotExist
+				}
+				if err != nil {
+					return nil, fmt.Errorf("restore statistics detail for %s and retry: %w", k, err)
+				}
 			}
 			if m != nil {
 				out.Flows[k] = encodeFlows(topFlows(m, compactFlows))
 			}
 		}
 	}
-	data, _ := json.Marshal(out)
-	return data
+	return json.Marshal(out)
+}
+
+// SnapshotError checks resident data even when the app already has a frozen
+// envelope. Cold files are checked when rebuilding, outside the store lock.
+func (s *Store) SnapshotError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotErrorLocked(s.now())
+}
+
+func (s *Store) snapshotErrorLocked(now time.Time) error {
+	if s.loadErr != nil || s.incomplete {
+		return fmt.Errorf("restore usage.json and restart the app: %w", cmp.Or(s.loadErr, errIncompleteHistory))
+	}
+	since := now.AddDate(0, 0, -(compactFlowDays - 1)).Format(dateFormat)
+	for date, f := range s.flows {
+		if (f.loadErr != nil || f.incomplete) && date >= since && s.days[date] != nil {
+			return fmt.Errorf("restore statistics detail for %s and restart the app: %w", date, cmp.Or(f.loadErr, errIncompleteHistory))
+		}
+	}
+	return nil
 }
 
 // dailySnapshot is local only. Day limits work across restarts; Updated
@@ -364,7 +399,8 @@ func (s *Store) DailyCompact(top int) ([]byte, time.Time, error) {
 	defer s.dailyMu.Unlock()
 	for {
 		s.mu.Lock()
-		now, gen, loadErr := s.now(), s.snapshotGen, s.loadErr
+		now, gen := s.now(), s.snapshotGen
+		loadErr := s.snapshotErrorLocked(now)
 		s.mu.Unlock()
 		if loadErr != nil {
 			return nil, time.Time{}, loadErr
@@ -385,7 +421,11 @@ func (s *Store) DailyCompact(top int) ([]byte, time.Time, error) {
 		}
 		days, resident, since := s.snapshotCompactLocked(now)
 		s.mu.Unlock()
-		current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: s.buildCompact(top, since, days, resident)}
+		payload, err := s.buildCompact(top, since, days, resident)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		current := dailySnapshot{Day: day, Top: top, Updated: now.UTC().Truncate(time.Hour), Usage: payload}
 		if valid && bytes.Equal(prev.Usage, current.Usage) {
 			current.Updated = prev.Updated
 		}

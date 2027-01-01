@@ -467,15 +467,26 @@ func (c *remoteUsageCache) store(gen uint64, id string, entry remoteUsageEntry) 
 	if total+cost > maxCachedUsageCost {
 		return
 	}
+	// Bound the two LRUs independently: malformed mirrors use only
+	// metadata and must never evict successfully decoded devices.
+	decoded := entry.invalidUntil.IsZero()
+	peers := 0
 	for _, e := range c.entries {
+		if e.invalidUntil.IsZero() != decoded {
+			continue
+		}
+		peers++
 		total += e.retainedBytes()
 		cost += e.stats.days.CacheCost()
 	}
-	for len(c.entries) >= maxCachedDevices || total > maxCachedRemoteBytes || total+cost > maxCachedUsageCost {
+	for peers >= maxCachedDevices || total > maxCachedRemoteBytes || total+cost > maxCachedUsageCost {
 		var victim string
 		var oldest uint64
 		first := true
 		for k, e := range c.entries {
+			if e.invalidUntil.IsZero() != decoded {
+				continue
+			}
 			if first || e.used < oldest {
 				victim, oldest, first = k, e.used, false
 			}
@@ -483,6 +494,7 @@ func (c *remoteUsageCache) store(gen uint64, id string, entry remoteUsageEntry) 
 		total -= c.entries[victim].retainedBytes()
 		cost -= c.entries[victim].stats.days.CacheCost()
 		delete(c.entries, victim)
+		peers--
 	}
 	c.clock++
 	entry.used = c.clock
@@ -640,6 +652,8 @@ func (a *App) ownUsageSnapshot() ([]byte, time.Time, error) {
 			return nil, time.Time{}, err
 		}
 		o.day, o.updated = day, updated
+	} else if err := a.usage.SnapshotError(); err != nil {
+		return nil, time.Time{}, err
 	}
 	return o.data, o.updated, nil
 }
