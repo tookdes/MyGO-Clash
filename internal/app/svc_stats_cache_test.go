@@ -3,9 +3,11 @@ package app
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,20 +22,14 @@ func TestRemoteUsageCacheHitAndEquivalence(t *testing.T) {
 	ctx := context.Background()
 
 	var readCalls, parseCalls atomic.Int64
-	origRead := readRemoteUsageFile
-	origParse := parseRemoteCompact
-	readRemoteUsageFile = func(name string) ([]byte, error) {
+	a.usageRemote.read = func(r io.Reader) ([]byte, error) {
 		readCalls.Add(1)
-		return origRead(name)
+		return io.ReadAll(r)
 	}
-	parseRemoteCompact = func(data []byte) (usage.Source, error) {
+	a.usageRemote.parse = func(data []byte) (usage.Source, error) {
 		parseCalls.Add(1)
-		return origParse(data)
+		return usage.ParseCompactLazy(data)
 	}
-	t.Cleanup(func() {
-		readRemoteUsageFile = origRead
-		parseRemoteCompact = origParse
-	})
 
 	// First Stats.Devices reads and parses each of the 3 remote device files once.
 	devs1, err := stats.Devices(ctx)
@@ -144,20 +140,14 @@ func TestStatsSourcesLoadsOnlyRequestedDevices(t *testing.T) {
 	ctx := context.Background()
 
 	var readCalls, parseCalls atomic.Int64
-	origRead := readRemoteUsageFile
-	origParse := parseRemoteCompact
-	readRemoteUsageFile = func(name string) ([]byte, error) {
+	a.usageRemote.read = func(r io.Reader) ([]byte, error) {
 		readCalls.Add(1)
-		return origRead(name)
+		return io.ReadAll(r)
 	}
-	parseRemoteCompact = func(data []byte) (usage.Source, error) {
+	a.usageRemote.parse = func(data []byte) (usage.Source, error) {
 		parseCalls.Add(1)
-		return origParse(data)
+		return usage.ParseCompactLazy(data)
 	}
-	t.Cleanup(func() {
-		readRemoteUsageFile = origRead
-		parseRemoteCompact = origParse
-	})
 
 	// Querying only local device should not read any remote device files.
 	if _, err := stats.Query(ctx, usage.StatsQuery{Range: "today", Devices: []string{a.syncer.deviceID()}}); err != nil {
@@ -314,4 +304,99 @@ func TestRemoteUsageCacheConcurrentAccessRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// Atomic replacement may preserve size and timestamps (e.g. a restored vault).
+func TestRemoteUsageCacheIdentityAndRegularFiles(t *testing.T) {
+	a, ids := newStatsTestApp(t, 1, 1, 1)
+	dir := a.remoteUsageDir()
+	path := filepath.Join(dir, ids[0]+".json")
+	before := a.remoteUsage()
+	if len(before) != 1 || before[0].Name != "Device 1" {
+		t.Fatalf("unexpected before: %+v", before)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := bytes.Replace(b, []byte(`"Device 1"`), []byte(`"Device 2"`), 1)
+	if bytes.Equal(b, fresh) || len(b) != len(fresh) {
+		t.Fatal("invalid replacement fixture")
+	}
+	tmp := filepath.Join(dir, "replacement.tmp")
+	if err := os.WriteFile(tmp, fresh, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	got := a.remoteUsageFor(ids)
+	if len(got) != 1 || got[0].Name != "Device 2" {
+		t.Fatalf("stale cached device: %+v", got)
+	}
+	external := filepath.Join(t.TempDir(), "valid.json")
+	if err := os.WriteFile(external, fresh, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(dir, "link.json")); err == nil {
+		if len(a.remoteUsageFor([]string{"link"})) != 0 || len(a.remoteUsage()) != 1 {
+			t.Fatal("symlink treated as snapshot")
+		}
+	}
+}
+
+func TestRemoteUsageCacheBudgetsAndInvalidatedGeneration(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "fixture")
+	if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &remoteUsageCache{}
+	gen := c.generation()
+	for i := 0; i < maxCachedDevices+1; i++ {
+		c.put(gen, strconv.Itoa(i), info, remoteStats{})
+	}
+	if len(c.entries) != maxCachedDevices {
+		t.Fatalf("count = %d", len(c.entries))
+	}
+	if _, ok := c.get(gen, "0", info); ok {
+		t.Fatal("oldest entry retained")
+	}
+	if _, ok := c.get(gen, "1", info); !ok {
+		t.Fatal("second entry missing")
+	}
+	c.put(gen, "new", info, remoteStats{})
+	if _, ok := c.get(gen, "2", info); ok {
+		t.Fatal("recently used entry did not survive")
+	}
+	if err := os.Truncate(p, maxCachedRemoteBytes/2+1); err != nil {
+		t.Fatal(err)
+	}
+	big, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.put(gen, "big1", big, remoteStats{})
+	c.put(gen, "big2", big, remoteStats{})
+	if _, ok := c.get(gen, "big1", big); ok {
+		t.Fatal("byte budget did not evict big1")
+	}
+	if _, ok := c.get(gen, "big2", big); !ok {
+		t.Fatal("big2 missing")
+	}
+	c.invalidate("big2")
+	c.put(gen, "big2", big, remoteStats{})
+	if _, ok := c.get(c.generation(), "big2", big); ok {
+		t.Fatal("stale load repopulated invalidated cache")
+	}
 }

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
-	"sync/atomic"
+
 	"testing"
 	"time"
 )
@@ -15,19 +15,11 @@ func TestParseCompactLazyFlowsAndMemoization(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	blob := buildCompactFixture(t, 10, 5, now)
 
-	var decodeCalls atomic.Int64
-	orig := decodeFlowsFn
-	decodeFlowsFn = func(data []byte) (map[flowKey]Entry, error) {
-		decodeCalls.Add(1)
-		return orig(data)
-	}
-	t.Cleanup(func() { decodeFlowsFn = orig })
-
-	src, err := ParseCompact(blob)
+	src, err := ParseCompactLazy(blob)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := decodeCalls.Load(); got != 0 {
+	if got := len(src.lazy.decoded); got != 0 {
 		t.Fatalf("ParseCompact eagerly decoded %d flow days, want 0", got)
 	}
 
@@ -36,7 +28,7 @@ func TestParseCompactLazyFlowsAndMemoization(t *testing.T) {
 
 	// Default query (empty Where) must not invoke decodeFlows at all.
 	rDefault := store.QueryWith(StatsQuery{Range: "7d", Top: 10}, false, src)
-	if got := decodeCalls.Load(); got != 0 {
+	if got := len(src.lazy.decoded); got != 0 {
 		t.Fatalf("QueryWith with empty Where invoked decodeFlows %d times, want 0", got)
 	}
 	if rDefault.Up == 0 || rDefault.Down == 0 || rDefault.Oldest != now.AddDate(0, 0, -9).Format(dateFormat) {
@@ -47,7 +39,7 @@ func TestParseCompactLazyFlowsAndMemoization(t *testing.T) {
 	// its 1-day comparison period (2026-06-14) = 2 days total, not all 10 days.
 	qToday := StatsQuery{Range: "today", Top: 10, Where: map[string]string{DimApp: "app-01"}}
 	r1 := store.QueryWith(qToday, false, src)
-	if got := decodeCalls.Load(); got != 2 {
+	if got := len(src.lazy.decoded); got != 2 {
 		t.Fatalf("today Where query decoded %d days, want 2 (today + prev day)", got)
 	}
 	if r1.Down == 0 || r1.Partial || r1.Prev == nil || r1.Prev.Down == 0 {
@@ -56,14 +48,14 @@ func TestParseCompactLazyFlowsAndMemoization(t *testing.T) {
 
 	// Repeating the same or different Where filter on the same range reuses memoized maps.
 	r2 := store.QueryWith(qToday, false, src)
-	if got := decodeCalls.Load(); got != 2 {
+	if got := len(src.lazy.decoded); got != 2 {
 		t.Fatalf("repeated today Where query decoded %d days total, want 2", got)
 	}
 	if !reflect.DeepEqual(r1, r2) {
 		t.Fatalf("repeated query mismatch:\nfirst:  %+v\nsecond: %+v", r1, r2)
 	}
 	_ = store.QueryWith(StatsQuery{Range: "today", Top: 10, Where: map[string]string{DimSite: "site-001.example.com"}}, false, src)
-	if got := decodeCalls.Load(); got != 2 {
+	if got := len(src.lazy.decoded); got != 2 {
 		t.Fatalf("different Where filter on same range decoded %d days total, want 2", got)
 	}
 
@@ -76,7 +68,7 @@ func TestParseCompactLazyFlowsAndMemoization(t *testing.T) {
 		Where: map[string]string{DimApp: "app-01"},
 	}
 	_ = store.QueryWith(q3d, false, src)
-	if got := decodeCalls.Load(); got != 6 {
+	if got := len(src.lazy.decoded); got != 6 {
 		t.Fatalf("3-day Where query decoded %d days total, want 6", got)
 	}
 }
@@ -97,7 +89,7 @@ func TestParseCompactEquivalenceWithDirectSourceAndPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lazySrc, err := ParseCompact(modifiedBlob)
+	lazySrc, err := ParseCompactLazy(modifiedBlob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +143,7 @@ func TestParseCompactEquivalenceWithDirectSourceAndPartial(t *testing.T) {
 func TestLazySourceConcurrentQueriesRace(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	blob := buildCompactFixture(t, 10, 20, now)
-	src, err := ParseCompact(blob)
+	src, err := ParseCompactLazy(blob)
 	if err != nil {
 		t.Fatal(err)
 	}

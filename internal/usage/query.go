@@ -107,7 +107,7 @@ func (l *lazyFlows) get(date string) map[flowKey]Entry {
 	if !ok {
 		return nil
 	}
-	m, err := decodeFlowsFn(raw)
+	m, err := decodeFlows(raw)
 	if err != nil {
 		m = nil
 	}

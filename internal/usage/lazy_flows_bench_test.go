@@ -68,7 +68,7 @@ func BenchmarkParseCompactAndQuery(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			for _, data := range blobs {
-				if _, err := ParseCompact(data); err != nil {
+				if _, err := ParseCompactLazy(data); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -81,7 +81,7 @@ func BenchmarkParseCompactAndQuery(b *testing.B) {
 		for b.Loop() {
 			srcs := make([]Source, devices)
 			for i, data := range blobs {
-				src, err := ParseCompact(data)
+				src, err := ParseCompactLazy(data)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -97,7 +97,7 @@ func BenchmarkParseCompactAndQuery(b *testing.B) {
 		for b.Loop() {
 			srcs := make([]Source, devices)
 			for i, data := range blobs {
-				src, err := ParseCompact(data)
+				src, err := ParseCompactLazy(data)
 				if err != nil {
 					b.Fatal(err)
 				}

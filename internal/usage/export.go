@@ -389,8 +389,18 @@ func trim(dst, src map[string]Entry, top int) {
 	}
 }
 
-// ParseCompact reads what Compact wrote.
+// ParseCompact reads what Compact wrote and materializes its public Flows map.
 func ParseCompact(data []byte) (Source, error) {
+	return parseCompact(data, false)
+}
+
+// ParseCompactLazy retains flow rows for on-demand access by QueryWith and ExportCSV.
+// Use ParseCompact instead when accessing Source.Flows directly.
+func ParseCompactLazy(data []byte) (Source, error) {
+	return parseCompact(data, true)
+}
+
+func parseCompact(data []byte, lazy bool) (Source, error) {
 	var f compactFile
 	if err := json.Unmarshal(data, &f); err != nil {
 		return Source{}, err
@@ -401,7 +411,14 @@ func ParseCompact(data []byte) (Source, error) {
 			out.Days[k] = d.fixed()
 		}
 	}
-	if len(f.Flows) > 0 {
+	if !lazy {
+		out.Flows = make(map[string]map[flowKey]Entry, len(f.Flows))
+		for date, raw := range f.Flows {
+			if rows, err := decodeFlows(raw); err == nil {
+				out.Flows[date] = rows
+			}
+		}
+	} else if len(f.Flows) > 0 {
 		out.lazy = &lazyFlows{raw: f.Flows}
 	}
 	return out, nil

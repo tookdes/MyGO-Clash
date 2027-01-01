@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/netip"
 	"os"
@@ -365,23 +366,25 @@ type remoteStats struct {
 
 func (a *App) remoteUsageDir() string { return filepath.Join(a.dirs.Sync, "usage") }
 
-var (
-	readRemoteUsageFile = os.ReadFile
-	parseRemoteCompact  = usage.ParseCompact
+// Budget based on input bytes, not a claim about the exact Go heap footprint.
+const (
+	maxCachedDevices           = 32
+	maxCachedRemoteBytes int64 = 32 << 20
 )
 
 type remoteUsageEntry struct {
-	size    int64
-	modTime time.Time
-	stats   remoteStats
+	info  os.FileInfo
+	used  uint64
+	stats remoteStats
 }
 
-// remoteUsageCache caches parsed remoteStats keyed by device ID alongside
-// each file's size and modification time.
 type remoteUsageCache struct {
-	mu      sync.Mutex
-	gen     uint64
-	entries map[string]remoteUsageEntry
+	mu         sync.Mutex
+	gen, clock uint64
+	entries    map[string]remoteUsageEntry
+	// Optional per-App test instrumentation, assigned before use.
+	read  func(io.Reader) ([]byte, error)
+	parse func([]byte) (usage.Source, error)
 }
 
 func (c *remoteUsageCache) generation() uint64 {
@@ -390,35 +393,55 @@ func (c *remoteUsageCache) generation() uint64 {
 	return c.gen
 }
 
-func (c *remoteUsageCache) get(id string, size int64, modTime time.Time) (remoteStats, bool) {
+func sameRemoteFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() &&
+		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func (c *remoteUsageCache) get(gen uint64, id string, info os.FileInfo) (remoteStats, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[id]
-	if !ok || e.size != size || !e.modTime.Equal(modTime) {
+	if c.gen != gen || !ok || !sameRemoteFile(e.info, info) {
 		return remoteStats{}, false
 	}
+	c.clock++
+	e.used = c.clock
+	c.entries[id] = e
 	return e.stats, true
 }
 
-func (c *remoteUsageCache) put(gen uint64, id string, size int64, modTime time.Time, stats remoteStats) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.gen != gen {
-		return
-	}
-	if c.entries == nil {
-		c.entries = map[string]remoteUsageEntry{}
-	}
-	c.entries[id] = remoteUsageEntry{size: size, modTime: modTime, stats: stats}
-}
-
-func (c *remoteUsageCache) deleteIfGen(gen uint64, id string) {
+func (c *remoteUsageCache) put(gen uint64, id string, info os.FileInfo, stats remoteStats) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gen != gen {
 		return
 	}
 	delete(c.entries, id)
+	if info.Size() > maxCachedRemoteBytes {
+		return
+	}
+	if c.entries == nil {
+		c.entries = map[string]remoteUsageEntry{}
+	}
+	total := info.Size()
+	for _, e := range c.entries {
+		total += e.info.Size()
+	}
+	for len(c.entries) >= maxCachedDevices || total > maxCachedRemoteBytes {
+		var victim string
+		var oldest uint64
+		first := true
+		for k, e := range c.entries {
+			if first || e.used < oldest {
+				victim, oldest, first = k, e.used, false
+			}
+		}
+		total -= c.entries[victim].info.Size()
+		delete(c.entries, victim)
+	}
+	c.clock++
+	c.entries[id] = remoteUsageEntry{info: info, used: c.clock, stats: stats}
 }
 
 func (c *remoteUsageCache) prune(gen uint64, present map[string]bool) {
@@ -448,37 +471,65 @@ func (c *remoteUsageCache) clear() {
 	c.entries = nil
 }
 
-func (a *App) loadRemoteUsageEntry(gen uint64, id, path string, info os.FileInfo) (remoteStats, bool) {
-	if cached, ok := a.usageRemote.get(id, info.Size(), info.ModTime()); ok {
-		return cached, true
+func (a *App) loadRemoteUsageEntry(gen uint64, id, dir, name string, info os.FileInfo) (remoteStats, bool) {
+	if r, ok := a.usageRemote.get(gen, id, info); ok {
+		return r, true
 	}
-	data, err := readRemoteUsageFile(path)
+	f, err := os.OpenInRoot(dir, name)
 	if err != nil {
-		a.usageRemote.deleteIfGen(gen, id)
+		return remoteStats{}, false
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil || !sameRemoteFile(info, before) {
+		return remoteStats{}, false
+	}
+	read := a.usageRemote.read
+	if read == nil {
+		read = io.ReadAll
+	}
+	data, err := read(f)
+	if err != nil {
+		return remoteStats{}, false
+	}
+	after, err := f.Stat()
+	if err != nil || !sameRemoteFile(before, after) || int64(len(data)) != before.Size() {
 		return remoteStats{}, false
 	}
 	var r remoteStats
 	if json.Unmarshal(data, &r) != nil {
-		a.usageRemote.deleteIfGen(gen, id)
 		return remoteStats{}, false
 	}
-	days, err := parseRemoteCompact(r.Usage)
+	parse := a.usageRemote.parse
+	if parse == nil {
+		parse = usage.ParseCompactLazy
+	}
+	days, err := parse(r.Usage)
 	if err != nil {
-		a.usageRemote.deleteIfGen(gen, id)
 		return remoteStats{}, false
 	}
 	r.id, r.days, r.Usage = id, days, nil
-	a.usageRemote.put(gen, id, info.Size(), info.ModTime(), r)
+	a.usageRemote.put(gen, id, before, r)
 	return r, true
 }
 
-// remoteUsage reads the statistics of the other devices.
-func (a *App) remoteUsage() []remoteStats {
+// Enumerate names first so the same device cannot be selected twice via case
+// aliases on case-insensitive filesystems. Unselected files are never opened.
+func (a *App) remoteUsageFor(ids []string) []remoteStats {
+	var want map[string]bool
+	if ids != nil {
+		want = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			want[id] = true
+		}
+	}
 	dir := a.remoteUsageDir()
 	gen := a.usageRemote.generation()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		a.usageRemote.prune(gen, nil)
+		if os.IsNotExist(err) {
+			a.usageRemote.prune(gen, nil)
+		}
 		return nil
 	}
 	me := a.syncer.deviceID()
@@ -486,45 +537,27 @@ func (a *App) remoteUsage() []remoteStats {
 	var out []remoteStats
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if e.IsDir() || !ok || id == me {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil || info.IsDir() {
+		if !ok || id == me || !e.Type().IsRegular() {
 			continue
 		}
 		present[id] = true
-		if r, ok := a.loadRemoteUsageEntry(gen, id, filepath.Join(dir, e.Name()), info); ok {
+		if want != nil && !want[id] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if r, ok := a.loadRemoteUsageEntry(gen, id, dir, e.Name(), info); ok {
 			out = append(out, r)
 		}
 	}
 	a.usageRemote.prune(gen, present)
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
-// remoteUsageFor reads the statistics of only the requested device IDs.
-func (a *App) remoteUsageFor(ids []string) []remoteStats {
-	dir := a.remoteUsageDir()
-	gen := a.usageRemote.generation()
-	var out []remoteStats
-	for _, id := range ids {
-		if id == "" || strings.ContainsAny(id, `/\.:`) || !filepath.IsLocal(id+".json") {
-			continue
-		}
-		path := filepath.Join(dir, id+".json")
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			a.usageRemote.deleteIfGen(gen, id)
-			continue
-		}
-		if r, ok := a.loadRemoteUsageEntry(gen, id, path, info); ok {
-			out = append(out, r)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
+func (a *App) remoteUsage() []remoteStats { return a.remoteUsageFor(nil) }
 
 // ownUsage caches the outgoing envelope, not the live statistics.
 type ownUsage struct {
@@ -605,7 +638,7 @@ func validateRemoteUsage(id string, data []byte) error {
 	if len(r.Usage) == 0 || r.Usage[0] != '{' {
 		return errors.New("invalid remote statistics")
 	}
-	_, err := usage.ParseCompact(r.Usage)
+	_, err := usage.ParseCompactLazy(r.Usage)
 	return err
 }
 
