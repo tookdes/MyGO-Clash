@@ -1,0 +1,2 @@
+# Applied against the byte-exact upstream Go module on every host.
+/tools/mihomopatch/*.patch text eol=lf

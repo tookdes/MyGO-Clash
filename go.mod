@@ -2,6 +2,9 @@ module github.com/mygo-clash/mygo-clash
 
 go 1.27.3
 
+// Prepare the verified local copy with `go run ./tools/mihomopatch`.
+replace github.com/metacubex/mihomo v1.19.36 => ./.deps/mihomo-v1.19.36-p0
+
 require (
 	github.com/dop251/goja v0.0.0-20261004200024-481fdb442bb4
 	github.com/egoist/mygo v1.0.0-beta.16

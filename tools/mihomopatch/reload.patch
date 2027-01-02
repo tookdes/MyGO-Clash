@@ -1,0 +1,222 @@
+diff --git a/adapter/inbound/auth.go b/adapter/inbound/auth.go
+index 8317274..7a9465e 100644
+--- a/adapter/inbound/auth.go
++++ b/adapter/inbound/auth.go
+@@ -5,0 +6 @@ import (
++	"slices"
+@@ -10,2 +10,0 @@ import (
+-var skipAuthPrefixes []netip.Prefix
+-
+@@ -13 +12 @@ func SetSkipAuthPrefixes(prefixes []netip.Prefix) {
+-	skipAuthPrefixes = prefixes
++	PatchAccessLists(&prefixes, nil, nil)
+@@ -17 +16 @@ func SkipAuthPrefixes() []netip.Prefix {
+-	return skipAuthPrefixes
++	return slices.Clone(access.Load().skip)
+@@ -37 +36 @@ func skipAuth(addr netip.Addr) bool {
+-	return prefixesContains(skipAuthPrefixes, addr)
++	return prefixesContains(access.Load().skip, addr)
+diff --git a/adapter/inbound/ipfilter.go b/adapter/inbound/ipfilter.go
+index 872d0c8..25a4bc0 100644
+--- a/adapter/inbound/ipfilter.go
++++ b/adapter/inbound/ipfilter.go
+@@ -5,0 +6,2 @@ import (
++	"slices"
++	"sync"
+@@ -6,0 +9 @@ import (
++	"github.com/metacubex/mihomo/common/atomic"
+@@ -10,2 +13,26 @@ import (
+-var lanAllowedIPs []netip.Prefix
+-var lanDisAllowedIPs []netip.Prefix
++// A listener must not combine one generation's permission to connect with
++// another generation's permission to skip authentication. Only writers lock.
++type accessLists struct {
++	skip, allow, deny []netip.Prefix
++}
++
++var access atomic.TypedValue[accessLists]
++var accessMu sync.Mutex
++
++// PatchAccessLists treats nil pointers as unchanged; a pointer to a nil
++// slice clears the list. Published slices are never mutated or handed out.
++func PatchAccessLists(skip, allow, deny *[]netip.Prefix) {
++	accessMu.Lock()
++	defer accessMu.Unlock()
++	p := access.Load()
++	if skip != nil {
++		p.skip = slices.Clone(*skip)
++	}
++	if allow != nil {
++		p.allow = slices.Clone(*allow)
++	}
++	if deny != nil {
++		p.deny = slices.Clone(*deny)
++	}
++	access.Store(p)
++}
+@@ -14 +41 @@ func SetAllowedIPs(prefixes []netip.Prefix) {
+-	lanAllowedIPs = prefixes
++	PatchAccessLists(nil, &prefixes, nil)
+@@ -18 +45 @@ func SetDisAllowedIPs(prefixes []netip.Prefix) {
+-	lanDisAllowedIPs = prefixes
++	PatchAccessLists(nil, nil, &prefixes)
+@@ -22 +49 @@ func AllowedIPs() []netip.Prefix {
+-	return lanAllowedIPs
++	return slices.Clone(access.Load().allow)
+@@ -26 +53 @@ func DisAllowedIPs() []netip.Prefix {
+-	return lanDisAllowedIPs
++	return slices.Clone(access.Load().deny)
+@@ -29,0 +57,5 @@ func IsRemoteAddrDisAllowed(addr net.Addr) bool {
++	allowed, _ := RemoteAccess(addr)
++	return allowed
++}
++
++func RemoteAccess(addr net.Addr) (allowed, skipAuth bool) {
+@@ -32 +64 @@ func IsRemoteAddrDisAllowed(addr net.Addr) bool {
+-		return false
++		return false, false
+@@ -34,13 +66,4 @@ func IsRemoteAddrDisAllowed(addr net.Addr) bool {
+-	ipAddr := m.AddrPort().Addr()
+-	if ipAddr.IsValid() {
+-		return isAllowed(ipAddr) && !isDisAllowed(ipAddr)
+-	}
+-	return false
+-}
+-
+-func isAllowed(addr netip.Addr) bool {
+-	return prefixesContains(lanAllowedIPs, addr)
+-}
+-
+-func isDisAllowed(addr netip.Addr) bool {
+-	return prefixesContains(lanDisAllowedIPs, addr)
++	ip := m.AddrPort().Addr()
++	p := access.Load()
++	allowed = prefixesContains(p.allow, ip) && !prefixesContains(p.deny, ip)
++	return allowed, allowed && prefixesContains(p.skip, ip)
+diff --git a/component/resolver/enhancer.go b/component/resolver/enhancer.go
+index f00a13b..64e2ef2 100644
+--- a/component/resolver/enhancer.go
++++ b/component/resolver/enhancer.go
+@@ -3 +3,2 @@ package resolver
+-import "net/netip"
++import (
++	"net/netip"
+@@ -5 +6,4 @@ import "net/netip"
+-var DefaultHostMapper Enhancer
++	"github.com/metacubex/mihomo/common/atomic"
++)
++
++var DefaultHostMapper atomic.TypedValue[Enhancer]
+@@ -20 +24 @@ func FakeIPEnabled() bool {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -28 +32 @@ func MappingEnabled() bool {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -36 +40 @@ func IsFakeIP(ip netip.Addr) bool {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -44 +48 @@ func IsFakeBroadcastIP(ip netip.Addr) bool {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -52 +56 @@ func IsExistFakeIP(ip netip.Addr) bool {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -60 +64 @@ func InsertHostByIP(ip netip.Addr, host string) {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -66 +70 @@ func FindHostByIP(ip netip.Addr) (string, bool) {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -74 +78 @@ func FlushFakeIP() error {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+@@ -81 +85 @@ func StoreFakePoolState() {
+-	if mapper := DefaultHostMapper; mapper != nil {
++	if mapper := DefaultHostMapper.Load(); mapper != nil {
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 9c32b49..291bb90 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -194,3 +194 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
+-	inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
+-	inbound.SetAllowedIPs(general.LanAllowedIPs)
+-	inbound.SetDisAllowedIPs(general.LanDisAllowedIPs)
++	inbound.PatchAccessLists(&general.SkipAuthPrefixes, &general.LanAllowedIPs, &general.LanDisAllowedIPs)
+@@ -241 +239 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+-		resolver.DefaultHostMapper = nil
++		resolver.DefaultHostMapper.Store(nil)
+@@ -279 +277 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+-	if old := resolver.DefaultHostMapper; old != nil {
++	if old := resolver.DefaultHostMapper.Load(); old != nil {
+@@ -286 +284 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+-	resolver.DefaultHostMapper = m
++	resolver.DefaultHostMapper.Store(m)
+diff --git a/hub/route/configs.go b/hub/route/configs.go
+index 75c2756..8964379 100644
+--- a/hub/route/configs.go
++++ b/hub/route/configs.go
+@@ -346,11 +346 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
+-	if general.SkipAuthPrefixes != nil {
+-		inbound.SetSkipAuthPrefixes(*general.SkipAuthPrefixes)
+-	}
+-
+-	if general.LanAllowedIPs != nil {
+-		inbound.SetAllowedIPs(*general.LanAllowedIPs)
+-	}
+-
+-	if general.LanDisAllowedIPs != nil {
+-		inbound.SetDisAllowedIPs(*general.LanDisAllowedIPs)
+-	}
++	inbound.PatchAccessLists(general.SkipAuthPrefixes, general.LanAllowedIPs, general.LanDisAllowedIPs)
+diff --git a/listener/http/server.go b/listener/http/server.go
+index 5a7a469..e8dce20 100644
+--- a/listener/http/server.go
++++ b/listener/http/server.go
+@@ -139 +139,2 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+-				if !inbound.IsRemoteAddrDisAllowed(conn.RemoteAddr()) {
++				allowed, skipAuth := inbound.RemoteAccess(conn.RemoteAddr())
++				if !allowed {
+@@ -143 +144 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+-				if inbound.SkipAuthRemoteAddr(conn.RemoteAddr()) {
++				if skipAuth {
+diff --git a/listener/mixed/mixed.go b/listener/mixed/mixed.go
+index 18a260e..3b813e9 100644
+--- a/listener/mixed/mixed.go
++++ b/listener/mixed/mixed.go
+@@ -133 +133,2 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+-				if !inbound.IsRemoteAddrDisAllowed(c.RemoteAddr()) {
++				allowed, skipAuth := inbound.RemoteAccess(c.RemoteAddr())
++				if !allowed {
+@@ -137 +138 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+-				if inbound.SkipAuthRemoteAddr(c.RemoteAddr()) {
++				if skipAuth {
+diff --git a/listener/socks/tcp.go b/listener/socks/tcp.go
+index 9323919..9610bf0 100644
+--- a/listener/socks/tcp.go
++++ b/listener/socks/tcp.go
+@@ -136 +136,2 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+-				if !inbound.IsRemoteAddrDisAllowed(c.RemoteAddr()) {
++				allowed, skipAuth := inbound.RemoteAccess(c.RemoteAddr())
++				if !allowed {
+@@ -140 +141 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+-				if inbound.SkipAuthRemoteAddr(c.RemoteAddr()) {
++				if skipAuth {
+diff --git a/log/log.go b/log/log.go
+index f1c68b4..21f9da4 100644
+--- a/log/log.go
++++ b/log/log.go
+@@ -6,0 +7 @@ import (
++	"github.com/metacubex/mihomo/common/atomic"
+@@ -15 +16 @@ var (
+-	level  = INFO
++	level  = atomic.NewTypedValue(INFO)
+@@ -75 +76 @@ func Level() LogLevel {
+-	return level
++	return level.Load()
+@@ -79 +80 @@ func SetLevel(newLevel LogLevel) {
+-	level = newLevel
++	level.Store(newLevel)
+@@ -83 +84 @@ func print(data Event) {
+-	if data.LogLevel < level {
++	if data.LogLevel < level.Load() {

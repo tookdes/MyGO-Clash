@@ -59,6 +59,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Prepare verified Mihomo source
+        run: go run -mod=readonly ./tools/mihomopatch
       - name: Compile the isolated test binary without privileges
         env:
           CGO_ENABLED: '0'
@@ -117,6 +119,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Prepare verified Mihomo source
+        run: go run -mod=readonly ./tools/mihomopatch
       - name: Native toolchain
         run: go env GOVERSION GOOS GOARCH CGO_ENABLED
       # No Geo downloads, release keys or installer signing on PRs.
@@ -141,4 +145,4 @@ jobs:
         run: >-
           go test -mod=readonly -race -tags=with_gvisor -count=1 -timeout=8m
           ./internal/app ./internal/coremgr ./internal/profiles ./internal/service
-          ./internal/sysproxy ./internal/cloudsync ./internal/usage
+          ./internal/sysproxy ./internal/cloudsync ./internal/usage ./internal/e2e

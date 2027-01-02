@@ -80,6 +80,8 @@ jobs:
       - name: Install squashfs-tools, for the AppImages
         if: matrix.name == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y squashfs-tools
+      - name: Prepare verified Mihomo source before testing or signing
+        run: bun run prepare:mihomo
       - name: Prepare databases without signing credentials
         run: bun run geodata
       - name: Test and vet before signing

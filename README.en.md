@@ -162,7 +162,7 @@ The packages are not code-signed yet: on macOS, open the app the first time with
 You need:
 
 - [Go](https://go.dev/dl/) 1.27.3 or later
-- [Bun](https://bun.sh)
+- [Bun](https://bun.sh) and Git (to apply the pinned Mihomo patch)
 - On Linux, GTK 3, e.g. `sudo apt install libgtk-3-0` on Debian and Ubuntu
 
 ```bash
@@ -173,6 +173,8 @@ bun run build   # packages the app for this platform into build/
 ```
 
 Build through the scripts of `package.json`: they add the `-tags=with_gvisor` mihomo needs. After changing the translations in `internal/app/locales`, `bun run generate` updates the message catalog in Go.
+
+`dev`, `build` and `generate` prepare and verify the local Mihomo sources automatically. Before running `go test ./...` or `go vet` directly, run `go run ./tools/mihomopatch` from the project root. The patch never modifies the shared module cache.
 
 Go needs no cgo, so one Mac builds every platform:
 

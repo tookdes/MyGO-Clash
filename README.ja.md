@@ -119,7 +119,7 @@ Linux では GTK 3 と、トレイアイコン用の libayatana-appindicator が
 必要なもの：
 
 - [Go](https://go.dev/dl/) 1.27.3 以降
-- [Bun](https://bun.sh)
+- [Bun](https://bun.sh) と Git（固定バージョンの Mihomo にパッチを適用するため）
 - Linux：GTK 3（Debian / Ubuntu なら `sudo apt install libgtk-3-0`）
 
 ```bash
@@ -130,6 +130,8 @@ bun run build   # このプラットフォーム向けにパッケージを作�
 ```
 
 ビルドには `package.json` のスクリプトを使ってください。mihomo に必要な `-tags=with_gvisor` が付きます。`internal/app/locales` の翻訳を変えたら、`bun run generate` で Go のメッセージカタログを作り直します。
+
+`dev`、`build`、`generate` はローカルの Mihomo ソースを自動で準備し、検証します。`go test ./...` や `go vet` を直接実行する前に、リポジトリのルートで `go run ./tools/mihomopatch` を実行してください。共有モジュールキャッシュは書き換えません。
 
 Go は cgo を使わないので、Mac 1 台ですべてのプラットフォームをビルドできます：
 

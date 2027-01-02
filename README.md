@@ -162,7 +162,7 @@ Linux 需要 GTK 3 和 libayatana-appindicator（托盘图标）。deb、rpm 和
 需要：
 
 - [Go](https://go.dev/dl/) 1.27.3 或更高版本
-- [Bun](https://bun.sh)
+- [Bun](https://bun.sh) 和 Git（用于应用固定版本的 Mihomo 补丁）
 - Linux：GTK 3，例如 Debian / Ubuntu 上 `sudo apt install libgtk-3-0`
 
 ```bash
@@ -173,6 +173,8 @@ bun run build   # 打包当前平台，输出到 build/
 ```
 
 请通过 `package.json` 里的脚本构建：它们会加上 mihomo 需要的 `-tags=with_gvisor`。修改 `internal/app/locales` 里的翻译后，用 `bun run generate` 重新生成 Go 里的文案目录。
+
+`dev`、`build` 和 `generate` 会自动准备并校验本地 Mihomo 源码。直接运行 `go test ./...` 或 `go vet` 前，请先在仓库根目录运行 `go run ./tools/mihomopatch`，无需修改共享模块缓存。
 
 Go 不需要 cgo，所以在一台 Mac 上就能构建所有平台：
 

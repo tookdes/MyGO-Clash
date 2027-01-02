@@ -3,12 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "GOFLAGS=-tags=with_gvisor go tool mygo dev",
+    "prepare:mihomo": "go run -mod=readonly ./tools/mihomopatch",
+    "dev": "bun run prepare:mihomo && GOFLAGS=-tags=with_gvisor go tool mygo dev",
     "build": "bun run geodata && bun run build:app",
-    "build:app": "GOFLAGS=-tags=with_gvisor go tool mygo build",
+    "build:app": "bun run prepare:mihomo && GOFLAGS=-tags=with_gvisor go tool mygo build",
     "verify:release": "go run ./tools/verifyrelease",
     "build:windows-installer": "go run ./tools/winsetup build/windows-amd64 build/windows-arm64",
-    "generate": "GOFLAGS=-tags=with_gvisor go tool mygo generate",
+    "generate": "bun run prepare:mihomo && GOFLAGS=-tags=with_gvisor go tool mygo generate",
     "geodata": "go run ./tools/geodata"
   }
 }
