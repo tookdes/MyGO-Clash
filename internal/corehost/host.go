@@ -268,6 +268,7 @@ func (h *host) drain() {
 	h.etDNS.bind(nil)
 	h.etExt.Close()
 	h.node.Close()
+	geoIPCache.invalidate()
 	h.chown()
 }
 

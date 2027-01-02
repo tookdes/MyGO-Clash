@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	geo "github.com/metacubex/mihomo/component/geodata"
@@ -397,6 +398,7 @@ func place(ctx context.Context, path string, r io.Reader, key string) error {
 		mmdb.ReloadASN()
 	case "mmdb":
 		mmdb.ReloadIP()
+		geoIPCache.invalidate()
 	case "geoip":
 		geo.ClearGeoIPCache()
 	case "geosite":
@@ -499,19 +501,141 @@ func (g *geoStore) files(mode string) []coreapi.GeoFile {
 	return out
 }
 
-// Use a short-lived read-only map here, independent of the rule engine.
-// A missing/unreadable optional GeoIP database must not trigger log.Fatal.
+type mmdbCache struct {
+	mu      sync.RWMutex
+	homeDir string
+	path    string
+	info    os.FileInfo
+	reader  *maxminddb.Reader
+}
+
+var geoIPCache mmdbCache
+
+// resolveMMDBPath mirrors C.Path.MMDB() without writing mihomo's unsynchronized
+// package-level C.GeoipName variable, keeping concurrent lookups race-free.
+func resolveMMDBPath(home string) string {
+	if home == "" {
+		return ""
+	}
+	files, err := os.ReadDir(home)
+	if err != nil {
+		return ""
+	}
+	for _, fi := range files {
+		if fi.IsDir() {
+			continue
+		}
+		if strings.EqualFold(fi.Name(), "Country.mmdb") ||
+			strings.EqualFold(fi.Name(), "geoip.db") ||
+			strings.EqualFold(fi.Name(), "geoip.metadb") {
+			return filepath.Join(home, fi.Name())
+		}
+	}
+	return filepath.Join(home, "geoip.metadb")
+}
+
+func sameMMDBFile(path string, old os.FileInfo, wantPath string, cur os.FileInfo) bool {
+	return path == wantPath && old != nil && cur != nil &&
+		os.SameFile(old, cur) && old.Size() == cur.Size() && old.ModTime().Equal(cur.ModTime())
+}
+
+func (c *mmdbCache) get(home string) *maxminddb.Reader {
+	if home == "" {
+		return nil
+	}
+
+	c.mu.RLock()
+	cachedHome, cachedPath, cachedInfo, cachedReader := c.homeDir, c.path, c.info, c.reader
+	c.mu.RUnlock()
+	if cachedReader != nil && cachedHome == home && cachedPath != "" {
+		if fi, err := os.Stat(cachedPath); err == nil && sameMMDBFile(cachedPath, cachedInfo, cachedPath, fi) {
+			return cachedReader
+		}
+	}
+
+	path := resolveMMDBPath(home)
+	if path == "" {
+		c.clearIfLoaded()
+		return nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > geocheck.MaxBytes {
+		c.clearIfLoaded()
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Re-resolve and re-stat under the write lock so a concurrent place()
+	// cannot leave us caching metadata from before os.Rename.
+	path = resolveMMDBPath(home)
+	if path == "" {
+		c.resetLocked()
+		return nil
+	}
+	fi, err = os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > geocheck.MaxBytes {
+		c.resetLocked()
+		return nil
+	}
+	if c.reader != nil && c.homeDir == home && sameMMDBFile(c.path, c.info, path, fi) {
+		return c.reader
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil || int64(len(data)) > geocheck.MaxBytes {
+		c.resetLocked()
+		return nil
+	}
+	r, err := maxminddb.FromBytes(data)
+	if err != nil {
+		c.resetLocked()
+		return nil
+	}
+	c.homeDir = home
+	c.path = path
+	c.info = fi
+	c.reader = r
+	return r
+}
+
+func (c *mmdbCache) clearIfLoaded() {
+	c.mu.RLock()
+	loaded := c.reader != nil
+	c.mu.RUnlock()
+	if loaded {
+		c.invalidate()
+	}
+}
+
+func (c *mmdbCache) invalidate() {
+	c.mu.Lock()
+	c.resetLocked()
+	c.mu.Unlock()
+}
+
+func (c *mmdbCache) resetLocked() {
+	// FromBytes readers hold no open file descriptor or mmap; drop the
+	// reference so concurrent Lookup calls finish safely and GC reclaims it.
+	c.homeDir = ""
+	c.path = ""
+	c.info = nil
+	c.reader = nil
+}
+
+// Reuse an in-memory MMDB reader independent of the rule engine.
+// A missing/unreadable optional GeoIP database must not trigger log.Fatal,
+// and holding bytes in memory avoids file locks during Windows updates.
 func lookupCountries(ips []string) map[string]string {
 	out := make(map[string]string, min(len(ips), 512))
-	path := C.Path.MMDB()
-	if path == "" || len(ips) == 0 {
+	if len(ips) == 0 {
 		return out
 	}
-	r, err := maxminddb.Open(path)
-	if err != nil {
+	r := geoIPCache.get(C.Path.HomeDir())
+	if r == nil {
 		return out
 	}
-	defer r.Close()
 	for _, s := range ips[:min(len(ips), 512)] {
 		ip := net.ParseIP(s)
 		if ip == nil {
