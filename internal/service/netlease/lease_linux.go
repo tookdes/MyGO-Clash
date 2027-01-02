@@ -23,6 +23,18 @@ const ServiceRevision = 15
 // restarts. A flock on the directory itself survives socket replacement and
 // is released by the kernel on SIGKILL. No PID or timestamp guessing.
 func acquire(dir string) (*os.File, lease, error) {
+	return acquireResource(dir, false)
+}
+
+func acquireResource(dir string, zone bool) (*os.File, lease, error) {
+	// A manually elevated sidecar has no service home. Do not use the
+	// caller's profile directory or fall back to sing-tun's range sweep.
+	if dir == "" {
+		dir = "/run/mygo-clash-standalone"
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, lease{}, err
+		}
+	}
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, lease{}, err
@@ -36,6 +48,17 @@ func acquire(dir string) (*os.File, lease, error) {
 	if st.Uid != 0 || st.Mode&0077 != 0 {
 		return fail(errors.New("netlease: not a private service directory"))
 	}
+	name := "net-lease.json"
+	if zone {
+		// Trust can outlive a particular rule generation, or be required
+		// with auto-route disabled. Never borrow the rule listener's lock.
+		lock, err := unix.Openat(fd, "firewalld.lock", unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		if err != nil {
+			return fail(err)
+		}
+		f.Close()
+		fd, f, name = lock, os.NewFile(uintptr(lock), filepath.Join(dir, "firewalld.lock")), "firewalld.json"
+	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fail(fmt.Errorf("netlease: active owner or lock failure: %w", err))
 	}
@@ -47,7 +70,7 @@ func acquire(dir string) (*os.File, lease, error) {
 	if err != nil {
 		return fail(err)
 	}
-	return f, lease{path: filepath.Join(dir, "net-lease.json"), scope: strings.TrimSpace(string(boot)) + "/" + ns}, nil
+	return f, lease{path: filepath.Join(dir, name), scope: strings.TrimSpace(string(boot)) + "/" + ns}, nil
 }
 
 func recoverRules(l lease) error {
@@ -79,17 +102,13 @@ func Sweep(dir string) error {
 		return err
 	}
 	defer f.Close()
-	return recoverRules(l)
+	return errors.Join(recoverRules(l), recoverZone(dir))
 }
 
-// Bind runs once in the child before accepting IPC. Auto-redirect always
-// needs kernel ownership, including in an elevated standalone process.
-// Only service children have a protected directory for policy-rule recovery.
+// Bind runs once before accepting IPC. Elevated sidecars also use the
+// protected journals, but have no independent service reaper on SIGKILL.
 func Bind(dir string) {
 	tun.ManageRedirect = openRedirect
-	if dir == "" {
-		return
-	}
 	tun.ManageRules = func(input []*netlink.Rule) (func() error, error) {
 		if len(input) == 0 {
 			return nil, nil

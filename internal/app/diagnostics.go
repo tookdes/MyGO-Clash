@@ -103,7 +103,7 @@ type diagnosticReport struct {
 	}
 	Ownership struct {
 		Available, ProxyRestorePending, WebRTCRestorePending bool
-		LastLinuxRuleSweep                                   string
+		LastLinuxLeaseSweep                                  string
 	}
 	RecentLogCounts struct{ Total, Warnings, Errors int }
 	Timeline        []diag.Event
@@ -139,11 +139,11 @@ func (a *App) diagnosticReport() diagnosticReport {
 		r.Ownership.ProxyRestorePending, r.Ownership.WebRTCRestorePending = a.proxyPending, a.policyPending
 		a.sysproxyMu.Unlock()
 	}
-	r.Ownership.LastLinuxRuleSweep = "unknown"
+	r.Ownership.LastLinuxLeaseSweep = "unknown"
 	if runtime.GOOS == "linux" && s.Service.Usable() {
-		r.Ownership.LastLinuxRuleSweep = "complete"
+		r.Ownership.LastLinuxLeaseSweep = "complete"
 		if s.Service.NetLeasePending {
-			r.Ownership.LastLinuxRuleSweep = "pending"
+			r.Ownership.LastLinuxLeaseSweep = "pending"
 		}
 	}
 	// Free-form logs may contain arbitrary credentials in any language. Never

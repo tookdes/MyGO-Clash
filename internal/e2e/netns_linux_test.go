@@ -149,8 +149,10 @@ func TestLinuxIsolatedTUN(t *testing.T) {
 	}
 	isolatedGateway(t)
 	var nft *redirectFixture
+	var fw *testFirewall
 	if redirect {
 		nft = newRedirectFixture(t)
+		fw = newTestFirewall(t)
 	}
 	// Same priority and family as an installed rule. The old range sweep
 	// removed this unrelated entry even on a clean start.
@@ -204,7 +206,7 @@ tun:
 proxies: [%s]
 rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 `, stack, redirect, node.YAML())
-	for _, scenario := range []string{"owner-exit", "core-kill", "service-restart"} {
+	for i, scenario := range []string{"owner-exit", "core-kill", "service-restart"} {
 		crash := scenario != "owner-exit"
 		owner := exec.CommandContext(ctx, "/e2e", "fixture-owner")
 		owner.Stderr = os.Stderr
@@ -279,6 +281,7 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		}
 		if redirect {
 			nft.checkActive(t)
+			fw.check(t, dir, i+1, true)
 		}
 		t.Logf("%s: real TUN TCP/UDP through service core %d", variant, st.CorePID)
 		if crash {
@@ -316,7 +319,8 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 					t.Fatal("restart fixture did not leave any policy debt")
 				}
 				if redirect {
-					nft.checkReleased(t) // before any service can perform a sweep
+					nft.checkReleased(t)        // before any service can perform a sweep
+					fw.check(t, dir, i+1, true) // zone still needs the next service to recover it
 				}
 				server = launch()
 				client = service.NewClient(testSlug)
@@ -345,6 +349,8 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		}
 		if redirect {
 			nft.checkReleased(t)
+			fw.check(t, dir, i+1, false)
+			t.Logf("ZONELEASE_CLEAN %s %s: simulated firewalld D-Bus, confirmed add/remove and journal retired", variant, scenario)
 			t.Logf("NFTLEASE_CLEAN %s %s: redirected TCP counted; both foreign tables preserved", variant, scenario)
 		}
 		t.Logf("NETLEASE_CLEAN %s %s: %d -> %d -> %d, foreign priority 9000 preserved", variant, scenario, len(baseline), len(active), len(baseline))

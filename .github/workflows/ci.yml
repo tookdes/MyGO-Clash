@@ -89,6 +89,10 @@ jobs:
               failed=1
             fi
             for scenario in owner-exit core-kill service-restart; do
+              if [[ "$stack" == *-nft ]] && ! grep -q "ZONELEASE_CLEAN $stack $scenario:" "$stack.log"; then
+                echo "::error::${stack}: missing firewalld test-bus recovery after ${scenario}"
+                failed=1
+              fi
               if [[ "$stack" == *-nft ]] && ! grep -q "NFTLEASE_CLEAN $stack $scenario:" "$stack.log"; then
                 echo "::error::${stack}: missing redirect traffic or socket-owner cleanup after ${scenario}"
                 failed=1

@@ -1,5 +1,5 @@
-// Package netlease tracks only policy rules actually created by one managed
-// TUN. No priority range, interface name or routing table implies ownership.
+// Package netlease fences TUN policy, redirect and firewalld resources.
+// No priority range, interface name or routing table implies ownership.
 package netlease
 
 import (

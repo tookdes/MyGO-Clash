@@ -168,6 +168,7 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 	defer shutdown()
 	h := &host{
 		boot:     boot,
+		trust:    tunTrust{dir: leaseDir},
 		started:  time.Now(),
 		node:     tailnet.NewNode(boot.Home),
 		etExt:    easynet.NewExternal(boot.Home),
