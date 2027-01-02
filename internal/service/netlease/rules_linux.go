@@ -21,6 +21,14 @@ import (
 // Keep all attributes, including ones unknown to this version of the client.
 const headerLen = 12 // struct fib_rule_hdr
 
+// linux/fib_rules.h: these were added after FRA_FLOWLABEL_MASK. Newer
+// kernels materialize U16_MAX for an exact port even if the request omitted
+// the mask. No other mask or range is interchangeable with that request.
+const (
+	fraSportMask = 28
+	fraDportMask = 29
+)
+
 func fingerprint(data []byte) (rule, error) {
 	if len(data) < headerLen {
 		return rule{}, errors.New("netlease: short fib_rule_hdr")
@@ -36,9 +44,21 @@ func fingerprint(data []byte) (rule, error) {
 	}
 	slices.SortFunc(attrs, func(a, b nl.Attribute) int { return cmp.Compare(a.Type, b.Type) })
 	key := slot{Family: h[0]}
+	var exactSrc, exactDst bool
 	keep := attrs[:0]
 	for _, a := range attrs {
 		switch a.Type {
+		case unix.FRA_SPORT_RANGE, unix.FRA_DPORT_RANGE:
+			exact := len(a.Data) == 4 && binary.NativeEndian.Uint16(a.Data) == binary.NativeEndian.Uint16(a.Data[2:])
+			if a.Type == unix.FRA_SPORT_RANGE {
+				exactSrc = exact
+			} else {
+				exactDst = exact
+			}
+		case fraSportMask, fraDportMask:
+			if ((a.Type == fraSportMask && exactSrc) || (a.Type == fraDportMask && exactDst)) && len(a.Data) == 2 && binary.NativeEndian.Uint16(a.Data) == 0xffff {
+				continue
+			}
 		case unix.FRA_TABLE:
 			// The kernel repeats this attribute in the 8-bit header,
 			// substituting RT_TABLE_COMPAT for tables above 255.

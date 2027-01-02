@@ -202,7 +202,7 @@ func (l lease) install(plan []rule) error {
 	actual := bySlot(rows)
 	for _, id := range j.Owned {
 		if matches := actual[id.Slot]; len(matches) != 1 || matches[0].identity != id {
-			return errors.New("netlease: kernel did not confirm the installed rule")
+			return fmt.Errorf("netlease: kernel did not confirm rule family=%d priority=%d matches=%d", id.Slot.Family, id.Slot.Priority, len(matches))
 		}
 	}
 	return nil

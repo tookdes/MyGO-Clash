@@ -51,6 +51,36 @@ func TestRuleFingerprint(t *testing.T) {
 	}
 }
 
+func TestSinglePortKernelMask(t *testing.T) {
+	for _, src := range []bool{false, true} {
+		for _, end := range []uint16{53, 54} {
+			r := netlink.NewRule()
+			r.Family, r.Priority, r.Table = unix.AF_INET, 9001, 254
+			kind := uint16(fraDportMask)
+			if src {
+				kind = fraSportMask
+				r.Sport = netlink.NewRulePortRange(53, end)
+			} else {
+				r.Dport = netlink.NewRulePortRange(53, end)
+			}
+			want, err := encode(r, firstTag)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, mask := range []uint16{0xffff, 0xfffe} {
+				attr, err := nl.MarshalAttributes([]nl.Attribute{{Type: kind, Data: binary.NativeEndian.AppendUint16(nil, mask)}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := fingerprint(append(slices.Clone(want.data), attr...))
+				if err != nil || (got.identity == want.identity) != (end == 53 && mask == 0xffff) {
+					t.Fatalf("src=%t end=%d mask=%x: %v", src, end, mask, err)
+				}
+			}
+		}
+	}
+}
+
 func TestPlanNeverClaimsOccupiedSlots(t *testing.T) {
 	r := netlink.NewRule()
 	r.Family, r.Priority, r.Table = unix.AF_INET, 9000, 2022
