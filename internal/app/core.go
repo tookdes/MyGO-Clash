@@ -553,17 +553,38 @@ func (a *App) runApply(ctx context.Context, initial *coreapi.Client, routesOnly 
 	return a.applyWithIntent(ctx, initial, routesOnly, retrySession, attempt, retry, false)
 }
 
-func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int, retry *applyRecovery, explicit bool) (result error) {
+type applyPlan struct {
+	initial              *coreapi.Client
+	routesOnly, explicit bool
+	retrySession         context.Context
+	attempt              int
+	retry                *applyRecovery
+	activation           profiles.Activation
+}
+
+func (a *App) primeApplyRoutes(ctx context.Context) {
+	if et, _ := a.effectiveEasyTier(a.settings.Get()); et.Mode == "external" {
+		a.et.routesWithDNS(et, ctx)
+	}
+}
+
+func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, routesOnly bool, retrySession context.Context, attempt int, retry *applyRecovery, explicit bool) error {
 	// Resolve new peer names before serializing configuration changes. The
 	// watcher refreshes route-only updates. Re-read settings under the lock:
 	// a slow lookup must never apply a superseded network or profile.
 	if retry == nil && !routesOnly && ctx.Err() == nil && (initial == nil || a.core.Control() == initial) {
-		if et, _ := a.effectiveEasyTier(a.settings.Get()); et.Mode == "external" {
-			a.et.routesWithDNS(et, ctx)
-		}
+		a.primeApplyRoutes(ctx)
 	}
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+	return a.applyLocked(ctx, applyPlan{initial: initial, routesOnly: routesOnly, explicit: explicit, retrySession: retrySession, attempt: attempt, retry: retry})
+}
+
+// applyMu includes provisional profile selection and conditional undo, so a
+// concurrent apply cannot commit a selection the caller is about to revoke.
+func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
+	initial, routesOnly, explicit := plan.initial, plan.routesOnly, plan.explicit
+	retrySession, attempt, retry := plan.retrySession, plan.attempt, plan.retry
 	c := a.core.Control()
 	a.refreshApplyEpoch(c)
 	if ctx.Err() != nil {
@@ -599,44 +620,62 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 		a.retireApplyRetry(retry)
 		a.clearApplyPause()
 	}
-	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load()}
+	pending := &applyRecovery{client: c, epoch: a.tunEpoch.Load(), activation: plan.activation}
 	if retry != nil {
 		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
+		pending.gate, pending.generation, pending.activation = retry.gate, retry.generation, retry.activation
 		pending.conflicts, pending.failures = retry.conflicts, retry.failures
 		pending.receiptOnly = retry.receiptOnly
 	}
 	st := a.settings.Get()
 	var failed *profiles.Runtime
-	switching, committed, sent, handled := false, false, false, false
+	switching, sent, handled := false, false, false
 	defer func() {
+		if result != nil && (pending.outcome == applyUncertain || pending.outcome == applyCommitted) {
+			result = &preserveIntentError{cause: result}
+		}
 		if result != nil && failed != nil && failed.ProfileUID != "" {
 			result = &profileApplyError{err: result, ctx: failed.RollbackContext(ctx), uid: failed.ProfileUID, hash: failed.ContentHash}
 		}
 		if handled || result == nil || c == nil || a.core.Control() != c {
 			return
 		}
+		if pending.outcome == applyUncertain {
+			a.note(diag.ApplyUnknown, result, 0, pending.failures)
+		} else if pending.outcome == applyRejected {
+			a.note(diag.ApplyRefused, result, 0, pending.failures)
+		}
 		// A parse failure on reload leaves the previous configuration alive.
 		// A failed listener check after a commit does not.
-		if first || committed || pending.id != "" {
+		if first || pending.outcome == applyCommitted || pending.outcome == applyUncertain {
 			a.core.Configured(c, result)
 		} else if switching {
-			// Only a definite pre-commit rejection can resume the old
-			// settings. A lost response leaves the listener state unknown.
-			var api *coreapi.APIError
-			if errors.As(result, &api) && api.Status >= 400 && api.Status < 500 {
-				a.mu.Lock()
-				a.state.Tun = previous.Tun
-				a.mu.Unlock()
-				if a.core.Configured(c, nil) {
-					a.watchReadySession(c)
-					a.applyWebRTC(st)
-					a.applyReadyProxy(st)
-				}
-			} else {
-				a.core.Configured(c, result)
+			// Nothing was sent, or the exact transaction was rejected.
+			a.mu.Lock()
+			a.state.Tun = previous.Tun
+			a.mu.Unlock()
+			if a.core.Configured(c, nil) {
+				a.watchReadySession(c)
+				a.applyWebRTC(st)
+				a.applyReadyProxy(st)
 			}
 		}
 		a.updateState(func(s *AppState) { s.ConfigError = result.Error() })
+		if retry != nil && pending.outcome == applyRejected {
+			// The caller returned before this negative receipt arrived. Undo
+			// only that provisional selection, not a newer edit or switch.
+			if restored, err := a.profiles.UndoActivation(pending.activation); err != nil {
+				result = errors.Join(result, err)
+			} else if restored {
+				a.scheduleApply()
+				return
+			}
+		}
+		if sent && ctx.Err() != nil && (pending.outcome == applyPrepared || pending.outcome == applyRejected) && !first && retry == nil {
+			// A canceled foreground operation which never crossed commit is
+			// not permission to write the same candidate on a later timer.
+			return
+		}
 		if sent && transientApplyError(result) {
 			a.prepareApplyRetry(pending, result, st.Clash.MixedPort)
 			a.scheduleApplyRecovery(pending)
@@ -674,7 +713,12 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 		}
 		return err
 	}
-	if latest, _ := a.profiles.Current(); latest.UID != rt.ProfileUID || cur.UID != rt.ProfileUID {
+	if retry != nil && pending.generation != rt.Generation {
+		// The same YAML in a later generation cannot consume this receipt.
+		pending.id, pending.gate, pending.activation = "", "", profiles.Activation{}
+	}
+	pending.generation = rt.Generation
+	if !a.profiles.CurrentGeneration(rt.Generation) || cur.UID != rt.ProfileUID {
 		// In particular, do not submit the preceding profile's DNS override.
 		a.scheduleApply()
 		return context.Canceled
@@ -701,6 +745,9 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 	if c == nil {
 		return nil
 	}
+	if ctx.Err() != nil || a.core.Control() != c || !a.profiles.CurrentGeneration(rt.Generation) {
+		return context.Canceled
+	}
 	prevRuntime := a.runtimeConfig()
 	profileChanged := previous.ProfileUID != rt.ProfileUID || (prevRuntime != nil && prevRuntime.ContentHash != rt.ContentHash)
 	if !first && (profileChanged || previous.MixedPort != st.Clash.MixedPort || previous.Tun != in.Base.Tun.Enable) {
@@ -717,16 +764,17 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 	res, err := a.sendApply(ctx, req, pending)
 	if err != nil {
 		var api *coreapi.APIError
-		if errors.As(err, &api) && api.Status == 400 {
+		if pending.outcome == applyRejected && errors.As(err, &api) && api.Status == 400 {
 			failed = rt
 		}
 		return err
 	}
-	committed = true
-	if err := a.profiles.ConfirmApplied(rt); err != nil {
-		// The core accepted it. Never tear down that session on a disk
-		// failure, but keep publication to other devices blocked.
-		a.notify(Notice{Level: "warning", Message: tr(a, "applyFailed"), Detail: err.Error(), Page: "profiles"})
+	// A caller may cancel while the core is already committed. Finish the
+	// bounded verification on the app lifetime, never on a dead RPC.
+	ctx, finish := context.WithTimeout(a.ctx, 10*time.Second)
+	defer finish()
+	if a.core.Control() != c || a.stopping() || !a.profiles.CurrentGeneration(rt.Generation) {
+		return context.Canceled
 	}
 	pending.id = ""
 	a.setMixedCommit(res, st.Clash.MixedPort)
@@ -745,19 +793,31 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 		}
 	}
 	a.tunOwner, a.tunState = c, nil
-	if in.Base.Tun.Enable && listenerErr == nil && res.TunState != nil {
+	if in.Base.Tun.Enable && listenerErr == nil {
 		a.tunState = res.TunState
-		listenerErr = a.checkLiveTun(res.TunState)
+		if a.tunState != nil || a.core.State().GatedApply {
+			listenerErr = a.checkLiveTun(res.TunState)
+		}
 	}
 	var selectionErr error
 	if first || profileChanged {
-		selectionErr = a.restoreSelections(ctx, c, rt.ProfileUID)
+		selectionCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		selectionErr = a.restoreSelections(selectionCtx, c, rt)
+		cancel()
 		if errors.Is(selectionErr, context.Canceled) {
 			return selectionErr
 		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if !a.profiles.CurrentGeneration(rt.Generation) || a.core.Control() != c || a.stopping() {
+		return context.Canceled
+	}
+	if err := a.profiles.ConfirmApplied(rt); err != nil {
+		// Listener-local failures do not invalidate accepted profile bytes.
+		// A disk failure must, however, keep sync publication blocked.
+		a.notify(Notice{Level: "warning", Message: tr(a, "applyFailed"), Detail: err.Error(), Page: "profiles"})
 	}
 	now := time.Now()
 	a.mu.Lock()
@@ -778,6 +838,9 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 		s.Mode = st.Clash.Mode // older cores acknowledged the full configuration only
 	}
 	a.mu.Unlock()
+	if mixedErr != nil || listenerErr != nil {
+		a.note(diag.ApplyPartial, errors.Join(mixedErr, listenerErr), res.MixedPort, 0)
+	}
 	if mixedErr != nil {
 		a.markMixedOffline(c, mixedErr)
 		if !a.snapshot().Tun {
@@ -953,9 +1016,10 @@ func (a *App) queueApply(routesOnly, explicit bool) {
 
 // restoreSelections selects again what the user selected in the current
 // profile's groups.
-func (a *App) restoreSelections(ctx context.Context, c *coreapi.Client, uid string) error {
+func (a *App) restoreSelections(ctx context.Context, c *coreapi.Client, rt *profiles.Runtime) error {
+	uid := rt.ProfileUID
 	cur, ok := a.profiles.Current()
-	if cur.UID != uid {
+	if cur.UID != uid || !a.profiles.CurrentGeneration(rt.Generation) {
 		return context.Canceled
 	}
 	if !ok || len(cur.Selected) == 0 {
@@ -978,6 +1042,9 @@ func (a *App) restoreSelections(ctx context.Context, c *coreapi.Client, uid stri
 		g, ok := proxies[s.Name]
 		if !ok || g.Type != "Selector" || g.Now == s.Now || !slices.Contains(g.All, s.Now) {
 			continue
+		}
+		if !a.profiles.CurrentGeneration(rt.Generation) || a.core.Control() != c || a.stopping() {
+			return context.Canceled
 		}
 		if err := c.SelectProxy(ctx, s.Name, s.Now); err != nil {
 			return fmt.Errorf("restore selection %q: %w", s.Name, err)

@@ -10,6 +10,7 @@ package corehost
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -98,6 +99,9 @@ type host struct {
 	etDNS                   meshDNSClient
 	sequences               atomic.Pointer[sequenceManager]
 	stateMu                 sync.RWMutex // never held during parsing, downloads or network operations
+	gate                    string
+	gated                   bool // once negotiated, no ungated writes on this core
+	rejected                *coreapi.ApplyRejection
 	stage                   string
 	hash                    string
 	appliedAt               time.Time
@@ -167,6 +171,7 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 	life, shutdown := context.WithCancel(context.Background())
 	defer shutdown()
 	h := &host{
+		gate:     rand.Text(),
 		boot:     boot,
 		trust:    tunTrust{dir: leaseDir},
 		started:  time.Now(),
@@ -433,13 +438,19 @@ func (h *host) setStage(stage string) {
 func (h *host) health(w mhttp.ResponseWriter, r *mhttp.Request) {
 	id := r.URL.Query().Get("apply")
 	h.stateMu.RLock()
-	hash, at, stage := h.hash, h.appliedAt, h.stage
+	hash, at, stage, gate := h.hash, h.appliedAt, h.stage, h.gate
+	var rejected *coreapi.ApplyRejection
+	if id != "" && stage == "" && h.rejected != nil && h.rejected.ID == id {
+		rejected = h.rejected
+	}
 	var receipt *coreapi.ApplyResponse
 	if id != "" && h.receipt != nil && h.receipt.ID == id && stage == "" {
 		receipt = h.receipt
 	}
 	h.stateMu.RUnlock()
 	writeJSON(w, http.StatusOK, coreapi.Health{
+		ApplyGate:   gate,
+		Rejected:    rejected,
 		Receipt:     receipt,
 		Features:    coreapi.FeatureLevel,
 		Stage:       stage,
@@ -467,47 +478,65 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
 
+	if !h.claimApply(req) {
+		// A different transaction may have committed. This is NOT proof
+		// that the caller's previous configuration is still running.
+		writeJSON(w, http.StatusConflict, coreapi.ErrorBody{ClaimLostID: req.ID, Message: "configuration transaction superseded"})
+		return
+	}
 	ctx, cancel := h.operation(r.Context())
 	defer cancel()
 	defer h.setStage("")
 	h.blockedBind = nil
-	h.setStage("geo")
+	reject := func(status int, err error) {
+		h.recordRejection(req.ID, status, false)
+		writeJSON(w, status, coreapi.ErrorBody{Message: err.Error(), RejectedID: req.ID})
+	}
+	if err := ctx.Err(); err != nil {
+		reject(http.StatusRequestTimeout, err)
+		return
+	}
 	plan, err := h.geo.prepare(ctx, h.boot.Mode, req.Config)
 	if err != nil {
 		log.Errorln("[Core] apply: %v", err)
-		writeError(w, http.StatusFailedDependency, err)
+		reject(http.StatusFailedDependency, err)
 		return
 	}
 	h.setStage("parse")
 	cfg, err := executor.ParseWithBytes([]byte(req.Config))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		reject(http.StatusBadRequest, err)
 		return
 	}
+	// Abort owns the candidate until the executor crosses the commit
+	// point. No cancellation or error after that can close live resources.
+	candidate := cfg
+	defer func() {
+		if candidate != nil {
+			closeCandidate(candidate)
+		}
+	}()
 	next := new(sequenceManager)
 	if err := next.bind(cfg, req.Sequences); err != nil {
-		closeCandidate(cfg)
-		writeError(w, http.StatusUnprocessableEntity, err)
+		reject(http.StatusUnprocessableEntity, err)
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		closeCandidate(cfg)
-		writeError(w, http.StatusRequestTimeout, err)
+		reject(http.StatusRequestTimeout, err)
 		return
 	}
 	h.setStage("networks")
 	if err := validateEasyTier(req.EasyTier); err != nil {
-		closeCandidate(cfg)
-		writeError(w, http.StatusUnprocessableEntity, err)
+		reject(http.StatusUnprocessableEntity, err)
 		return
 	}
 	// Reserve the actual sockets before touching the live configuration.
 	// Include them in proxy preflight so a new DNS/controller port cannot
 	// silently displace the requested Mixed listener in the same apply.
 	c := dashboardConfig(cfg.Controller)
+	h.setStage("preflight")
 	control, err := h.prepareTCP(ctx, c)
 	if err != nil {
-		closeCandidate(cfg)
 		h.rejectBind(w, req.ID, &bindConflict{network: "tcp", address: c.Addr, err: fmt.Errorf("controller TCP: %w", err)})
 		return
 	}
@@ -518,20 +547,17 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}()
 	pending, err := h.dns.prepare(ctx, cfg.DNS)
 	if err != nil {
-		closeCandidate(cfg)
 		h.rejectBind(w, req.ID, err)
 		return
 	}
 	defer func() { pending.closeExcept(h.dns) }()
 	if err := preflightListeners(ctx, cfg, listener.GetPorts()); err != nil {
-		closeCandidate(cfg)
 		h.rejectBind(w, req.ID, err)
 		return
 	}
 	next.inherit(h.sequences.Load(), req.Config)
 	if err := ctx.Err(); err != nil {
-		closeCandidate(cfg)
-		writeError(w, http.StatusRequestTimeout, err)
+		reject(http.StatusRequestTimeout, err)
 		return
 	}
 	var warnings []string
@@ -543,6 +569,8 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 	}
 	var res coreapi.ApplyResponse
 	err = h.commitListeners(ctx, func() {
+		candidate = nil
+		h.beginCommit()
 		h.bindTailscale(cfg, req.Tailscale)
 		var peers *coreapi.EasyTierDNS
 		if req.EasyTier != nil {
@@ -554,6 +582,7 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		// sockets: ReCreateServer caches the address before either bind.
 		cfg.DNS.Listen = ""
 		executor.ApplyConfig(cfg, true)
+		h.setStage("verify")
 		if err := h.publishDNS(pending, resolver.DefaultService); err != nil {
 			warnings = append(warnings, err.Error())
 		}
@@ -572,10 +601,10 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		res = h.liveListeners().verify(h.life, cfg.General.MixedPort)
 	})
 	if err != nil {
-		closeCandidate(cfg)
-		writeError(w, http.StatusRequestTimeout, err)
+		reject(http.StatusRequestTimeout, err)
 		return
 	}
+	h.setStage("finalize")
 	if h.life.Err() != nil {
 		// ApplyConfig took ownership; shutdown is already underway. The
 		// early TUN workers have not yet been published for drain().
@@ -621,6 +650,7 @@ func (h *host) recordApply(raw string, res *coreapi.ApplyResponse) {
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
 	h.hash, h.appliedAt = res.ConfigHash, time.Now()
+	res.AppliedAt = h.appliedAt
 	if res.TunState != nil {
 		res.TunState.Revision = coreapi.RuleRevision{ConfigHash: h.hash, AppliedAt: h.appliedAt}
 	}

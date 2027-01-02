@@ -79,6 +79,8 @@ const (
 // Revision 15 adds socket-owned redirect tables, firewalld recovery and
 // per-link resolver ownership. Windows and macOS revision 14 require
 // exclusive Wintun and utun identity checks before configuring a device.
+// Revision 16 on Linux and 15 on Windows/macOS require the embedded core
+// with one-shot apply gates and queryable pre-commit rejections.
 const Revision = netlease.ServiceRevision
 
 // Status describes the service.

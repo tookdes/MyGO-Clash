@@ -19,6 +19,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
 	"github.com/mygo-clash/mygo-clash/internal/diag"
+	"github.com/mygo-clash/mygo-clash/internal/profiles"
 )
 
 // Only failures that belong to a specific generated profile may trigger
@@ -39,6 +40,10 @@ type applyRecovery struct {
 	client      *coreapi.Client
 	epoch       uint64
 	id          string
+	gate        string // gate claimed by the outstanding request
+	generation  uint64 // exact local profile generation, including A-B-A edits
+	activation  profiles.Activation
+	outcome     applyOutcome
 	fingerprint [32]byte
 	delay       time.Duration
 	busyPort    int    // compatibility fallback for pre-probe helpers
@@ -52,7 +57,7 @@ type applyRecovery struct {
 
 func fingerprint(req coreapi.ApplyRequest) [32]byte {
 	sum := sha256.Sum256([]byte(req.Config))
-	req.ID, req.Config = "", hex.EncodeToString(sum[:])
+	req.ID, req.Gate, req.Config = "", "", hex.EncodeToString(sum[:])
 	// Rebuilding the same EasyTier table allocates a fresh IPC revision.
 	// Compare intent (including the actual answers), not delivery order.
 	// Copy both pointers so the live request keeps its ordering fence.
@@ -87,8 +92,13 @@ func (a *App) retrySelections(c *coreapi.Client, uid string, applied time.Time) 
 			a.applyMu.Unlock()
 			return
 		}
+		rt := a.runtimeConfig()
+		if rt == nil || rt.ProfileUID != uid {
+			a.applyMu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(session, 4*time.Second)
-		err := a.restoreSelections(ctx, c, uid)
+		err := a.restoreSelections(ctx, c, rt)
 		cancel()
 		a.applyMu.Unlock()
 		if err == nil || errors.Is(err, context.Canceled) {
@@ -283,7 +293,9 @@ func (a *App) probePausedApply(p *applyRecovery) {
 	case p.id != "":
 		h, err := p.client.ApplyStatus(ctx, p.id)
 		state := a.core.State()
-		receipt = err == nil && h.PID > 0 && h.PID == state.PID && h.StartedAt.Equal(state.StartedAt) && h.Stage == "" && h.Receipt != nil && h.Receipt.ID == p.id
+		committed := h.Receipt != nil && h.Receipt.ID == p.id
+		rejected := p.gate != "" && h.ApplyGate != "" && h.ApplyGate != p.gate && h.Rejected != nil && h.Rejected.ID == p.id
+		receipt = err == nil && h.PID > 0 && h.PID == state.PID && h.StartedAt.Equal(state.StartedAt) && h.Stage == "" && (committed || rejected)
 	}
 	a.applyMu.Lock()
 	if !current() {
@@ -364,70 +376,177 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	})
 }
 
-// Query a committed operation rather than guessing from a green health
-// endpoint. Equal YAML alone is not sufficient proof of a completed reload.
-func (a *App) applyReceipt(ctx context.Context, p *applyRecovery, raw string) (*coreapi.ApplyResponse, error) {
+// An untagged HTTP error is not a rejection by a transactional core.
+// In particular a 400 from the transport cannot authorize subscription undo.
+type applyOutcome uint8
+
+const (
+	applyPrepared applyOutcome = iota
+	applyUncertain
+	applyRejected
+	applyCommitted
+)
+
+// Even an error may describe a committed configuration (for instance,
+// Mixed could be down). Never switch profiles back on such an error.
+type preserveIntentError struct{ cause error }
+
+func (e *preserveIntentError) Error() string { return e.cause.Error() }
+func (e *preserveIntentError) Unwrap() error { return e.cause }
+
+func (p *applyRecovery) reject(api *coreapi.APIError) error {
+	if api.Status == http.StatusConflict && api.BindRetryID == p.id {
+		p.bindID = p.id
+	}
+	p.outcome, p.id, p.gate = applyRejected, "", ""
+	return api
+}
+
+func (a *App) transactionStatus(ctx context.Context, c *coreapi.Client, id string) (coreapi.Health, error) {
 	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	h, err := p.client.ApplyStatus(probe, p.id)
+	h, err := c.ApplyStatus(probe, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			return h, ctx.Err()
+		}
+		return h, fmt.Errorf("read configuration status: %v", err)
+	}
+	s := a.core.State()
+	if a.core.Control() != c || h.PID != s.PID || h.PID <= 0 || !h.StartedAt.Equal(s.StartedAt) || s.GatedApply && h.ApplyGate == "" {
+		return h, errors.New("core identity or transaction support changed during configuration")
+	}
+	if h.Stage != "" {
+		return h, fmt.Errorf("core still applying configuration (%s)", h.Stage)
+	}
+	return h, nil
+}
+
+func validApplyResponse(res *coreapi.ApplyResponse, id, raw string) bool {
+	sum := sha256.Sum256([]byte(raw))
+	if res.ID != id || res.ConfigHash != hex.EncodeToString(sum[:]) || res.AppliedAt.IsZero() || res.TunEnabled == nil {
+		return false
+	}
+	if res.MixedError == "" {
+		if !res.MixedChecked || res.MixedPort <= 0 || res.MixedRepairPort != res.MixedPort {
+			return false
+		}
+	} else if res.MixedChecked || res.MixedPort != 0 {
+		return false
+	}
+	return res.TunState == nil || *res.TunEnabled && res.TunState.Revision.ConfigHash == res.ConfigHash && res.TunState.Revision.AppliedAt.Equal(res.AppliedAt)
+}
+
+// Consume only an exact, terminal acknowledgement. If the original gate
+// remains unclaimed, a new attempt must race for that SAME gate. Never
+// fetch a fresher gate between the negative observation and the retry.
+func (a *App) applyReceipt(ctx context.Context, p *applyRecovery, raw string) (*coreapi.ApplyResponse, error) {
+	h, err := a.transactionStatus(ctx, p.client, p.id)
 	if err != nil {
 		return nil, err
 	}
-	s := a.core.State()
-	if a.core.Control() != p.client || h.PID != s.PID || h.PID <= 0 || !h.StartedAt.Equal(s.StartedAt) {
-		return nil, errors.New("core identity changed during configuration")
-	}
-	if h.Stage != "" {
-		return nil, fmt.Errorf("core still applying configuration (%s)", h.Stage)
+	if p.gate != "" {
+		if h.ApplyGate == p.gate {
+			if h.Receipt != nil || h.Rejected != nil {
+				return nil, errors.New("receipt for unclaimed transaction")
+			}
+			return nil, nil
+		}
+		if r := h.Rejected; r != nil && r.ID == p.id && h.Receipt == nil && r.Status >= 400 && r.Status < 600 {
+			api := &coreapi.APIError{Status: r.Status, RejectedID: r.ID, Message: "core rejected configuration before commit: " + http.StatusText(r.Status)}
+			if r.BindRetry {
+				api.BindRetryID = r.ID
+			}
+			return nil, p.reject(api)
+		}
+		if h.Rejected != nil || h.Receipt == nil || !validApplyResponse(h.Receipt, p.id, raw) || !h.Receipt.AppliedAt.Equal(h.AppliedAt) {
+			return nil, errors.New("configuration acknowledgement missing or superseded")
+		}
 	}
 	if h.Receipt == nil || h.Receipt.ID != p.id {
-		return nil, nil // rejected before commit, or older service
+		return nil, nil
 	}
 	sum := sha256.Sum256([]byte(raw))
 	if h.ConfigHash != hex.EncodeToString(sum[:]) || h.Receipt.ConfigHash != h.ConfigHash || h.AppliedAt.IsZero() {
 		return nil, errors.New("inconsistent core apply receipt")
 	}
+	p.outcome = applyCommitted
 	return h.Receipt, nil
 }
 
 func (a *App) sendApply(ctx context.Context, req coreapi.ApplyRequest, p *applyRecovery) (coreapi.ApplyResponse, error) {
-	if p.id != "" && fingerprint(req) == p.fingerprint {
-		// A late commit may have arrived while the app was backing off.
+	var zero coreapi.ApplyResponse
+	gated := a.core.State().GatedApply
+	fp := fingerprint(req)
+	if p.id != "" && fp == p.fingerprint {
+		p.outcome = applyUncertain
 		res, err := a.applyReceipt(ctx, p, req.Config)
 		if err != nil {
-			return coreapi.ApplyResponse{}, err
+			return zero, err
 		}
 		if res != nil {
 			return *res, nil
 		}
+		req.Gate = p.gate
+		if gated {
+			// Another copy may still be in flight. Whichever copy wins,
+			// its terminal receipt must remain identifiable by this ID.
+			req.ID = p.id
+		}
 	}
 	if p.receiptOnly {
-		// No point in regenerating the current profile every fifteen
-		// minutes for a receipt that can no longer satisfy this intent.
 		p.id = ""
-		return coreapi.ApplyResponse{}, errors.New("late core receipt no longer matches the pending configuration")
+		return zero, errors.New("late core receipt no longer matches the pending configuration")
 	}
-	p.id = ""
-	req.ID = rand.Text()
+	if gated && req.Gate == "" {
+		h, err := a.transactionStatus(ctx, p.client, "")
+		if err != nil {
+			return zero, err
+		}
+		req.Gate = h.ApplyGate
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	retransmit := req.ID != ""
+	if !retransmit {
+		req.ID = rand.Text()
+	}
+	if gated && !a.profiles.CurrentGeneration(p.generation) {
+		return zero, context.Canceled
+	}
+	p.id, p.gate, p.fingerprint, p.outcome = req.ID, req.Gate, fp, applyUncertain
 	res, err := a.core.Apply(ctx, p.client, req)
 	if err == nil {
-		if res.ID != "" && res.ID != req.ID {
-			return coreapi.ApplyResponse{}, errors.New("unexpected core apply receipt")
+		if gated && validApplyResponse(&res, req.ID, req.Config) || !gated && (res.ID == "" || res.ID == req.ID) {
+			p.outcome = applyCommitted
+			return res, nil
 		}
-		return res, nil
+		err = errors.New("unexpected core apply receipt")
 	}
 	var api *coreapi.APIError
-	if errors.As(err, &api) && api.Status == http.StatusConflict && api.BindRetryID == req.ID {
-		p.bindID = req.ID
+	if errors.As(err, &api) && (gated && api.RejectedID == req.ID || !gated && api.Status < 500) {
+		return zero, p.reject(api)
 	}
-	if errors.As(err, &api) && api.Status < 500 || a.core.Control() != p.client {
-		return res, err
-	}
-	p.id, p.fingerprint = req.ID, fingerprint(req)
-	if ctx.Err() == nil {
-		if ack, _ := a.applyReceipt(ctx, p, req.Config); ack != nil {
+	if a.core.Control() == p.client && !a.stopping() {
+		// Disconnecting the caller is not an abort after the commit point.
+		ack, checkErr := a.applyReceipt(a.ctx, p, req.Config)
+		if ack != nil {
 			return *ack, nil
 		}
+		if p.outcome == applyRejected {
+			return zero, checkErr
+		}
 	}
-	return res, err
+	if gated && api != nil {
+		if !retransmit && api.Status == http.StatusConflict && api.ClaimLostID == req.ID {
+			// No copy of this new request crossed commit. The competing
+			// transaction's outcome is unknown: regenerate current intent
+			// on backoff instead of looking forever for a nonexistent ID.
+			p.id, p.gate = "", ""
+		}
+		// Do not unwrap an unverified 4xx into a permanent profile failure.
+		return zero, fmt.Errorf("configuration outcome not acknowledged (HTTP %d)", api.Status)
+	}
+	return zero, err
 }

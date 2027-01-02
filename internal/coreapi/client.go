@@ -20,6 +20,8 @@ type APIError struct {
 	Status      int
 	Message     string
 	BindRetryID string
+	ClaimLostID string // exact POST lost the gate; not proof about the live revision
+	RejectedID  string // submitted apply explicitly rejected before commit
 }
 
 func (e *APIError) Error() string {
@@ -149,7 +151,7 @@ func readError(resp *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var eb ErrorBody
 	if json.Unmarshal(data, &eb) == nil && eb.Message != "" {
-		return &APIError{Status: resp.StatusCode, Message: eb.Message, BindRetryID: eb.BindRetryID}
+		return &APIError{Status: resp.StatusCode, Message: eb.Message, BindRetryID: eb.BindRetryID, RejectedID: eb.RejectedID, ClaimLostID: eb.ClaimLostID}
 	}
 	return &APIError{Status: resp.StatusCode, Message: string(bytes.TrimSpace(data))}
 }

@@ -1,6 +1,6 @@
 # P1：桌面特权核心的网络资源归属
 
-第一批（`c0715d6`，Linux Revision 14）处理 P0 已复现的 `ip rule` 残留。本批将自动重定向、区域绑定、各平台 TUN 路由和 DNS 限制在明确的所有权边界内。当前要求 **Linux Revision 15、Windows 与 macOS Revision 14**，使用旧特权服务时需升级。通过 `go run ./tools/mihomopatch` 准备两个固定依赖。应用、测试与发布构建均校验相同的补丁后源码。
+第一批（`c0715d6`，Linux Revision 14）处理 P0 已复现的 `ip rule` 残留。本批将自动重定向、区域绑定、各平台 TUN 路由和 DNS 限制在明确的所有权边界内。网络资源保护要求 Linux Revision 15、Windows 与 macOS Revision 14；后续[配置事务](runtime-transaction-p1.md)将当前要求提高至 **Linux Revision 16、Windows 与 macOS Revision 15**，使用旧特权服务时需升级。通过 `go run ./tools/mihomopatch` 准备两个固定依赖。应用、测试与发布构建均校验相同的补丁后源码。
 
 ## 生命周期
 

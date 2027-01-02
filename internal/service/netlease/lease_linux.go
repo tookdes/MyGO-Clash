@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const ServiceRevision = 15
+const ServiceRevision = 16
 
 // Use the root-only /run service directory, not a configuration/provider
 // directory. Its lifetime matches the kernel policy database across service

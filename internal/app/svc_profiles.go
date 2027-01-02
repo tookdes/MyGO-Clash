@@ -312,25 +312,48 @@ func (s Profiles) Activate(ctx context.Context, uid string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	prev, hadPrev := s.a.profiles.Current()
-	if err := s.a.profiles.SetCurrentForApply(uid); err != nil {
+	s.a.primeApplyRoutes(ctx)
+	s.a.applyMu.Lock()
+	defer s.a.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.a.applyConfig(ctx); err != nil {
-		if cur, ok := s.a.profiles.Current(); hadPrev && prev.UID != uid && ok && cur.UID == uid {
-			if undo := s.a.profiles.SetCurrentForApply(prev.UID); undo != nil {
-				return errors.Join(err, undo)
-			}
-			if errors.Is(err, errApplyDeferred) {
-				return err
-			}
-			return errors.Join(err, s.a.applyConfig(from(s.a.ctx, sourceOf(ctx))))
-		}
+	previousError := s.a.snapshot().ConfigError
+	activation, err := s.a.profiles.BeginActivation(uid)
+	if err != nil {
 		return err
+	}
+	if err := s.a.applyLocked(ctx, applyPlan{explicit: manualApply(ctx), activation: activation}); err != nil {
+		var preserve *preserveIntentError
+		if errors.As(err, &preserve) {
+			return err
+		}
+		restored, undo := s.a.profiles.UndoActivation(activation)
+		live := s.a.snapshot()
+		cur, _ := s.a.profiles.Current()
+		// A gated preflight rejection preserves the exact live revision.
+		// In particular do not reset providers and open streams by replaying
+		// the old YAML just to clear the failed selection.
+		resume := restored && live.Ready && live.Core.GatedApply && live.ProfileUID == cur.UID
+		if resume && !errors.Is(err, errApplyDeferred) {
+			if p := s.a.applyRetry; p != nil && p.activation == activation {
+				s.a.retireApplyRetry(p)
+			}
+			s.a.updateState(func(st *AppState) { st.ConfigError = previousError })
+		}
+		if undo != nil {
+			return errors.Join(err, undo)
+		}
+		if !restored || resume || errors.Is(err, errApplyDeferred) {
+			return err
+		}
+		return errors.Join(err, s.a.applyLocked(s.a.ctx, applyPlan{explicit: manualApply(ctx)}))
 	}
 	if s.a.settings.Get().AutoCloseConnections {
 		if c := s.a.core.Client(); c != nil {
-			_ = c.CloseAllConnections(ctx)
+			closeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			_ = c.CloseAllConnections(closeCtx)
 		}
 	}
 	return nil

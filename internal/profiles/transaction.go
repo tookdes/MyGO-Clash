@@ -171,6 +171,9 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 		m.index = before
 		return err
 	}
+	if activeInputsChanged(before, next, writes) {
+		m.activeRevision++
+	}
 	// A concurrent publisher may recreate a removed UID. Retire its old
 	// files only while this commit still owns the directory lock.
 	live := make(map[string]*Version, len(next.Items))
@@ -215,6 +218,32 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 		m.resetPendingLocked()
 	}
 	return nil
+}
+
+// Include extension/global rewrites but not unrelated profile downloads,
+// selection persistence, quota counters or subscription confirmations.
+func activeInputsChanged(before, next diskIndex, writes []itemWrite) bool {
+	if before.Current != next.Current {
+		return true
+	}
+	current := func(d diskIndex) Profile {
+		for _, p := range d.Items {
+			if p.UID == d.Current {
+				return p
+			}
+		}
+		return Profile{}
+	}
+	a, b := current(before), current(next)
+	if a.Type != b.Type || a.URL != b.URL || a.Option != b.Option {
+		return true
+	}
+	for _, w := range writes {
+		if !w.prev && (w.uid == b.UID || globalItem(w.uid) || slices.ContainsFunc(ExtensionKinds, func(k string) bool { return b.Option.Extension(k) == w.uid })) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) removeFilesLocked(uid string) {

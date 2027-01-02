@@ -75,6 +75,7 @@ type Manager struct {
 	CandidateInputs func(uid string) Inputs
 
 	updating          map[string]*updateFlight // guarded by mu
+	activeRevision    uint64                   // local generation of inputs to Generate (not selector metadata)
 	extensionRevision uint64
 	pending           *pendingUpdate // identity of the held current subscription
 }
@@ -1228,21 +1229,46 @@ func (m *Manager) reorder(uids []string, local bool) error {
 
 // SetCurrent makes a profile current.
 func (m *Manager) SetCurrent(uid string) error {
-	return m.setCurrent(uid, true)
+	_, err := m.selectForApply(uid, true, nil)
+	return err
 }
 
 // SetCurrentForApply is for a caller that will apply synchronously. Still
 // refresh observers, but do not enqueue another asynchronous apply.
 func (m *Manager) SetCurrentForApply(uid string) error {
-	return m.setCurrent(uid, false)
+	_, err := m.BeginActivation(uid)
+	return err
 }
 
-func (m *Manager) setCurrent(uid string, schedule bool) error {
+// Activation is local to a single selection. An edit or A-B-A switch,
+// including one with byte-identical YAML, consumes its undo authority.
+type Activation struct {
+	uid, previous string
+	revision      uint64
+}
+
+func (m *Manager) BeginActivation(uid string) (Activation, error) {
+	return m.selectForApply(uid, false, nil)
+}
+
+func (m *Manager) UndoActivation(a Activation) (bool, error) {
+	if a.previous == "" || a.previous == a.uid {
+		return false, nil
+	}
+	restored, err := m.selectForApply(a.previous, false, &a)
+	return err == nil && restored.uid != "", err
+}
+
+func (m *Manager) selectForApply(uid string, schedule bool, expected *Activation) (Activation, error) {
 	m.mu.Lock()
+	if expected != nil && (expected.revision != m.activeRevision || expected.uid != m.index.Current) {
+		m.mu.Unlock()
+		return Activation{}, nil
+	}
 	i := m.find(uid)
 	if i < 0 || !m.index.Items[i].IsProfile() {
 		m.mu.Unlock()
-		return ErrNotFound
+		return Activation{}, ErrNotFound
 	}
 	prev := m.index.Current
 	m.index.Current = uid
@@ -1250,13 +1276,15 @@ func (m *Manager) setCurrent(uid string, schedule bool) error {
 	if err != nil {
 		m.index.Current = prev
 	} else if prev != uid {
+		m.activeRevision++
 		m.resetPendingLocked()
 	}
+	a := Activation{uid: uid, previous: prev, revision: m.activeRevision}
 	m.mu.Unlock()
 	if err == nil {
 		m.changed(uid, schedule)
 	}
-	return err
+	return a, err
 }
 
 // RecordSelection remembers the selection of a group in the current

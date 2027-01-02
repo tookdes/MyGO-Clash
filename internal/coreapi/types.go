@@ -81,6 +81,11 @@ type GeoFile struct {
 type Health struct {
 	Features int    `json:"features"`
 	Stage    string `json:"stage,omitempty"`
+	// ApplyGate is an opaque, process-local compare-and-swap token. A
+	// successful claim (including a later rejection) consumes it. A late
+	// request can never commit behind a newer claim of the same gate.
+	ApplyGate string          `json:"applyGate,omitempty"`
+	Rejected  *ApplyRejection `json:"rejected,omitempty"`
 	// Receipt is returned only for an explicitly requested, committed ID.
 	// ConfigHash alone cannot distinguish identical YAML, including reloads
 	// that change an embedded network or the set of priority groups.
@@ -108,8 +113,17 @@ type RuleChange struct {
 	Disabled map[int]bool `json:"disabled"`
 }
 
+// ApplyRejection contains no profile, parser output, socket address or
+// credentials. Only the caller asking for the exact ID can see it.
+type ApplyRejection struct {
+	ID        string `json:"id"`
+	Status    int    `json:"status"`
+	BindRetry bool   `json:"bindRetry,omitempty"`
+}
+
 // ApplyRequest replaces the running configuration.
 type ApplyRequest struct {
+	Gate      string           `json:"gate,omitempty"`
 	ID        string           `json:"id,omitempty"`
 	Config    string           `json:"config"` // YAML
 	Tailscale *TailscaleConfig `json:"tailscale,omitempty"`
@@ -129,6 +143,7 @@ type TunState struct {
 
 // ApplyResponse reports how applying went.
 type ApplyResponse struct {
+	AppliedAt    time.Time `json:"appliedAt,omitzero"`
 	ID           string    `json:"id,omitempty"`
 	TunState     *TunState `json:"tunState,omitempty"`
 	Mode         string    `json:"mode,omitempty"` // observed tunnel mode; absent on older cores
@@ -203,7 +218,9 @@ type MatchResult struct {
 
 // ErrorBody is the body of the core's error responses.
 type ErrorBody struct {
-	Message string `json:"message"`
+	ClaimLostID string `json:"claimLostId,omitempty"`
+	RejectedID  string `json:"rejectedId,omitempty"`
+	Message     string `json:"message"`
 	// Only the core can choose a probe target. Echo the rejected apply's
 	// ID to advertise a cheap port check without exposing its address.
 	BindRetryID string `json:"bindRetryId,omitempty"`

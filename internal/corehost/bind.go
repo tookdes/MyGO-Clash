@@ -26,13 +26,15 @@ func (b *bindConflict) Error() string { return b.err.Error() }
 func (b *bindConflict) Unwrap() error { return b.err }
 
 func (h *host) rejectBind(w mhttp.ResponseWriter, id string, err error) {
-	body := coreapi.ErrorBody{Message: err.Error()}
+	body := coreapi.ErrorBody{Message: err.Error(), RejectedID: id}
 	var b *bindConflict
 	if id != "" && errors.As(err, &b) {
 		h.blockedBind = &bindConflict{id: id, network: b.network, address: b.address, mark: b.mark}
 		body.BindRetryID = id
 	}
-	writeJSON(w, preflightStatus(err), body)
+	status := preflightStatus(err)
+	h.recordRejection(id, status, body.BindRetryID != "")
+	writeJSON(w, status, body)
 }
 
 func (h *host) retryBind(w mhttp.ResponseWriter, r *mhttp.Request) {

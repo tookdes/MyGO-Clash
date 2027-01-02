@@ -290,17 +290,34 @@ rules:
 	if err != nil {
 		t.Fatal(err)
 	}
+	beforeReject, err := first.client.Health(ctx)
+	if err != nil || beforeReject.ApplyGate == "" || beforeReject.AppliedAt.IsZero() || !a.core.State().GatedApply {
+		t.Fatal("transaction support not negotiated", err)
+	}
 	var api *coreapi.APIError
-	if err := (Profiles{a}).Activate(ctx, bad.UID); !errors.As(err, &api) || api.Status != 400 {
+	if err := (Profiles{a}).Activate(ctx, bad.UID); !errors.As(err, &api) || api.Status != 400 || api.RejectedID == "" {
 		t.Fatalf("expected runtime profile rejection, got %v", err)
 	}
 	if cur, _ := a.profiles.Current(); cur.UID != original.UID || a.snapshot().ProfileUID != original.UID {
 		t.Fatal("profile selection did not roll back")
 	}
+	refused, err := first.client.ApplyStatus(ctx, api.RejectedID)
+	if err != nil || refused.Rejected == nil || refused.Rejected.Status != 400 || refused.Receipt != nil || refused.ApplyGate == beforeReject.ApplyGate || !refused.AppliedAt.Equal(beforeReject.AppliedAt) || refused.ConfigHash != beforeReject.ConfigHash {
+		t.Fatal("rejection replayed or replaced the last live commit", err)
+	}
+	// Simulate a valid but delayed POST decoded after a newer transaction.
+	// Without the gate it would close Mixed and replace the routing policy.
+	lateID := rand.Text()
+	if _, err := first.client.Apply(ctx, coreapi.ApplyRequest{ID: lateID, Gate: beforeReject.ApplyGate, Config: "mixed-port: 0\nrules: ['MATCH,REJECT']\n"}); !errors.As(err, &api) || api.Status != 409 || api.RejectedID != "" || api.ClaimLostID != lateID {
+		t.Fatal("stale apply was not fenced before preparation", err)
+	}
+	if live, err := first.client.Health(ctx); err != nil || live.ApplyGate != refused.ApplyGate || !live.AppliedAt.Equal(beforeReject.AppliedAt) {
+		t.Fatal("stale request displaced the running revision", err)
+	}
 	if err := nodeB.Stream(stream, dst); err != nil {
 		t.Fatal("profile rejection interrupted established stream", err)
 	}
-	check("candidate rollback", firstPort, 1, nodeB)
+	check("candidate rollback and stale apply fence", firstPort, 1, nodeB)
 
 	// The candidate's TCP port is free but UDP is held. Neither the test OS
 	// proxy nor the real DNS responder may move until the full commit.
@@ -308,6 +325,9 @@ rules:
 	configure(nextPort, 2)
 	if err := a.applyConfig(ctx); !errors.As(err, &api) || api.Status != 409 || api.BindRetryID == "" {
 		t.Fatalf("expected bind conflict, got %v", err)
+	}
+	if h, err := first.client.ApplyStatus(ctx, api.BindRetryID); err != nil || h.Rejected == nil || !h.Rejected.BindRetry || h.Rejected.ID != api.BindRetryID || h.Rejected.Status != 409 || !h.AppliedAt.Equal(beforeReject.AppliedAt) {
+		t.Fatal("lost bind rejection or mutated the previous commit", err)
 	}
 	if free, err := first.client.BindAvailable(ctx, api.BindRetryID); err != nil || free {
 		t.Fatal("failed to identify occupied port", err)

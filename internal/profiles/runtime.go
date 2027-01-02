@@ -30,6 +30,7 @@ type Runtime struct {
 	ProfileUID  string
 	ProfileName string
 	ContentHash [32]byte `json:"-"` // same UID can receive new proxy groups on refresh
+	Generation  uint64   `json:"-"` // not persisted, not derived from content
 	pending     *pendingUpdate
 	// Bare has no selected profile or standalone mesh routing. Its mixed
 	// listener is useful for administration but is not a proxy exit.
@@ -170,13 +171,20 @@ func (m *Manager) validateCandidate(ctx context.Context, p Profile, cfg *yamlx.M
 	return revision, ctx.Err()
 }
 
+// CurrentGeneration fences a prepared runtime against intervening edits.
+func (m *Manager) CurrentGeneration(g uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return g == m.activeRevision
+}
+
 // Generate builds the runtime configuration of the current profile.
 func (m *Manager) Generate(ctx context.Context, in Inputs) (*Runtime, error) {
 	rt := &Runtime{Logs: map[string][]enhance.LogEntry{}}
 	content := []byte(emptyProfile)
 	m.mu.Lock()
 	cur, files, err := m.runtimeSnapshotLocked()
-	rt.pending = m.pending
+	rt.pending, rt.Generation = m.pending, m.activeRevision
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err

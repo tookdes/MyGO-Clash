@@ -184,7 +184,7 @@ func (l liveListeners) tunSnapshot(ctx context.Context, res coreapi.ApplyRespons
 // Both recovery endpoints hold applyMu and have checked the live revision.
 func (h *host) recordRepair(res *coreapi.ApplyResponse) {
 	old := h.receipt
-	res.ID, res.ConfigHash, res.Mode = old.ID, old.ConfigHash, old.Mode
+	res.ID, res.ConfigHash, res.Mode, res.AppliedAt = old.ID, old.ConfigHash, old.Mode, old.AppliedAt
 	res.Warnings = append([]string(nil), old.Warnings...)
 	if res.TunState != nil {
 		res.TunState.Revision = coreapi.RuleRevision{ConfigHash: h.hash, AppliedAt: h.appliedAt}

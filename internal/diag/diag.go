@@ -39,6 +39,9 @@ const (
 	ProxyFailed
 	LeasePartial
 	StatsProtected
+	ApplyUnknown
+	ApplyRefused
+	ApplyPartial
 )
 
 var labels = [...]string{
@@ -55,6 +58,8 @@ var labels = [...]string{
 	ProxyRepair: "SYSPROXY_RESTORED", ProxyContention: "SYSPROXY_CONTENTION",
 	ProxyFailed: "SYSPROXY_REPAIR_FAILED", LeasePartial: "NETLEASE_CLEANUP_PARTIAL",
 	StatsProtected: "SYNC_STATS_LOAD_PROTECTED",
+	ApplyUnknown:   "APPLY_OUTCOME_UNKNOWN", ApplyRefused: "APPLY_REJECTED",
+	ApplyPartial: "APPLY_COMMITTED_DEGRADED",
 }
 
 func (c Code) MarshalText() ([]byte, error) {

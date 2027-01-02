@@ -32,6 +32,7 @@ type State struct {
 	Privileged  bool      `json:"privileged"`
 	StartedAt   time.Time `json:"startedAt,omitzero"`
 	Features    int       `json:"features"`
+	GatedApply  bool      `json:"-"` // negotiated at startup, never silently downgraded
 	Session     uint64    `json:"-"` // local readiness epoch, including in-process switches
 	Restarts    int       `json:"restarts"`
 }
@@ -282,7 +283,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 	m.mu.Unlock()
 	m.setState(func(s *State) {
 		s.Status, s.Mode, s.Error, s.PID = StatusStarting, launcher.Mode(), "", 0
-		s.Privileged, s.Features, s.StartedAt = false, 0, time.Time{}
+		s.Privileged, s.Features, s.StartedAt, s.GatedApply = false, 0, time.Time{}, false
 	})
 	boot := m.Bootstrap(launcher.Mode())
 	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -320,7 +321,7 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 		if s.PID == 0 {
 			s.PID = health.PID
 		}
-		s.Features = health.Features
+		s.Features, s.GatedApply = health.Features, health.ApplyGate != ""
 		s.Version, s.CoreVersion = health.Version, health.CoreVersion
 		s.Privileged, s.StartedAt = health.Privileged, health.StartedAt
 	})
@@ -340,7 +341,10 @@ func (m *Manager) launch(ctx context.Context, gen int) error {
 		if req == nil {
 			applyErr = errors.New("no configuration available")
 		} else {
-			_, applyErr = client.Apply(actx, *req)
+			// A replay is a new transaction on a different process.
+			fresh := *req
+			fresh.Gate = health.ApplyGate
+			_, applyErr = client.Apply(actx, fresh)
 		}
 		m.Configured(client, applyErr)
 	}

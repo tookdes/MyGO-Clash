@@ -8,7 +8,7 @@ import (
 	tun "github.com/metacubex/sing-tun"
 )
 
-const ServiceRevision = 14
+const ServiceRevision = 15
 
 // The creation handle owns the Wintun device; the dynamic WFP session owns
 // its filters. No name-based startup sweep can reconstruct this evidence.
