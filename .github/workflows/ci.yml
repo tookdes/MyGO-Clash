@@ -44,6 +44,55 @@ jobs:
           fi
           echo "test=$test" >> "$GITHUB_OUTPUT"
 
+  linux-netns-e2e:
+    needs: preflight
+    if: needs.preflight.outputs.test == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile the isolated test binary without privileges
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir "$RUNNER_TEMP/netns"
+          go test -mod=readonly -tags=with_gvisor -c -o "$RUNNER_TEMP/netns/e2e" ./internal/e2e
+      - name: Exercise real service, TUN, owner exit and SIGKILL in private namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/net/tun
+          cd "$RUNNER_TEMP/netns"
+          # Scratch rootfs, isolated PID and network namespaces. No host
+          # mounts, secrets, system bus, published ports or Docker socket.
+          printf 'FROM scratch\nCOPY e2e /e2e\nENTRYPOINT ["/e2e"]\n' > Dockerfile
+          docker build --network none -t mygo-netns-ci .
+          failed=0
+          for stack in gvisor system; do
+            if ! docker run --rm --network none --cap-drop ALL --cap-add NET_ADMIN \
+              --device /dev/net/tun --security-opt no-new-privileges --pids-limit 256 \
+              --tmpfs /tmp:rw,nosuid,nodev --env HOME=/tmp \
+              --env MYGO_HOST_NETNS="$(readlink /proc/self/ns/net)" --env MYGO_NETNS_STACK="$stack" \
+              mygo-netns-ci -test.v -test.timeout=100s -test.run='^TestLinuxIsolatedTUN$' 2>&1 | tee "$stack.log" ||
+              ! grep -q '^--- PASS: TestLinuxIsolatedTUN ' "$stack.log"; then
+              echo "::error::${stack}: isolated TUN test failed or did not run"
+              failed=1
+            fi
+            if grep -q 'NETLEASE_PENDING:' "$stack.log"; then
+              echo "::warning::${stack}: policy rules survived SIGKILL; service NetLease cleanup is pending"
+              echo "- ${stack}: **SIGKILL left policy rules** (see job log)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
+
   native:
     needs: preflight
     if: needs.preflight.outputs.test == 'true'
