@@ -103,7 +103,7 @@ func errno(err error) string {
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return "ECONNREFUSED"
 	}
-	return ""
+	return platformErrno(err)
 }
 
 const Capacity = 64

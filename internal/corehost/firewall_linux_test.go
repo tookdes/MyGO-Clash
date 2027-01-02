@@ -33,5 +33,13 @@ func TestTrustQueueUsesLatestDeviceAndHonorsShutdown(t *testing.T) {
 		if len(calls) != 1 {
 			t.Fatal("trusted an interface after shutdown")
 		}
+		// No host D-Bus: release has a canceled context. A worker with
+		// an independent live context must not revive the released lease.
+		trust.release(ctx)
+		trust.schedule(t.Context(), current, set)
+		synctest.Wait()
+		if len(calls) != 1 {
+			t.Fatal("a live request revived a retired trust worker")
+		}
 	})
 }

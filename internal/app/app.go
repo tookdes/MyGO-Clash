@@ -117,6 +117,7 @@ type App struct {
 		explicit bool // coalescing must not downgrade a local edit
 	}
 	lastRoutes   appliedRoutes   // guarded by applyMu
+	lastVerified verifiedApply   // identity only; never authority without a fresh live receipt
 	applyRetry   *applyRecovery  // guarded by applyMu
 	applyPaused  *coreapi.Client // exhausted full-reload budget, guarded by applyMu
 	pausedProbe  *applyRecovery  // read-only evidence check; never a fresh retry sequence

@@ -167,5 +167,6 @@ jobs:
           CGO_ENABLED: '1'
         run: >-
           go test -mod=readonly -race -tags=with_gvisor -count=1 -timeout=8m
-          ./internal/app ./internal/coremgr ./internal/profiles ./internal/service
+          ./internal/app ./internal/coremgr ./internal/corehost ./internal/coreapi
+          ./internal/profiles ./internal/service ./internal/service/netlease ./internal/diag
           ./internal/sysproxy ./internal/cloudsync ./internal/usage ./internal/e2e

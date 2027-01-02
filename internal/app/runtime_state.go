@@ -55,10 +55,14 @@ type runtimePolicy struct {
 	checkTun   bool
 }
 
+func (a *App) deferApplyLocked(c *coreapi.Client) bool {
+	return a.applyRetry != nil || c != nil && a.applyPaused == c
+}
+
 func (a *App) runtimePolicyLocked(s AppState, c *coreapi.Client, wantTun bool) runtimePolicy {
 	pending := a.applyRetry != nil
 	paused := c != nil && a.applyPaused == c
-	p := runtimePolicy{deferApply: pending || paused, checkTun: s.Ready && s.Core.Privileged && wantTun && !pending && a.tunOwner == c && c != nil}
+	p := runtimePolicy{deferApply: a.deferApplyLocked(c), checkTun: s.Ready && s.Core.Privileged && wantTun && !pending && a.tunOwner == c && c != nil}
 	switch {
 	case a.ctx != nil && a.ctx.Err() != nil:
 		p.phase = "stopped"

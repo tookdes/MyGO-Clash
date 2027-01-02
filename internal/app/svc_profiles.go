@@ -318,12 +318,22 @@ func (s Profiles) Activate(ctx context.Context, uid string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	explicit := manualApply(ctx)
+	if !explicit {
+		// A deferred request must not even provisionally change the selection.
+		// Undo would advance the generation twice and revoke a pending update.
+		c := s.a.core.Control()
+		s.a.refreshApplyEpoch(c)
+		if s.a.deferApplyLocked(c) {
+			return errApplyDeferred
+		}
+	}
 	previousError := s.a.snapshot().ConfigError
 	activation, err := s.a.profiles.BeginActivation(uid)
 	if err != nil {
 		return err
 	}
-	if err := s.a.applyLocked(ctx, applyPlan{explicit: manualApply(ctx), activation: activation}); err != nil {
+	if err := s.a.applyLocked(ctx, applyPlan{explicit: explicit, activation: activation}); err != nil {
 		var preserve *preserveIntentError
 		if errors.As(err, &preserve) {
 			return err
@@ -347,7 +357,7 @@ func (s Profiles) Activate(ctx context.Context, uid string) error {
 		if !restored || resume || errors.Is(err, errApplyDeferred) {
 			return err
 		}
-		return errors.Join(err, s.a.applyLocked(s.a.ctx, applyPlan{explicit: manualApply(ctx)}))
+		return errors.Join(err, s.a.applyLocked(s.a.ctx, applyPlan{explicit: explicit}))
 	}
 	if s.a.settings.Get().AutoCloseConnections {
 		if c := s.a.core.Client(); c != nil {

@@ -13,10 +13,11 @@ import (
 // from the TUN interface. Only add an unassigned link to the runtime zone.
 // The persistent evidence and the service's crash recovery use the same API.
 type tunTrust struct {
-	dir   string
-	want  atomic.Pointer[netlease.Device]
-	mu    sync.Mutex
-	lease netlease.ZoneLease
+	dir    string
+	want   atomic.Pointer[netlease.Device]
+	mu     sync.Mutex
+	closed bool // shutdown fences queued workers, even those with a live request context
+	lease  netlease.ZoneLease
 }
 
 func (t *tunTrust) sync(ctx context.Context, name string) {
@@ -41,7 +42,7 @@ func (t *tunTrust) schedule(ctx context.Context, device netlease.Device, set fun
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		want := t.want.Swap(nil)
-		if ctx.Err() == nil {
+		if !t.closed && ctx.Err() == nil {
 			set(ctx, *want)
 		}
 	}()
@@ -50,6 +51,11 @@ func (t *tunTrust) schedule(ctx context.Context, device netlease.Device, set fun
 func (t *tunTrust) release(ctx context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return
+	}
+	t.closed = true
+	defer t.lease.Close()
 	if isPrivileged() {
 		t.set(ctx, netlease.Device{})
 	}

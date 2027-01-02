@@ -663,13 +663,16 @@ func (m *Manager) Restart(ctx context.Context) error {
 	return m.Start(ctx, l)
 }
 
+// ErrUnsupportedApply is a local capability check, not an ambiguous RPC failure.
+var ErrUnsupportedApply = errors.New("this core does not support priority order or EasyTier; update the service first")
+
 // Apply sends a configuration only to the instance it was prepared for.
 func (m *Manager) Apply(ctx context.Context, c *coreapi.Client, req coreapi.ApplyRequest) (coreapi.ApplyResponse, error) {
 	if c == nil || c != m.Control() {
 		return coreapi.ApplyResponse{}, ErrNotRunning
 	}
 	if (len(req.Sequences) > 0 || req.EasyTier != nil) && m.State().Features < coreapi.FeatureLevel {
-		return coreapi.ApplyResponse{}, errors.New("this core does not support priority order or EasyTier; update the service first")
+		return coreapi.ApplyResponse{}, ErrUnsupportedApply
 	}
 	res, err := c.Apply(ctx, req)
 	if err != nil {

@@ -34,6 +34,15 @@ func TestRejectStaleOrUnboundMixedRepair(t *testing.T) {
 	}
 }
 
+func TestDesktopApplyRequiresOwnedTun(t *testing.T) {
+	g := new(config.General)
+	g.Tun.Enable, g.Tun.FileDescriptor = true, 9
+	err := preflightListeners(t.Context(), &config.Config{General: g}, &listener.Ports{})
+	if !errors.Is(err, errExternalTunFD) || preflightStatus(err) != 422 {
+		t.Fatal("external descriptor accepted or classified as a bind conflict", err)
+	}
+}
+
 func TestPreflightMixedBindEvenOnLivePort(t *testing.T) {
 	g := new(config.General)
 	g.MixedPort = 7897

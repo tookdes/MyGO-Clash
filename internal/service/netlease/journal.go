@@ -78,7 +78,7 @@ func (l lease) save(j journal) error {
 
 func (l lease) load() (journal, error) {
 	var j journal
-	f, err := os.Open(l.path)
+	f, err := openJournal(l.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return j, nil
 	}
@@ -99,7 +99,9 @@ func (l lease) load() (journal, error) {
 	seen := make(map[slot]bool)
 	check := func(id identity) bool {
 		s := id.Slot
-		if s.Priority == 0 || s.Protocol < firstTag || s.Protocol > lastTag || seen[s] || id.Hash == [32]byte{} {
+		// The persisted family is a Linux AF_INET or AF_INET6, including
+		// when validating a journal in the cross-platform test suite.
+		if (s.Family != 2 && s.Family != 10) || s.Priority == 0 || s.Protocol < firstTag || s.Protocol > lastTag || seen[s] || id.Hash == [32]byte{} {
 			return false
 		}
 		seen[s] = true

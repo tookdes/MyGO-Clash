@@ -52,6 +52,7 @@ type applyRecovery struct {
 	conflicts   int    // full attempts rejected for bind conflicts
 	failures    int    // all failed full attempts, never lightweight checks
 	sawBusy     bool   // while paused, require a real busy -> free transition
+	bindResumed bool   // the single rejection credit has already funded a POST
 	receiptOnly bool   // a late acknowledgement must never authorize a new POST
 	timer       runtimeTimer
 }
@@ -105,7 +106,7 @@ func (a *App) retrySelections(c *coreapi.Client, uid string, applied time.Time) 
 func transientApplyError(err error) bool {
 	var api *coreapi.APIError
 	if !errors.As(err, &api) {
-		return !errors.Is(err, coremgr.ErrNotRunning)
+		return !errors.Is(err, coremgr.ErrNotRunning) && !errors.Is(err, coremgr.ErrUnsupportedApply)
 	}
 	switch api.Status {
 	case http.StatusRequestTimeout, http.StatusConflict, http.StatusFailedDependency, http.StatusTooManyRequests:
@@ -115,7 +116,10 @@ func transientApplyError(err error) bool {
 }
 
 func (a *App) prepareApplyRetry(p *applyRecovery, err error, port int) {
-	p.failures++
+	// A read-only late acknowledgement resolves an already counted attempt.
+	if !p.receiptOnly {
+		p.failures++
+	}
 	defer func() {
 		code := diag.ApplyRetry
 		if p.bindID != "" || p.busyPort != 0 {
@@ -133,10 +137,10 @@ func (a *App) prepareApplyRetry(p *applyRecovery, err error, port int) {
 			p.busyPort = port
 		}
 	}
-	// The last confirmed bind rejection is already an occupied sample.
-	// Credit it only on initially opening the circuit; another rejection
-	// on the recovery attempt must not create an endless free/retry loop.
-	if (p.conflicts == 5 && p.failures <= maxApplyFailures || p.failures == maxApplyFailures && p.conflicts < 5) && (p.bindID != "" || p.busyPort != 0) {
+	// The rejection may arrive *after* the circuit opened on a lost reply.
+	// Once the credit funds a retry, require a new observed busy -> free
+	// transition, even if the next rejection is also delivered late.
+	if !p.bindResumed && (p.conflicts >= 5 || p.failures >= maxApplyFailures) && (p.bindID != "" || p.busyPort != 0) {
 		p.sawBusy = true
 	}
 }
@@ -195,6 +199,18 @@ func (a *App) retryBindReady(ctx context.Context, p *applyRecovery) bool {
 // reloading the profile (or a new core) starts a fresh series.
 const maxApplyFailures = 8
 
+// Handing a pending timer to a replacement readiness session must neither
+// charge another backoff step nor postpone its original deadline.
+func remainingRuntimeWait(timer runtimeTimer, fallback time.Duration) time.Duration {
+	if j, ok := timer.(*runtimeJob); ok {
+		if wait := time.Until(j.due); wait > 0 {
+			return wait
+		}
+	}
+	// Already dispatched: do not turn a stale probe into a tight loop.
+	return fallback
+}
+
 // Called under applyMu. An expired timer must not indefinitely block
 // routesOnly or listener checks, nor clear a newer timer.
 func (a *App) retireApplyRetry(p *applyRecovery) {
@@ -221,7 +237,7 @@ func (a *App) refreshApplyEpoch(c *coreapi.Client) {
 				// A probe was handed off just before the epoch changed.
 				a.armPausedProbe(&next)
 			} else {
-				a.scheduleApplyRecovery(&next)
+				a.armApplyRetry(&next, remainingRuntimeWait(p.timer, p.delay))
 			}
 		}
 	}
@@ -233,7 +249,7 @@ func (a *App) refreshApplyEpoch(c *coreapi.Client) {
 		p.timer.Stop()
 		next := *p
 		next.epoch = epoch
-		a.armPausedProbe(&next)
+		a.armPausedAfter(&next, remainingRuntimeWait(p.timer, pausedProbeInterval))
 	}
 }
 
@@ -253,9 +269,13 @@ func (a *App) clearApplyPause() {
 const pausedProbeInterval = 15 * time.Minute
 
 func (a *App) armPausedProbe(p *applyRecovery) {
+	a.armPausedAfter(p, pausedProbeInterval)
+}
+
+func (a *App) armPausedAfter(p *applyRecovery, wait time.Duration) {
 	a.pausedProbe = p
 	p.owner = a.runtimeFence()
-	p.timer = a.afterRuntime(workApply, pausedProbeInterval, func(job *runtimeJob) { a.probePausedJob(p, job) })
+	p.timer = a.afterRuntime(workApply, wait, func(job *runtimeJob) { a.probePausedJob(p, job) })
 }
 
 // A green health endpoint is not evidence that a failed apply recovered.
@@ -316,6 +336,9 @@ func (a *App) probePausedJob(p *applyRecovery, job *runtimeJob) {
 		a.applyMu.Unlock()
 		return
 	}
+	if !receipt {
+		p.bindResumed = true
+	}
 	p.receiptOnly = receipt
 	a.pausedProbe, a.applyRetry = nil, p
 	a.applyMu.Unlock()
@@ -356,10 +379,14 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 		return
 	}
 	p.delay = recoveryDelay(p.delay, p.busyPort != 0 || p.bindID != "")
+	a.armApplyRetry(p, p.delay)
+}
+
+func (a *App) armApplyRetry(p *applyRecovery, wait time.Duration) {
 	a.applyRetry = p
 	owner := a.runtimeFence()
 	p.owner = owner
-	p.timer = a.afterRuntime(workApply, p.delay, func(job *runtimeJob) {
+	p.timer = a.afterRuntime(workApply, wait, func(job *runtimeJob) {
 		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Minute)
 		defer cancel()
 		if a.stopping() || !owner.current(a) || a.core.Control() != p.client || a.tunEpoch.Load() != p.epoch {
@@ -443,7 +470,11 @@ func (a *App) transactionStatus(ctx context.Context, c *coreapi.Client, id strin
 
 func validApplyResponse(res *coreapi.ApplyResponse, id, raw string) bool {
 	sum := sha256.Sum256([]byte(raw))
-	if res.ID != id || res.ConfigHash != hex.EncodeToString(sum[:]) || res.AppliedAt.IsZero() || res.TunEnabled == nil {
+	return validReceipt(res, id, hex.EncodeToString(sum[:]))
+}
+
+func validReceipt(res *coreapi.ApplyResponse, id, hash string) bool {
+	if res == nil || res.ID != id || res.ConfigHash != hash || res.AppliedAt.IsZero() || res.TunEnabled == nil {
 		return false
 	}
 	if res.MixedError == "" {
@@ -454,6 +485,43 @@ func validApplyResponse(res *coreapi.ApplyResponse, id, raw string) bool {
 		return false
 	}
 	return res.TunState == nil || *res.TunEnabled && res.TunState.Revision.ConfigHash == res.ConfigHash && res.TunState.Revision.AppliedAt.Equal(res.AppliedAt)
+}
+
+// Retain only the identity of the last published revision, never the YAML.
+// This is a lookup key, not proof that its listeners survived a lost RPC.
+type verifiedApply struct {
+	client   *coreapi.Client
+	id       string
+	revision coreapi.RuleRevision
+	port     int
+}
+
+// A late negative receipt proves the candidate did not commit. To restore
+// readiness, independently re-read the previous ID on this exact process.
+// Matching YAML alone cannot distinguish two successive live revisions.
+func (a *App) resumeRejectedLocked(c *coreapi.Client, retry *applyRecovery, rejection error) bool {
+	v := a.lastVerified
+	var api *coreapi.APIError
+	if retry == nil || retry.gate == "" || retry.id == "" || !errors.As(rejection, &api) || api.RejectedID != retry.id ||
+		v.client != c || v.id == "" || v.revision.ConfigHash == "" || v.port <= 0 || a.stopping() {
+		return false
+	}
+	h, err := a.transactionStatus(a.ctx, c, v.id)
+	r := h.Receipt
+	if err != nil || h.Rejected != nil || h.ApplyGate == "" || h.ConfigHash != v.revision.ConfigHash || !h.AppliedAt.Equal(v.revision.AppliedAt) ||
+		!validReceipt(r, v.id, h.ConfigHash) || !r.AppliedAt.Equal(h.AppliedAt) || r.MixedError != "" || r.MixedPort != v.port {
+		return false
+	}
+	tun := *r.TunEnabled && a.checkLiveTun(r.TunState) == nil
+	if a.stopping() || a.core.Control() != c {
+		return false
+	}
+	a.setMixedCommit(*r, v.port)
+	a.tunOwner, a.tunState = c, r.TunState
+	a.mu.Lock()
+	a.state.Tun, a.state.MixedPort = tun, v.port
+	a.mu.Unlock()
+	return true
 }
 
 // Consume only an exact, terminal acknowledgement. If the original gate
@@ -546,6 +614,10 @@ func (a *App) sendApplyFor(ctx context.Context, req coreapi.ApplyRequest, p *app
 			return res, nil
 		}
 		err = errors.New("unexpected core apply receipt")
+	}
+	if !retransmit && errors.Is(err, coremgr.ErrUnsupportedApply) {
+		p.outcome, p.id, p.gate = applyPrepared, "", ""
+		return zero, err
 	}
 	var api *coreapi.APIError
 	if errors.As(err, &api) && (gated && api.RejectedID == req.ID || !gated && api.Status < 500) {

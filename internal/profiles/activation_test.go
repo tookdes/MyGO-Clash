@@ -3,7 +3,7 @@ package profiles
 import "testing"
 
 func TestConditionalActivationUndo(t *testing.T) {
-	for _, scenario := range []string{"switch ABA", "body ABA", "extension", "unrelated", "selection"} {
+	for _, scenario := range []string{"switch ABA", "body ABA", "extension", "unrelated", "selection", "download options"} {
 		t.Run(scenario, func(t *testing.T) {
 			m := newManager(t)
 			makeProfile := func(name string) string {
@@ -33,10 +33,13 @@ func TestConditionalActivationUndo(t *testing.T) {
 				must(m.SetContent(GlobalRules, []byte("rules: []")))
 			case "unrelated":
 				makeProfile("other")
+			case "download options":
+				_, err := m.Patch(b, Patch{Option: &Option{UserAgent: "updated", WithProxy: true, UpdateInterval: 42}})
+				must(err)
 			case "selection":
 				m.RecordSelection("Proxy", "HK")
 			}
-			want := scenario == "selection" || scenario == "unrelated"
+			want := scenario == "selection" || scenario == "unrelated" || scenario == "download options"
 			if m.CurrentGeneration(change.revision) != want {
 				t.Fatal("wrong prepared generation")
 			}

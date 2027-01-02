@@ -70,16 +70,30 @@ func SnapshotDevice(name string) (Device, error) {
 	return d, nil
 }
 
+// Close is for a retiring owner (process shutdown or one-shot sweep).
+// A TUN-off request alone is not retirement if the journal is unresolved.
+func (z *ZoneLease) Close() {
+	if z.lock != nil {
+		_ = z.lock.Close()
+		z.lock = nil
+	}
+	z.journal = zoneJournal{}
+}
+
+func zoneJournalPath(dir string) string {
+	if dir == "" {
+		dir = standaloneDir
+	}
+	return filepath.Join(dir, "firewalld.json")
+}
+
 func (z *ZoneLease) Sync(parent context.Context, dir string, want Device) error {
 	if parent.Err() != nil {
 		return parent.Err()
 	}
 	if z.lock == nil {
 		if want == (Device{}) {
-			if dir == "" {
-				return nil
-			}
-			if _, err := os.Lstat(filepath.Join(dir, "firewalld.json")); errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(zoneJournalPath(dir)); errors.Is(err, os.ErrNotExist) {
 				return nil
 			} else if err != nil {
 				return err
@@ -92,12 +106,7 @@ func (z *ZoneLease) Sync(parent context.Context, dir string, want Device) error 
 		z.lock = lock
 		z.journal = zoneJournal{path: l.path, scope: l.scope, index: linkIndex}
 	}
-	defer func() {
-		if _, err := os.Lstat(z.journal.path); want == (Device{}) || errors.Is(err, os.ErrNotExist) {
-			z.lock.Close()
-			z.lock = nil
-		}
-	}()
+	defer z.releaseIfRetired()
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	service, err := connectService(ctx, firewallName, firewallPath)
@@ -113,8 +122,15 @@ func (z *ZoneLease) Sync(parent context.Context, dir string, want Device) error 
 	return z.journal.reconcile(ctx, &firewall{service}, want)
 }
 
+func (z *ZoneLease) releaseIfRetired() {
+	if _, err := os.Lstat(z.journal.path); errors.Is(err, os.ErrNotExist) {
+		z.Close()
+	}
+}
+
 func recoverZone(dir string) error {
 	var z ZoneLease
+	defer z.Close()
 	return z.Sync(context.Background(), dir, Device{})
 }
 

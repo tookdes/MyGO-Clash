@@ -65,6 +65,7 @@ func (a *App) repairMixed(session context.Context, c *coreapi.Client, id string)
 func (a *App) repairMixedFor(session context.Context, c *coreapi.Client, id string, fence runtimeFence) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+	a.refreshMixedRetry()
 	if !fence.current(a) || session.Err() != nil || a.core.Client() != c || a.mixedID != id || id == "" || a.mixedRetry != nil || a.stopping() {
 		return
 	}
@@ -115,7 +116,24 @@ func (a *App) setMixedCommit(res coreapi.ApplyResponse, want int) {
 	}
 }
 
+// A session change can preserve the listener, but a new process or
+// intent cannot inherit a stale outage. Called only under applyMu.
+func (a *App) refreshMixedRetry() {
+	p := a.mixedRetry
+	if p == nil {
+		return
+	}
+	owner := a.runtimeFence()
+	if p.client != owner.client || p.owner.intent != owner.intent || p.id != a.mixedID || p.port != a.mixedPort || a.stopping() {
+		p.timer.Stop()
+		a.mixedRetry = nil
+	} else if p.owner != owner {
+		a.armMixedRepair(p, remainingRuntimeWait(p.timer, p.delay))
+	}
+}
+
 func (a *App) markMixedOffline(c *coreapi.Client, cause error) {
+	a.refreshMixedRetry()
 	if a.stopping() || a.core.Control() != c || a.mixedRetry != nil {
 		return
 	}
@@ -134,12 +152,12 @@ func (a *App) markMixedOffline(c *coreapi.Client, cause error) {
 
 func (a *App) scheduleMixedRepair(p *mixedOutage) {
 	p.delay = min(2*time.Minute, max(3*time.Second, 2*p.delay))
-	a.armMixedRepair(p)
+	a.armMixedRepair(p, p.delay)
 }
 
-func (a *App) armMixedRepair(p *mixedOutage) {
+func (a *App) armMixedRepair(p *mixedOutage, wait time.Duration) {
 	p.owner = a.runtimeFence()
-	p.timer = a.afterRuntime(workMixed, p.delay, func(job *runtimeJob) { a.resumeMixedJob(p, job) })
+	p.timer = a.afterRuntime(workMixed, wait, func(job *runtimeJob) { a.resumeMixedJob(p, job) })
 }
 
 func (a *App) mixedReceipt(ctx context.Context, c *coreapi.Client, id string) (*coreapi.ApplyResponse, bool) {
@@ -156,12 +174,13 @@ func (a *App) resumeMixed(p *mixedOutage) { a.resumeMixedJob(p, nil) }
 func (a *App) resumeMixedJob(p *mixedOutage, job *runtimeJob) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
-	if job != nil && !job.current() {
+	if a.mixedRetry != p || job != nil && !job.current() {
 		return
 	}
 	// A refused TUN switch advances tunEpoch without replacing Mixed.
-	// Only a new core or committed listener may retire this retry.
-	if a.mixedRetry != p || !p.owner.current(a) || a.stopping() || a.core.Control() != p.client || a.mixedID != p.id || a.mixedPort != p.port {
+	// Retire an obsolete owner even if the change happened during IPC.
+	defer a.refreshMixedRetry()
+	if !p.owner.current(a) || a.stopping() || a.core.Control() != p.client || a.mixedID != p.id || a.mixedPort != p.port {
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 7*time.Second)

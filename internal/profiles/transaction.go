@@ -198,8 +198,7 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 	if u := m.pending; u != nil {
 		i := m.find(u.profile.UID)
 		// Name and description do not affect the bytes applied by the core.
-		if i < 0 || next.Current != u.profile.UID || next.Items[i].Type != u.profile.Type ||
-			next.Items[i].URL != u.profile.URL || next.Items[i].Option != u.profile.Option {
+		if i < 0 || next.Current != u.profile.UID || !sameRuntimeSource(next.Items[i], u.profile) {
 			m.pending = nil
 		}
 	}
@@ -220,6 +219,14 @@ func (m *Manager) commitLocked(next diskIndex, writes ...itemWrite) (err error) 
 	return nil
 }
 
+// Keep rollback tokens and generation fences in agreement. Download-only
+// preferences can invalidate a fetch in flight, not the bytes already read.
+func sameRuntimeSource(a, b Profile) bool {
+	return a.Type == b.Type && a.URL == b.URL && !slices.ContainsFunc(ExtensionKinds, func(k string) bool {
+		return a.Option.Extension(k) != b.Option.Extension(k)
+	})
+}
+
 // Include extension/global rewrites but not unrelated profile downloads,
 // selection persistence, quota counters or subscription confirmations.
 func activeInputsChanged(before, next diskIndex, writes []itemWrite) bool {
@@ -235,7 +242,7 @@ func activeInputsChanged(before, next diskIndex, writes []itemWrite) bool {
 		return Profile{}
 	}
 	a, b := current(before), current(next)
-	if a.Type != b.Type || a.URL != b.URL || a.Option != b.Option {
+	if !sameRuntimeSource(a, b) {
 		return true
 	}
 	for _, w := range writes {

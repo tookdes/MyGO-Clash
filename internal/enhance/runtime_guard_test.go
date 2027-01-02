@@ -10,6 +10,32 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/yamlx"
 )
 
+func TestProfileAndExtensionCannotSupplyTunDescriptor(t *testing.T) {
+	cfg, err := yamlx.Parse([]byte("tun: {enable: true, file-descriptor: 8}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Base{Mode: "rule", LogLevel: "warning", Tun: Tun{Enable: true, Stack: "gvisor"}}
+	ApplyBase(cfg, b)
+	if cfg.Map("tun").Has("file-descriptor") {
+		t.Fatal("profile descriptor retained")
+	}
+	owned := b.Capture(cfg, nil)
+	cfg.Map("tun").Set("file-descriptor", int64(9))
+	if len(owned.Changed(cfg)) == 0 {
+		t.Fatal("extension descriptor not detected")
+	}
+	owned.Enforce(cfg)
+	data, err := yamlx.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := mihomo.UnmarshalRawConfig(data)
+	if err != nil || !raw.Tun.Enable || raw.Tun.FileDescriptor != 0 {
+		t.Fatal("unexpected TUN settings", err)
+	}
+}
+
 func TestGuardTunIPTablesWithMihomo(t *testing.T) {
 	cfg, err := yamlx.Parse([]byte("tun: {enable: true}\niptables: {enable: true, inbound-interface: eth0}\n"))
 	if err != nil {

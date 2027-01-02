@@ -18,6 +18,8 @@ import (
 
 const ServiceRevision = 16
 
+const standaloneDir = "/run/mygo-clash-standalone"
+
 // Use the root-only /run service directory, not a configuration/provider
 // directory. Its lifetime matches the kernel policy database across service
 // restarts. A flock on the directory itself survives socket replacement and
@@ -30,7 +32,7 @@ func acquireResource(dir string, zone bool) (*os.File, lease, error) {
 	// A manually elevated sidecar has no service home. Do not use the
 	// caller's profile directory or fall back to sing-tun's range sweep.
 	if dir == "" {
-		dir = "/run/mygo-clash-standalone"
+		dir = standaloneDir
 		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return nil, lease{}, err
 		}
@@ -52,12 +54,15 @@ func acquireResource(dir string, zone bool) (*os.File, lease, error) {
 	if zone {
 		// Trust can outlive a particular rule generation, or be required
 		// with auto-route disabled. Never borrow the rule listener's lock.
-		lock, err := unix.Openat(fd, "firewalld.lock", unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		lock, err := unix.Openat(fd, "firewalld.lock", unix.O_CREAT|unix.O_RDWR|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 		if err != nil {
 			return fail(err)
 		}
 		f.Close()
 		fd, f, name = lock, os.NewFile(uintptr(lock), filepath.Join(dir, "firewalld.lock")), "firewalld.json"
+		if err := privateRegular(fd); err != nil {
+			return fail(err)
+		}
 	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fail(fmt.Errorf("netlease: active owner or lock failure: %w", err))

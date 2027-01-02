@@ -598,6 +598,7 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	}
 	c := a.core.Control()
 	a.refreshApplyEpoch(c)
+	a.refreshMixedRetry()
 	if ctx.Err() != nil {
 		a.retireApplyRetry(retry)
 		return ctx.Err()
@@ -638,7 +639,13 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 		pending.id, pending.fingerprint, pending.delay = retry.id, retry.fingerprint, retry.delay
 		pending.gate, pending.generation, pending.activation = retry.gate, retry.generation, retry.activation
 		pending.conflicts, pending.failures = retry.conflicts, retry.failures
-		pending.receiptOnly = retry.receiptOnly
+		pending.receiptOnly, pending.bindResumed = retry.receiptOnly, retry.bindResumed
+	}
+	// The commit itself advances IntentGen. Only a newer saved route or
+	// profile invalidates its local finalization, not our own increment.
+	superseded := func() bool {
+		return !a.profiles.CurrentGeneration(pending.generation) || plan.listener != nil &&
+			(plan.listener.epoch != a.tunEpoch.Load() || plan.listener.revision != a.routeRevisions().Tun)
 	}
 	var failed *profiles.Runtime
 	switching, sent, handled := false, false, false
@@ -647,9 +654,25 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 			result = &preserveIntentError{cause: result}
 		}
 		if result != nil && failed != nil && failed.ProfileUID != "" {
-			result = &profileApplyError{err: result, ctx: failed.RollbackContext(ctx), uid: failed.ProfileUID, hash: failed.ContentHash}
+			// A verified parser rejection can outlive the caller's IPC deadline.
+			// Keep the exact pending-update token and the app shutdown boundary.
+			rollbackCtx := ctx
+			if pending.outcome == applyRejected && a.ctx != nil {
+				rollbackCtx = a.ctx
+			}
+			result = &profileApplyError{err: result, ctx: failed.RollbackContext(rollbackCtx), uid: failed.ProfileUID, hash: failed.ContentHash}
 		}
 		if handled || result == nil || c == nil || a.core.Control() != c {
+			return
+		}
+		if pending.outcome == applyCommitted && superseded() && !a.stopping() {
+			// A newer local intent won while this core actually succeeded.
+			// Hide the unfinalized listeners without publishing StatusError,
+			// burning a failure or reusing this transaction on the next edit.
+			a.setMixedCommit(coreapi.ApplyResponse{}, 0)
+			a.tunOwner, a.tunState = nil, nil
+			a.core.BeginSwitch(c)
+			a.scheduleApply()
 			return
 		}
 		if pending.outcome == applyUncertain {
@@ -659,13 +682,15 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 		}
 		// A parse failure on reload leaves the previous configuration alive.
 		// A failed listener check after a commit does not.
-		if first || pending.outcome == applyCommitted || pending.outcome == applyUncertain {
+		resumed := first && pending.outcome == applyRejected && a.resumeRejectedLocked(c, retry, result)
+		if first && !resumed || pending.outcome == applyCommitted || pending.outcome == applyUncertain {
 			a.core.Configured(c, result)
-		} else if switching {
-			// Nothing was sent, or the exact transaction was rejected.
-			a.mu.Lock()
-			a.state.Tun = previous.Tun
-			a.mu.Unlock()
+		} else if switching || resumed {
+			if !resumed {
+				a.mu.Lock()
+				a.state.Tun = previous.Tun
+				a.mu.Unlock()
+			}
 			if a.core.Configured(c, nil) {
 				a.watchReadySession(c)
 				a.applyWebRTC(st)
@@ -679,7 +704,9 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 			if restored, err := a.profiles.UndoActivation(pending.activation); err != nil {
 				result = errors.Join(result, err)
 			} else if restored {
-				a.scheduleApply()
+				if cur, _ := a.profiles.Current(); !resumed || !a.snapshot().Ready || cur.UID != previous.ProfileUID {
+					a.scheduleApply()
+				}
 				return
 			}
 		}
@@ -785,7 +812,10 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	// Even a same-session reload of identical YAML replaces listener
 	// ownership. A lost acknowledgement revokes old repair authority too;
 	// read-only checks of that outstanding request do not keep advancing it.
-	if pending.outcome == applyCommitted || pending.outcome == applyUncertain && (retry == nil || pending.id != retry.id || pending.gate != retry.gate) {
+	if pending.outcome == applyCommitted {
+		a.lastVerified = verifiedApply{}
+	}
+	if (pending.outcome == applyCommitted || pending.outcome == applyUncertain) && (retry == nil || pending.id != retry.id || pending.gate != retry.gate) {
 		a.reconcile.intent.Add(1)
 		a.setMixedCommit(coreapi.ApplyResponse{}, 0)
 		a.tunOwner, a.tunState = nil, nil
@@ -801,7 +831,7 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	// bounded verification on the app lifetime, never on a dead RPC.
 	ctx, finish := context.WithTimeout(a.ctx, 10*time.Second)
 	defer finish()
-	if a.core.Control() != c || a.stopping() || !a.profiles.CurrentGeneration(rt.Generation) {
+	if a.core.Control() != c || a.stopping() || superseded() {
 		return context.Canceled
 	}
 	pending.id = ""
@@ -839,13 +869,16 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !a.profiles.CurrentGeneration(rt.Generation) || a.core.Control() != c || a.stopping() {
+	if superseded() || a.core.Control() != c || a.stopping() {
 		return context.Canceled
 	}
 	if err := a.profiles.ConfirmApplied(rt); err != nil {
 		// Listener-local failures do not invalidate accepted profile bytes.
 		// A disk failure must, however, keep sync publication blocked.
 		a.notify(Notice{Level: "warning", Message: tr(a, "applyFailed"), Detail: err.Error(), Page: "profiles"})
+	}
+	if superseded() {
+		return context.Canceled
 	}
 	now := time.Now()
 	a.mu.Lock()
@@ -866,6 +899,8 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 		s.Mode = st.Clash.Mode // older cores acknowledged the full configuration only
 	}
 	a.mu.Unlock()
+	a.lastVerified = verifiedApply{client: c, id: res.ID, port: st.Clash.MixedPort,
+		revision: coreapi.RuleRevision{ConfigHash: res.ConfigHash, AppliedAt: res.AppliedAt}}
 	if mixedErr != nil || listenerErr != nil {
 		a.note(diag.ApplyPartial, errors.Join(mixedErr, listenerErr), res.MixedPort, 0)
 	}
@@ -973,11 +1008,10 @@ func (a *App) applyReadyProxy(st config.Settings) {
 
 func (a *App) watchReadySession(c *coreapi.Client) {
 	if session, owner := a.core.Checks(); session != nil && owner == c {
-		// A rejected switch starts new checks without replacing the live
-		// Mixed listener. Transfer its budget, not its obsolete callback.
-		if p := a.mixedRetry; p != nil && p.client == c && p.id == a.mixedID && !p.owner.current(a) {
-			a.armMixedRepair(p)
-		}
+		// A rejected switch or local repair can start new checks without
+		// replacing the live revision. Transfer budgets, not callbacks.
+		a.refreshApplyEpoch(c)
+		a.refreshMixedRetry()
 		go a.et.watch(session, owner)
 		a.watchTun(session, owner)
 		a.watchMixed(session, owner)

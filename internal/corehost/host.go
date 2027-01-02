@@ -137,6 +137,10 @@ func Run(r io.Reader) error {
 	return Serve(boot, br)
 }
 
+// The embedded executor and sing-tun hooks are process globals. Reusing
+// this process for a second host could redirect a live listener's lease.
+var coreStarted atomic.Bool
+
 // Serve runs the core with a bootstrap. When boot.ExitWithStdin is set it
 // stops once stdin reaches EOF.
 func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
@@ -151,6 +155,9 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 	var leaseDir string
 	if boot.Mode == "service" {
 		leaseDir = filepath.Dir(boot.Socket)
+	}
+	if !coreStarted.CompareAndSwap(false, true) {
+		return errors.New("a core host has already been started in this process")
 	}
 	netlease.Bind(leaseDir)
 	if err := os.MkdirAll(boot.Home, 0o700); err != nil {

@@ -69,6 +69,10 @@ func TestProfileRetryIntent(t *testing.T) {
 					src = "wifi"
 				}
 				ctx = from(ctx, src)
+				before, genErr := a.profiles.Generate(ctx, a.inputs(a.settings.Get()))
+				if genErr != nil {
+					t.Fatal(genErr)
+				}
 				if op == "agent reapply" {
 					err = (Core{a}).Reapply(ctx)
 				} else {
@@ -77,8 +81,8 @@ func TestProfileRetryIntent(t *testing.T) {
 				if !errors.Is(err, errApplyDeferred) {
 					t.Fatal("reported uncommitted operation as success", err)
 				}
-				if cur, _ := a.profiles.Current(); cur.UID != prev.UID {
-					t.Fatal("deferred activation changed current")
+				if cur, _ := a.profiles.Current(); cur.UID != prev.UID || !a.profiles.CurrentGeneration(before.Generation) {
+					t.Fatal("deferred activation changed current or consumed receipt generation")
 				}
 				err = nil
 			}

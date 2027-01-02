@@ -212,13 +212,14 @@ func (h *host) recordRepair(res *coreapi.ApplyResponse) {
 	h.stateMu.Unlock()
 }
 
+var errExternalTunFD = errors.New("desktop TUN requires an independently created interface")
 var errMixedBind = errors.New("mixed bind address does not support the required 127.0.0.1 listener")
 
 func preflightStatus(err error) int {
 	if errors.Is(err, errDNSProbe) {
 		return http.StatusServiceUnavailable
 	}
-	if errors.Is(err, errMixedBind) || errors.Is(err, errDNSBind) {
+	if errors.Is(err, errMixedBind) || errors.Is(err, errDNSBind) || errors.Is(err, errExternalTunFD) {
 		return http.StatusUnprocessableEntity
 	}
 	return http.StatusConflict
@@ -228,6 +229,11 @@ func preflightStatus(err error) int {
 // listener. This is not a reservation: always inspect the result as well.
 func preflightListeners(ctx context.Context, cfg *config.Config, live *listener.Ports) error {
 	g := cfg.General
+	// ApplyBase strips external descriptors from profiles and extensions.
+	// Enforce that boundary on parsed private IPC requests as well.
+	if g.Tun.FileDescriptor != 0 {
+		return errExternalTunFD
+	}
 	host := "127.0.0.1"
 	if g.AllowLan {
 		host = strings.TrimSpace(g.BindAddress)

@@ -63,7 +63,7 @@ type zoneJournal struct {
 
 func (j zoneJournal) load() (zoneRecord, error) {
 	var r zoneRecord
-	f, err := os.Open(j.path)
+	f, err := openJournal(j.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return r, nil
 	}

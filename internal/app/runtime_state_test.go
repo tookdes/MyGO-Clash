@@ -120,6 +120,13 @@ func TestRuntimeFenceApplyBudgetAcrossSessions(t *testing.T) {
 	if !a.core.BeginSwitch(old.client) || !a.core.Configured(old.client, nil) {
 		t.Fatal("session transition failed")
 	}
+	a.applyMu.Lock()
+	a.watchReadySession(old.client)
+	transferred := a.applyRetry
+	a.applyMu.Unlock()
+	if transferred == nil || transferred == p || !transferred.owner.current(a) || transferred.delay != p.delay {
+		t.Fatal("new session did not inherit the pending deadline without backoff")
+	}
 	if err := a.runApply(t.Context(), nil, false, nil, 0, p); err != nil {
 		t.Fatal(err)
 	}

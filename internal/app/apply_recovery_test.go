@@ -137,12 +137,16 @@ func TestLostApplyReceipt(t *testing.T) {
 				a.applyMu.Unlock()
 			}
 			if tc == "pending" {
+				intent := a.runtimeFence().intent
 				busy.Store(false)
 				if p == nil {
 					t.Fatal("no reconciliation scheduled")
 				}
 				if err := a.runApply(t.Context(), nil, false, nil, 0, p); err != nil || !a.snapshot().Ready {
 					t.Fatal("lost late commit", err)
+				}
+				if intent == 0 || a.runtimeFence().intent != intent {
+					t.Fatal("read-only confirmation advanced the same request twice")
 				}
 			}
 			if requests.Load() != 1 || l.starts.Load() != 1 {

@@ -203,10 +203,11 @@ func TestActivationTransaction(t *testing.T) {
 					}
 				case "late rejection":
 					a.reapply.Lock()
-					queued := a.reapply.timer != nil && a.reapply.timer.Stop()
+					queued := a.reapply.timer != nil
 					a.reapply.Unlock()
-					if err == nil || cur.UID != prev.UID || !queued {
-						t.Fatal("late rejection did not conditionally undo selection", err)
+					live := a.snapshot()
+					if err == nil || cur.UID != prev.UID || queued || !live.Ready || live.ProfileUID != prev.UID || live.MixedPort != 7897 || a.mixedID == "" {
+						t.Fatal("late rejection must resume the verified prior revision without replay", err)
 					}
 				default:
 					if err == nil || a.snapshot().Ready || cur.UID != candidate.UID {

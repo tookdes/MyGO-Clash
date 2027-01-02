@@ -141,6 +141,19 @@ func TestSweepFailsClosedAndRetriesReadback(t *testing.T) {
 	}
 }
 
+func TestUnknownFamilyDoesNotAuthorizeSweep(t *testing.T) {
+	l, k := fixture(t)
+	r := testRule(201, 1)
+	r.Slot.Family = 99
+	k.rows = []rule{r}
+	if err := l.save(journal{Version: 1, Scope: l.scope, PID: 1, Owned: []identity{r.identity}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.sweep(); err == nil || len(k.removed) != 0 {
+		t.Fatal("accepted unknown family", err)
+	}
+}
+
 func TestWriteAheadFailurePreventsMutation(t *testing.T) {
 	l, k := fixture(t)
 	if err := os.Mkdir(l.path, 0700); err != nil {
