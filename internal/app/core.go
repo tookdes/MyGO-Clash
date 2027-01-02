@@ -1162,31 +1162,78 @@ func (a *App) background() {
 	}
 }
 
+const (
+	delayCheckWorkers      = 8 // matches coreapi.Client MaxIdleConnsPerHost
+	delayCheckRunTimeout   = time.Minute
+	delayCheckFetchTimeout = 10 * time.Second
+	delayCheckProbeMargin  = 2 * time.Second
+)
+
 // checkCurrentDelays tests the delay of the proxies selected in groups.
 func (a *App) checkCurrentDelays() {
+	if !a.delayChecking.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.delayChecking.Store(false)
+
 	p := a.probe()
 	if p == nil {
 		return
 	}
 	c := p.client
 	st := a.settings.Get()
-	ctx, cancel := context.WithTimeout(p.ctx, time.Minute)
-	defer cancel()
-	proxies, err := c.Proxies(ctx)
+	runCtx, cancelRun := context.WithTimeout(p.ctx, delayCheckRunTimeout)
+	defer cancelRun()
+
+	fetchCtx, cancelFetch := context.WithTimeout(runCtx, delayCheckFetchTimeout)
+	proxies, err := c.Proxies(fetchCtx)
+	cancelFetch()
 	if err != nil {
 		return
 	}
-	seen := map[string]bool{}
-	for _, p := range proxies {
-		if ctx.Err() != nil {
+
+	// A large catalogue may have thousands of leaf proxies but only a handful of
+	// selected groups. Size sweep memory by unique selections, not by all leaves.
+	selected := make(map[string]struct{})
+	for _, proxy := range proxies {
+		if runCtx.Err() != nil {
 			return
 		}
-		if p.Now == "" || seen[p.Now] {
-			continue
+		if proxy.Now != "" {
+			selected[proxy.Now] = struct{}{}
 		}
-		seen[p.Now] = true
-		_, _ = c.ProxyDelay(ctx, p.Now, st.Latency.URL, time.Duration(st.Latency.TimeoutMs)*time.Millisecond)
 	}
+	if len(selected) == 0 {
+		return
+	}
+
+	timeout := time.Duration(st.Latency.TimeoutMs) * time.Millisecond
+	probeTimeout := timeout + delayCheckProbeMargin
+	testURL := st.Latency.URL
+
+	jobs := make(chan string, len(selected))
+	for name := range selected {
+		jobs <- name
+	}
+	close(jobs)
+
+	workers := min(len(selected), delayCheckWorkers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				probeCtx, cancelProbe := context.WithTimeout(runCtx, probeTimeout)
+				_, _ = c.ProxyDelay(probeCtx, name, testURL, timeout)
+				cancelProbe()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // onProfileUpdated reports scheduled updates of profiles.
