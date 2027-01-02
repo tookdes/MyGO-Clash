@@ -1192,19 +1192,18 @@ func (a *App) checkCurrentDelays() {
 		return
 	}
 
-	seen := make(map[string]struct{}, len(proxies))
-	names := make([]string, 0, len(proxies))
+	// A large catalogue may have thousands of leaf proxies but only a handful of
+	// selected groups. Size sweep memory by unique selections, not by all leaves.
+	selected := make(map[string]struct{})
 	for _, proxy := range proxies {
-		if proxy.Now == "" {
-			continue
+		if runCtx.Err() != nil {
+			return
 		}
-		if _, ok := seen[proxy.Now]; ok {
-			continue
+		if proxy.Now != "" {
+			selected[proxy.Now] = struct{}{}
 		}
-		seen[proxy.Now] = struct{}{}
-		names = append(names, proxy.Now)
 	}
-	if len(names) == 0 {
+	if len(selected) == 0 {
 		return
 	}
 
@@ -1212,13 +1211,13 @@ func (a *App) checkCurrentDelays() {
 	probeTimeout := timeout + delayCheckProbeMargin
 	testURL := st.Latency.URL
 
-	jobs := make(chan string, len(names))
-	for _, name := range names {
+	jobs := make(chan string, len(selected))
+	for name := range selected {
 		jobs <- name
 	}
 	close(jobs)
 
-	workers := min(len(names), delayCheckWorkers)
+	workers := min(len(selected), delayCheckWorkers)
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {

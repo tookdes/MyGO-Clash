@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +58,6 @@ func newDelayCheckTestApp(t *testing.T, proxiesHandler, delayHandler http.Handle
 func TestCheckCurrentDelaysBoundedConcurrentAndDeduplicated(t *testing.T) {
 	const (
 		uniqueNodes = 16
-		probeDelay  = 50 * time.Millisecond
 		wantURL     = "https://example.com/generate_204"
 		wantTimeout = 2500
 	)
@@ -91,6 +89,10 @@ func TestCheckCurrentDelaysBoundedConcurrentAndDeduplicated(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	atCapacity := make(chan struct{})
+	release := make(chan struct{})
+	var observed, unblock sync.Once
+	defer unblock.Do(func() { close(release) })
 	var inFlight, maxInFlight atomic.Int32
 	var mu sync.Mutex
 	probed := make(map[string]int, uniqueNodes)
@@ -109,13 +111,11 @@ func TestCheckCurrentDelaysBoundedConcurrentAndDeduplicated(t *testing.T) {
 				}
 			}
 			defer inFlight.Add(-1)
-
-			raw := strings.TrimPrefix(r.URL.Path, "/proxies/")
-			raw = strings.TrimSuffix(raw, "/delay")
-			name, err := url.PathUnescape(raw)
-			if err != nil {
-				badQuery.Store(true)
+			if cur == delayCheckWorkers {
+				observed.Do(func() { close(atCapacity) })
 			}
+
+			name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/proxies/"), "/delay")
 			if r.URL.Query().Get("url") != wantURL || r.URL.Query().Get("timeout") != strconv.Itoa(wantTimeout) {
 				badQuery.Store(true)
 			}
@@ -125,7 +125,7 @@ func TestCheckCurrentDelaysBoundedConcurrentAndDeduplicated(t *testing.T) {
 			mu.Unlock()
 
 			select {
-			case <-time.After(probeDelay):
+			case <-release:
 			case <-r.Context().Done():
 				return
 			}
@@ -140,12 +140,20 @@ func TestCheckCurrentDelaysBoundedConcurrentAndDeduplicated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	start := time.Now()
-	a.checkCurrentDelays()
-	elapsed := time.Since(start)
-
-	if elapsed >= 150*time.Millisecond {
-		t.Fatalf("expected 16 concurrent 50ms probes to finish in <150ms, took %v", elapsed)
+	// A barrier observes actual simultaneous requests without benchmarking the
+	// CI runner's scheduler. The second wave cannot begin until we release it.
+	done := make(chan struct{})
+	go func() { defer close(done); a.checkCurrentDelays() }()
+	select {
+	case <-atCapacity:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected %d simultaneous requests, saw %d", delayCheckWorkers, maxInFlight.Load())
+	}
+	unblock.Do(func() { close(release) })
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sweep did not finish after release")
 	}
 	if got := maxInFlight.Load(); got > delayCheckWorkers {
 		t.Fatalf("max in-flight requests = %d, want <= %d", got, delayCheckWorkers)
@@ -218,10 +226,12 @@ func TestCheckCurrentDelaysSingleFlight(t *testing.T) {
 	}
 
 	// Overlapping trigger must return immediately without fetching /proxies again.
-	overlapStart := time.Now()
-	a.checkCurrentDelays()
-	if elapsed := time.Since(overlapStart); elapsed > 50*time.Millisecond {
-		t.Fatalf("overlapping checkCurrentDelays blocked for %v", elapsed)
+	overlapDone := make(chan struct{})
+	go func() { defer close(overlapDone); a.checkCurrentDelays() }()
+	select {
+	case <-overlapDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("overlapping sweep waited for the blocked first sweep")
 	}
 	if got := proxiesCalls.Load(); got != 1 {
 		t.Fatalf("proxies fetch count during overlap = %d, want 1", got)
@@ -309,15 +319,11 @@ func TestCheckCurrentDelaysCancellationResetsGuard(t *testing.T) {
 	}
 
 	// Stopping the core cancels p.ctx; all in-flight workers must exit promptly.
-	cancelStart := time.Now()
 	a.core.Stop(t.Context())
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("checkCurrentDelays did not exit promptly after p.ctx cancellation")
-	}
-	if elapsed := time.Since(cancelStart); elapsed > time.Second {
-		t.Fatalf("checkCurrentDelays took too long to cancel: %v", elapsed)
 	}
 	if a.delayChecking.Load() {
 		t.Fatal("single-flight guard remained set after cancellation")
