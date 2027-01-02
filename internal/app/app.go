@@ -99,6 +99,7 @@ type App struct {
 	outdatedTold  atomic.Bool  // the user heard that the service needs updating
 	serviceUpdate atomic.Bool  // the service was updated quietly, or tried
 	svcUpdating   atomic.Bool  // the service is being updated quietly now
+	delayChecking atomic.Bool  // a background current-delay sweep is in flight
 	coreSeen      atomic.Int32 // the restarts of a crash the user has heard of
 
 	backupMu      sync.Mutex         // serialize local backup naming and retention

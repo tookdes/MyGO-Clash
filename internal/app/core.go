@@ -1162,31 +1162,79 @@ func (a *App) background() {
 	}
 }
 
+const (
+	delayCheckWorkers      = 8 // matches coreapi.Client MaxIdleConnsPerHost
+	delayCheckRunTimeout   = time.Minute
+	delayCheckFetchTimeout = 10 * time.Second
+	delayCheckProbeMargin  = 2 * time.Second
+)
+
 // checkCurrentDelays tests the delay of the proxies selected in groups.
 func (a *App) checkCurrentDelays() {
+	if !a.delayChecking.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.delayChecking.Store(false)
+
 	p := a.probe()
 	if p == nil {
 		return
 	}
 	c := p.client
 	st := a.settings.Get()
-	ctx, cancel := context.WithTimeout(p.ctx, time.Minute)
-	defer cancel()
-	proxies, err := c.Proxies(ctx)
+	runCtx, cancelRun := context.WithTimeout(p.ctx, delayCheckRunTimeout)
+	defer cancelRun()
+
+	fetchCtx, cancelFetch := context.WithTimeout(runCtx, delayCheckFetchTimeout)
+	proxies, err := c.Proxies(fetchCtx)
+	cancelFetch()
 	if err != nil {
 		return
 	}
-	seen := map[string]bool{}
-	for _, p := range proxies {
-		if ctx.Err() != nil {
-			return
-		}
-		if p.Now == "" || seen[p.Now] {
+
+	seen := make(map[string]struct{}, len(proxies))
+	names := make([]string, 0, len(proxies))
+	for _, proxy := range proxies {
+		if proxy.Now == "" {
 			continue
 		}
-		seen[p.Now] = true
-		_, _ = c.ProxyDelay(ctx, p.Now, st.Latency.URL, time.Duration(st.Latency.TimeoutMs)*time.Millisecond)
+		if _, ok := seen[proxy.Now]; ok {
+			continue
+		}
+		seen[proxy.Now] = struct{}{}
+		names = append(names, proxy.Now)
 	}
+	if len(names) == 0 {
+		return
+	}
+
+	timeout := time.Duration(st.Latency.TimeoutMs) * time.Millisecond
+	probeTimeout := timeout + delayCheckProbeMargin
+	testURL := st.Latency.URL
+
+	jobs := make(chan string, len(names))
+	for _, name := range names {
+		jobs <- name
+	}
+	close(jobs)
+
+	workers := min(len(names), delayCheckWorkers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				probeCtx, cancelProbe := context.WithTimeout(runCtx, probeTimeout)
+				_, _ = c.ProxyDelay(probeCtx, name, testURL, timeout)
+				cancelProbe()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // onProfileUpdated reports scheduled updates of profiles.
