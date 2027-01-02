@@ -1,0 +1,24 @@
+diff --git a/tun_linux.go b/tun_linux.go
+index 91d4814..dfb09af 100644
+--- a/tun_linux.go
++++ b/tun_linux.go
+@@ -30,0 +31,4 @@ var _ LinuxTUN = (*NativeTun)(nil)
++// ManageRules, if installed before opening any device, owns both creation
++// and removal. Never run the priority-range sweep for a managed listener.
++var ManageRules func([]*netlink.Rule) (release func() error, err error)
++
+@@ -31,0 +36 @@ type NativeTun struct {
++	releaseRules      func() error
+@@ -946,0 +952,5 @@ func (t *NativeTun) setRules() error {
++	if ManageRules != nil {
++		var err error
++		t.releaseRules, err = ManageRules(t.rules())
++		return err
++	}
+@@ -984,0 +995,6 @@ func (t *NativeTun) unsetRules() error {
++	if ManageRules != nil {
++		if t.releaseRules == nil {
++			return nil
++		}
++		return t.releaseRules()
++	}

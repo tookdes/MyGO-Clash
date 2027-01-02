@@ -21,6 +21,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/logx"
+	"github.com/mygo-clash/mygo-clash/internal/service/netlease"
 )
 
 func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
@@ -78,6 +79,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := prepareDirs(p); err != nil {
 		return err
 	}
+	recoverNetwork(p)
 	cleanUpdate(p)
 	s := &server{
 		cfg:     cfg,
@@ -419,7 +421,16 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 // exitRestart is the status the service exits with to be started again.
 const exitRestart = 75
 
+func recoverNetwork(p Paths) {
+	if err := netlease.Sweep(filepath.Dir(p.CoreSocket)); err != nil {
+		// Keep status and Mixed available. TUN refuses to install on an
+		// unresolved journal; neither startup nor exit forgets the debt.
+		log.Printf("NETLEASE_CLEANUP_PARTIAL: %v", err)
+	}
+}
+
 func (s *server) startCore(req StartRequest) error {
+	recoverNetwork(s.paths)
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -454,6 +465,9 @@ func (s *server) startCore(req StartRequest) error {
 	s.mu.Unlock()
 	go func() {
 		err := cmd.Wait()
+		// Never publish an idle slot until the old process is gone and its
+		// one bounded cleanup attempt has completed. Do not hold s.mu here.
+		recoverNetwork(s.paths)
 		s.mu.Lock()
 		if s.core == cmd {
 			msg := "exited"

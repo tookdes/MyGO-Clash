@@ -13,24 +13,30 @@ import (
 	"golang.org/x/mod/sumdb/dirhash"
 )
 
-const (
-	module   = "github.com/metacubex/mihomo"
-	version  = "v1.19.36"
-	upstream = "h1:5HTrhw5wjyQJP2QHD/e2lM1KfPJjlOnXpr3sbbjLDxU="
-	patched  = "h1:GIyoCW2dNCAI0J7YQwxRqv7Vp1VDodxEppK3lQHojnQ="
-	target   = ".deps/mihomo-v1.19.36-p0"
-)
-
-func main() {
-	if err := prepare(); err != nil {
-		fmt.Fprintln(os.Stderr, "mihomopatch:", err)
-		os.Exit(1)
-	}
-	fmt.Println("verified", module, version, patched)
+type dependency struct {
+	module, version, target, patch string
+	upstream, patched              string
 }
 
-func verify(dir, want string) error {
-	sum, err := dirhash.HashDir(dir, module+"@"+version, dirhash.Hash1)
+var dependencies = []dependency{
+	{"github.com/metacubex/mihomo", "v1.19.36", ".deps/mihomo-v1.19.36-p0", "reload.patch",
+		"h1:5HTrhw5wjyQJP2QHD/e2lM1KfPJjlOnXpr3sbbjLDxU=", "h1:GIyoCW2dNCAI0J7YQwxRqv7Vp1VDodxEppK3lQHojnQ="},
+	{"github.com/metacubex/sing-tun", "v0.4.30", ".deps/sing-tun-v0.4.30-p1", "sing-tun.patch",
+		"h1:I2uduvwspsREhnEJ3PAOZKE/tIYgwy2TN/ipPWTBjNA=", "h1:VKxlyWilOM7GOcAcGu7tqgRPWnxmwvui1Gd1y4XKJhM="},
+}
+
+func main() {
+	for _, d := range dependencies {
+		if err := d.prepare(); err != nil {
+			fmt.Fprintln(os.Stderr, "mihomopatch:", d.module, err)
+			os.Exit(1)
+		}
+		fmt.Println("verified", d.module, d.version, d.patched)
+	}
+}
+
+func (d dependency) verify(dir, want string) error {
+	sum, err := dirhash.HashDir(dir, d.module+"@"+d.version, dirhash.Hash1)
 	if err != nil {
 		return err
 	}
@@ -40,7 +46,8 @@ func verify(dir, want string) error {
 	return nil
 }
 
-func prepare() error {
+func (d dependency) prepare() error {
+	module, version, target := d.module, d.version, d.target
 	// Check actual module selection, not just the text of go.mod (go.work,
 	// alternate module files, or an upgrade could bypass a versioned replace).
 	list := exec.Command("go", "list", "-mod=readonly", "-m", "-json", module)
@@ -58,7 +65,7 @@ func prepare() error {
 		return fmt.Errorf("expected %s => %s, got %s => %s", version, abs, selected.Version, selected.Dir)
 	}
 	if _, err := os.Lstat(target); err == nil {
-		return verify(target, patched)
+		return d.verify(target, d.patched)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -74,7 +81,7 @@ func prepare() error {
 	if err := json.Unmarshal(out, &src); err != nil {
 		return err
 	}
-	if src.Sum != upstream || src.Dir == "" {
+	if src.Sum != d.upstream || src.Dir == "" {
 		return fmt.Errorf("unexpected upstream module: %s", src.Sum)
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -88,18 +95,18 @@ func prepare() error {
 	if err := os.CopyFS(tmp, os.DirFS(src.Dir)); err != nil {
 		return err
 	}
-	if err := verify(tmp, upstream); err != nil {
+	if err := d.verify(tmp, d.upstream); err != nil {
 		return err
 	}
-	cmd := exec.Command("git", "-c", "core.autocrlf=false", "apply", "--unidiff-zero", "--directory="+filepath.ToSlash(tmp), "tools/mihomopatch/reload.patch")
+	cmd := exec.Command("git", "-c", "core.autocrlf=false", "apply", "--unidiff-zero", "--directory="+filepath.ToSlash(tmp), "tools/mihomopatch/"+d.patch)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return err
 	}
-	if err := verify(tmp, patched); err != nil {
+	if err := d.verify(tmp, d.patched); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, target); err != nil && verify(target, patched) != nil {
+	if err := os.Rename(tmp, target); err != nil && d.verify(target, d.patched) != nil {
 		// Another concurrent build may have published the same tree.
 		return err
 	}

@@ -5,12 +5,15 @@ go 1.27.3
 // Prepare the verified local copy with `go run ./tools/mihomopatch`.
 replace github.com/metacubex/mihomo v1.19.36 => ./.deps/mihomo-v1.19.36-p0
 
+replace github.com/metacubex/sing-tun v0.4.30 => ./.deps/sing-tun-v0.4.30-p1
+
 require (
 	github.com/dop251/goja v0.0.0-20261004200024-481fdb442bb4
 	github.com/egoist/mygo v1.0.0-beta.16
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gofrs/uuid/v5 v5.4.0
 	github.com/liyue201/goqr v0.0.0-20200803022322-df443203d4ea
+	github.com/mdlayher/netlink v1.7.2
 	github.com/metacubex/chi v0.1.1
 	github.com/metacubex/http v0.1.8
 	github.com/metacubex/mihomo v1.19.36
@@ -81,7 +84,6 @@ require (
 	github.com/klauspost/reedsolomon v1.12.3 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
-	github.com/mdlayher/netlink v1.7.2 // indirect
 	github.com/mdlayher/socket v0.5.1 // indirect
 	github.com/metacubex/age v0.0.0-20260603010618-28d156b4ea78 // indirect
 	github.com/metacubex/amneziawg-go v0.0.0-20260908071407-0c1c6f40ecd7 // indirect

@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/service/netlease"
 )
 
 // Routes of the service's own API; every other path goes to the core.
@@ -74,7 +75,9 @@ const (
 // and backs off independent DNS and controller repairs.
 // Revision 13 keeps DNS repair bound to its committed resolver even
 // after a failed publication, and samples both sockets during backoff.
-const Revision = 13
+// Revision 14 on Linux requires crash recovery of the service core's policy
+// rules. Other platforms keep their existing helper and wire contract.
+const Revision = netlease.ServiceRevision
 
 // Status describes the service.
 type Status struct {

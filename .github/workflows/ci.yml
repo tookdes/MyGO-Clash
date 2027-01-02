@@ -88,10 +88,12 @@ jobs:
               echo "::error::${stack}: isolated TUN test failed or did not run"
               failed=1
             fi
-            if grep -q 'NETLEASE_PENDING:' "$stack.log"; then
-              echo "::warning::${stack}: policy rules survived SIGKILL; service NetLease cleanup is pending"
-              echo "- ${stack}: **SIGKILL left policy rules** (see job log)." >> "$GITHUB_STEP_SUMMARY"
-            fi
+            for scenario in owner-exit core-kill service-restart; do
+              if ! grep -q "NETLEASE_CLEAN $stack $scenario:" "$stack.log"; then
+                echo "::error::${stack}: missing clean policy baseline after ${scenario}"
+                failed=1
+              fi
+            done
           done
           exit "$failed"
 

@@ -44,6 +44,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/easynet"
+	"github.com/mygo-clash/mygo-clash/internal/service/netlease"
 	"github.com/mygo-clash/mygo-clash/internal/tailnet"
 )
 
@@ -143,6 +144,9 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		return fmt.Errorf("core home: %w", err)
 	}
 	boot.Home = abs
+	if boot.Mode == "service" {
+		netlease.Bind(filepath.Dir(boot.Socket))
+	}
 	if err := os.MkdirAll(boot.Home, 0o700); err != nil {
 		return err
 	}

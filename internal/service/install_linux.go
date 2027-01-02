@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/mygo-clash/mygo-clash/internal/service/netlease"
 )
 
 // Paths are where the service lives.
@@ -203,6 +205,9 @@ func uninstall(slug string) error {
 	p := Layout(slug)
 	if out, err := exec.Command("systemctl", "disable", "--now", p.Label).CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl disable --now: %w: %s", err, out)
+	}
+	if err := netlease.Sweep(filepath.Dir(p.CoreSocket)); err != nil {
+		return fmt.Errorf("preserving service and pending network lease: %w", err)
 	}
 	if err := removeFiles(p.Unit); err != nil {
 		return err

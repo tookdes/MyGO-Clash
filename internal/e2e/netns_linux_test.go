@@ -5,12 +5,15 @@ package e2e
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"syscall"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/corehost"
 	"github.com/mygo-clash/mygo-clash/internal/service"
+	"github.com/mygo-clash/mygo-clash/internal/service/netlease"
 	"github.com/sagernet/netlink"
 )
 
@@ -142,16 +146,33 @@ func TestLinuxIsolatedTUN(t *testing.T) {
 		t.Fatal("refusing to change networking outside the isolated test container")
 	}
 	isolatedGateway(t)
+	// Same priority and family as an installed rule. The old range sweep
+	// removed this unrelated entry even on a clean start.
+	foreign := netlink.NewRule()
+	foreign.Family, foreign.Priority, foreign.Table = syscall.AF_INET, 9000, 4242
+	foreign.Dst = netip.MustParsePrefix("203.0.113.0/24")
+	if err := netlink.RuleAdd(foreign); err != nil {
+		t.Fatal(err)
+	}
 	baseline := policyRules(t)
+	dir := filepath.Dir(service.Layout(testSlug).CoreSocket)
+	journal := filepath.Join(dir, "net-lease.json")
 	node := NewNode(t, "NodeA")
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
-	server := exec.CommandContext(ctx, "/e2e", "fixture-service")
-	server.Stdout, server.Stderr = os.Stdout, os.Stderr
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
+	launch := func() *exec.Cmd {
+		server := exec.CommandContext(ctx, "/e2e", "fixture-service")
+		server.Stdout, server.Stderr = os.Stdout, os.Stderr
+		if err := server.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return server
 	}
+	server := launch()
 	defer func() {
+		if server.ProcessState != nil {
+			return
+		}
 		_ = server.Process.Signal(syscall.SIGTERM)
 		if err := server.Wait(); err != nil {
 			t.Error(err)
@@ -177,9 +198,8 @@ tun:
 proxies: [%s]
 rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 `, stack, node.YAML())
-	// First test the existing orderly peerMonitor path. Then, in the same
-	// private namespace, measure the distinct SIGKILL path before teardown.
-	for _, crash := range []bool{false, true} {
+	for _, scenario := range []string{"owner-exit", "core-kill", "service-restart"} {
+		crash := scenario != "owner-exit"
 		owner := exec.CommandContext(ctx, "/e2e", "fixture-owner")
 		owner.Stderr = os.Stderr
 		ready, err := owner.StdoutPipe()
@@ -219,6 +239,25 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		if err != nil || len(routes) != 1 || routes[0].LinkIndex != dev.Index || routes[0].Dst == nil || routes[0].Dst.String() != "198.51.100.10/32" || reflect.DeepEqual(policyRules(t), baseline) {
 			t.Fatalf("missing TUN route or policy: %v, %v", routes, err)
 		}
+		if info, err := os.Stat(journal); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("missing or exposed policy journal: %v %v", info, err)
+		}
+		if err := netlease.Sweep(dir); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Fatalf("live owner did not exclude a sweep: %v", err)
+		}
+		active := policyRules(t)
+		if len(active) <= len(baseline) {
+			t.Fatal("no additional policy rules during TUN operation")
+		}
+		found := false
+		for _, r := range active {
+			if r.Table == foreign.Table && r.Priority == foreign.Priority && r.Dst == foreign.Dst {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("foreign policy rule was lost on startup")
+		}
 		const dst = "198.51.100.10:443"
 		c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", dst)
 		if err != nil {
@@ -242,8 +281,33 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 			if now, err := client.Status(ctx); err != nil || now.CoreID == "" || now.CoreID != st.CoreID || now.CorePID != st.CorePID || now.PID != server.Process.Pid || st.CorePID <= 1 {
 				t.Fatal("service no longer owns this child", err)
 			}
+			if scenario == "service-restart" {
+				// Stop the reaper before the core dies so only the next
+				// service process can clean the persisted journal.
+				if err := server.Process.Signal(syscall.SIGSTOP); err != nil {
+					t.Fatal(err)
+				}
+				var status syscall.WaitStatus
+				if _, err := syscall.Wait4(server.Process.Pid, &status, syscall.WUNTRACED, nil); err != nil || !status.Stopped() {
+					t.Fatal("could not suspend isolated service", err)
+				}
+			}
 			if err := proc.Kill(); err != nil {
 				t.Fatal(err)
+			}
+			if scenario == "service-restart" {
+				if err := server.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				_ = server.Wait()
+				if _, err := syscall.Wait4(st.CorePID, nil, 0, nil); err != nil {
+					t.Fatal("isolated PID 1 did not reap orphan", err)
+				}
+				if len(policyRules(t)) <= len(baseline) {
+					t.Fatal("restart fixture did not leave any policy debt")
+				}
+				server = launch()
+				client = service.NewClient(testSlug)
 			}
 		} else {
 			if err := owner.Process.Kill(); err != nil {
@@ -252,19 +316,18 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 			_ = owner.Wait()
 		}
 		st = waitService(t, client, false)
-		if crash != (st.CoreError != "") {
+		if st.PID != server.Process.Pid || (scenario == "core-kill") != (st.CoreError != "") {
 			t.Fatalf("unexpected exit classification (crash=%t): %s", crash, st.CoreError)
 		}
 		if _, err := net.InterfaceByName("mygo-ci0"); err == nil || len(table2022(t)) != 0 {
 			t.Fatal("TUN interface or table 2022 survived core exit")
 		}
 		if after := policyRules(t); !reflect.DeepEqual(after, baseline) {
-			if !crash {
-				t.Fatalf("graceful owner cleanup left policy rules: %+v", after)
-			}
-			// No NetLease exists yet. Report residual rules rather than
-			// claiming the network namespace's destruction cleaned them.
-			t.Logf("NETLEASE_PENDING: rules before=%d after SIGKILL=%d: %+v", len(baseline), len(after), after)
+			t.Fatalf("%s changed policy baseline: before=%+v after=%+v", scenario, baseline, after)
 		}
+		if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s failed to retire the journal: %v", scenario, err)
+		}
+		t.Logf("NETLEASE_CLEAN %s %s: %d -> %d -> %d, foreign priority 9000 preserved", stack, scenario, len(baseline), len(active), len(baseline))
 	}
 }
