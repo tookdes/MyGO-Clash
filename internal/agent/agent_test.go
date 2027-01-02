@@ -215,10 +215,9 @@ func TestRunCLI(t *testing.T) {
 	}
 }
 
-type fakeCaller struct{ calls []string }
+type fakeCaller struct{}
 
 func (f *fakeCaller) call(_ context.Context, method string, args json.RawMessage) (json.RawMessage, error) {
-	f.calls = append(f.calls, method)
 	if method == "status" {
 		return json.RawMessage(`{"mode":"rule"}`), nil
 	}

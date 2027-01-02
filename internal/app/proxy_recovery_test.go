@@ -127,13 +127,20 @@ func TestProxyRestoreRetryWhileOffline(t *testing.T) {
 						a.suspendProxyIfOffline()
 					}
 				}
-				if off != 1 || a.snapshot().SystemProxyError == "" {
-					t.Fatal("missing initial restore error", off)
+				// Fake time orders timers, not unsynchronized reads by the
+				// test before the next callback. Snapshot under the writer lock.
+				state := func() (int, bool) {
+					a.sysproxyMu.Lock()
+					defer a.sysproxyMu.Unlock()
+					return off, a.proxyPending
+				}
+				if count, _ := state(); count != 1 || a.snapshot().SystemProxyError == "" {
+					t.Fatal("missing initial restore error", count)
 				}
 				time.Sleep(1500 * time.Millisecond)
 				synctest.Wait()
-				if off != 2 || !a.proxyPending {
-					t.Fatalf("expected one automatic retry, got %d restores", off)
+				if count, pending := state(); count != 2 || !pending {
+					t.Fatalf("expected one automatic retry, got %d restores", count)
 				}
 				switch scenario {
 				case "reconnected":
@@ -146,14 +153,15 @@ func TestProxyRestoreRetryWhileOffline(t *testing.T) {
 				}
 				time.Sleep(5 * time.Minute)
 				synctest.Wait()
+				count, pending := state()
 				if scenario == "reconnected" {
-					if off != 2 || !a.snapshot().SystemProxy || a.proxyPending {
-						t.Fatal("stale retry disconnected new session", off)
+					if count != 2 || !a.snapshot().SystemProxy || pending {
+						t.Fatal("stale retry disconnected new session", count)
 					}
 					return
 				}
-				if off != 3 || a.proxyPending {
-					t.Fatal("restore was lost or repeated", off)
+				if count != 3 || pending {
+					t.Fatal("restore was lost or repeated", count)
 				}
 				if scenario != "shutdown" && (a.snapshot().SystemProxy || a.snapshot().SystemProxyError != "") {
 					t.Fatal("stale state after recovery")

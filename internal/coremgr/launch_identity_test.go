@@ -20,6 +20,8 @@ type nonceService struct {
 }
 
 func (s *nonceService) StartCore(_ context.Context, req service.StartRequest) (service.Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.starts++
 	if req.Nonce == "" || req.CoreID() == req.Nonce || req.CoreID() == s.id {
 		panic("missing, exposed or reused launch nonce")
@@ -37,6 +39,8 @@ func (s *nonceService) StartCore(_ context.Context, req service.StartRequest) (s
 }
 
 func (s *nonceService) StopCoreInstance(_ context.Context, pid int, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if pid != 42 || id != s.id || id != s.status.CoreID {
 		panic("stop did not target the verified launch")
 	}
@@ -96,7 +100,9 @@ func TestLateLaunchProofUnblocksSupervisor(t *testing.T) {
 		if s.starts != 1 || s.stops != 0 {
 			t.Fatal("timeout alone authorized recovery")
 		}
+		s.mu.Lock()
 		s.err = nil
+		s.mu.Unlock()
 		time.Sleep(12 * time.Second)
 		synctest.Wait()
 		if s.starts != 2 || s.stops != 1 {

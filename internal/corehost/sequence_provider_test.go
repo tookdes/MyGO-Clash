@@ -22,8 +22,7 @@ func TestSequenceProviderGenerations(t *testing.T) {
 		}
 		for i := range 2 {
 			n := newStartupNode("a")
-			provider.members = []C.Proxy{n}
-			provider.version++
+			provider.replace(n)
 			if i == 0 {
 				time.Sleep(1500 * time.Millisecond) // no status read or dial
 				synctest.Wait()
@@ -46,7 +45,7 @@ func TestSequenceProviderGenerations(t *testing.T) {
 				}
 			}
 			synctest.Wait()
-			provider.version++ // same adapter, no new candidate
+			provider.replace(n) // same adapter, no new candidate
 			time.Sleep(10 * time.Second)
 			synctest.Wait()
 			if n.probes.Load() != 1 || n.dials.Load()+n.packets.Load() != int32(len(burst)) {
@@ -65,8 +64,7 @@ func TestSequenceProviderReplacesSlowProbe(t *testing.T) {
 		g.rule.TimeoutMs = 60000
 		m.start()
 		synctest.Wait()
-		provider.members = []C.Proxy{next}
-		provider.version++
+		provider.replace(next)
 		start := time.Now()
 		done := startupDial(t.Context(), g, false)
 		requireWaiting(t, done)

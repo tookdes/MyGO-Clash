@@ -51,8 +51,7 @@ func TestSequenceUDPGroupPolicy(t *testing.T) {
 		if _, err := g.ListenPacketContext(t.Context(), nil); !errors.Is(err, C.ErrNotSupport) || a.udp != 0 {
 			t.Fatal("UDP reached TCP-only leaf")
 		}
-		provider.members = []C.Proxy{a, b}
-		provider.version++
+		provider.replace(a, b)
 		g.check(t.Context())
 		g.check(t.Context())
 		_, err := g.ListenPacketContext(t.Context(), nil)

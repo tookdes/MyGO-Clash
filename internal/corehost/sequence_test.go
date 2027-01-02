@@ -3,6 +3,7 @@ package corehost
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 type sequenceProvider struct {
 	P.ProxyProvider
+	mu      sync.Mutex
 	version uint32
 	members []C.Proxy
 	file    bool
@@ -33,9 +35,23 @@ func (p *sequenceProvider) VehicleType() P.VehicleType {
 }
 func (p *sequenceProvider) Name() string { return p.name }
 
-func (p *sequenceProvider) Version() uint32    { return p.version }
-func (p *sequenceProvider) Proxies() []C.Proxy { return p.members }
-func (p *sequenceProvider) Touch()             {}
+func (p *sequenceProvider) Version() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.version
+}
+func (p *sequenceProvider) Proxies() []C.Proxy {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.members
+}
+func (p *sequenceProvider) replace(members ...C.Proxy) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.members = members
+	p.version++
+}
+func (p *sequenceProvider) Touch() {}
 
 type sequenceFake struct {
 	C.Proxy
@@ -131,13 +147,11 @@ func TestSequenceOrderAndRecovery(t *testing.T) {
 	if g.Now() != "a" {
 		t.Fatal(m.status())
 	}
-	provider.members = []C.Proxy{x, b, &sequenceFake{name: "a", kind: C.Vmess}}
-	provider.version++
+	provider.replace(x, b, &sequenceFake{name: "a", kind: C.Vmess})
 	if g.Now() != "b" {
 		t.Fatal("new provider instance inherited old health")
 	}
-	provider.members = nil
-	provider.version++
+	provider.replace()
 	if _, err := g.ListenPacketContext(ctx, nil); !errors.Is(err, errSequenceUnavailable) || !g.SupportUDP() {
 		t.Fatal("empty provider must reject UDP without skipping the rule")
 	}

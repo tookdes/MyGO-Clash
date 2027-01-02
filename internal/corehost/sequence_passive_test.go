@@ -119,13 +119,11 @@ func TestSequencePassiveReloadAndProviderEpoch(t *testing.T) {
 	if g.current.Failures != 1 {
 		t.Fatal("reload or pending handshake cleared passive evidence")
 	}
-	provider.members = nil
-	provider.version++
+	provider.replace()
 	if g.Now() != "" {
 		t.Fatal("retired provider still selected")
 	}
-	provider.members = []C.Proxy{a}
-	provider.version++
+	provider.replace(a)
 	g.check(ctx)
 	_, _ = late.Write([]byte{2})
 	if g.current.Failures != 0 || len(g.wake) != 0 {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -103,19 +104,19 @@ func TestClaimRequiresCurrentHelperAndObservedGeneration(t *testing.T) {
 
 func TestOrphanReaping(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		dead, released := false, false
-		owner := &launchOwner{exited: func() bool { return dead }, release: func() { released = true }}
+		var dead, released atomic.Bool
+		owner := &launchOwner{exited: dead.Load, release: func() { released.Store(true) }}
 		s := ownedFakeCore(owner, "old")
 		go s.watchOwner(owner, s.coreDone)
 		time.Sleep(time.Hour) // silent GUI, no status or health requests
 		synctest.Wait()
-		if !s.status().CoreRunning || released {
+		if !s.status().CoreRunning || released.Load() {
 			t.Fatal("inactivity treated as exit")
 		}
-		dead = true
+		dead.Store(true)
 		time.Sleep(4 * time.Second)
 		synctest.Wait()
-		if s.status().CoreRunning || s.owner != nil || !released {
+		if s.status().CoreRunning || s.owner != nil || !released.Load() {
 			t.Fatal("orphan or process handle left behind")
 		}
 	})

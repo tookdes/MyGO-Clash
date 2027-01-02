@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,10 +19,10 @@ func TestWrongEndpointCleansOwnedSidecar(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				kills, starts := 0, 0
+				var killCount, startCount atomic.Int32
 				p := &sidecarProc{pid: 42, done: make(chan struct{}), stdin: io.NopCloser(strings.NewReader(""))}
 				p.kill = func() error {
-					kills++
+					kills := killCount.Add(1)
 					if kills == 1 || (scenario == "failed restart" && kills == 2) {
 						return errors.New("kill denied")
 					}
@@ -33,7 +34,7 @@ func TestWrongEndpointCleansOwnedSidecar(t *testing.T) {
 				c.Close()
 				m := &Manager{Bootstrap: fakeBoot, proc: p, client: c, wantRun: true, cancel: cancel,
 					state: State{PID: 42, StartedAt: time.Now()}, launcher: fakeLaunch(func() (Process, error) {
-						starts++
+						startCount.Add(1)
 						return nil, called
 					})}
 				defer m.Stop(t.Context())
@@ -47,17 +48,18 @@ func TestWrongEndpointCleansOwnedSidecar(t *testing.T) {
 				})
 				time.Sleep(18 * time.Second)
 				synctest.Wait()
+				kills, starts := killCount.Load(), startCount.Load()
 				if kills != 1 || starts != 0 || m.proc != p || m.stopErr == nil || m.Control() != nil || checks.Err() == nil {
 					t.Fatalf("lost guard or exposed foreign endpoint: kills=%d starts=%d state=%+v", kills, starts, m.State())
 				}
-				wantKills := 2
+				wantKills := int32(2)
 				switch scenario {
 				case "manual restart":
 					if err := m.Restart(t.Context()); !errors.Is(err, called) {
 						t.Fatal(err)
 					}
 				case "failed restart":
-					if err := m.Restart(t.Context()); err == nil || errors.Is(err, called) || starts != 0 {
+					if err := m.Restart(t.Context()); err == nil || errors.Is(err, called) || startCount.Load() != 0 {
 						t.Fatalf("restarted before exit: %v", err)
 					}
 					wantKills = 3
@@ -70,6 +72,7 @@ func TestWrongEndpointCleansOwnedSidecar(t *testing.T) {
 					time.Sleep(16 * time.Second)
 				}
 				synctest.Wait()
+				kills, starts = killCount.Load(), startCount.Load()
 				if !exited(p) || kills != wantKills || starts != 1 || m.stopErr != nil {
 					t.Fatalf("failed recovery: kills=%d starts=%d state=%+v", kills, starts, m.State())
 				}

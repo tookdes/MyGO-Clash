@@ -35,8 +35,14 @@ func TestProxyGuardRecoversFailedEnable(t *testing.T) {
 				}
 				a.updateState(func(s *AppState) { s.Ready, s.MixedPort = true, 7897 })
 				_, st, err := a.settings.Update(func(s *config.Settings) { s.SystemProxy.Enabled, s.SystemProxy.Guard = true, true })
-				if err != nil || a.applySystemProxy(st) == nil || enables != 1 {
+				if err != nil || a.applySystemProxy(st) == nil {
 					t.Fatal("expected a failed initial write", err)
+				}
+				a.sysproxyMu.Lock()
+				initial := enables
+				a.sysproxyMu.Unlock()
+				if initial != 1 {
+					t.Fatal("unexpected initial writes", initial)
 				}
 				switch scenario {
 				case "off":
@@ -54,6 +60,8 @@ func TestProxyGuardRecoversFailedEnable(t *testing.T) {
 				}
 				time.Sleep(2 * time.Minute)
 				synctest.Wait()
+				a.sysproxyMu.Lock()
+				defer a.sysproxyMu.Unlock()
 				if scenario == "retry" || scenario == "old restore" {
 					s := a.snapshot()
 					if enables != 2 || !s.SystemProxy || s.SystemProxyError != "" || a.proxyPending || (scenario == "old restore" && restores != 1) {

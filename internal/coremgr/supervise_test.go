@@ -101,6 +101,7 @@ func TestSupervisorServiceOwnership(t *testing.T) {
 				checks, _ := m.Checks()
 				go m.supervise(ctx, 0)
 				synctest.Wait()
+				s.mu.Lock()
 				switch scenario {
 				case "same PID replacement":
 					s.status.CoreID = "foreign"
@@ -112,6 +113,7 @@ func TestSupervisorServiceOwnership(t *testing.T) {
 				case "service changed":
 					s.status.PID++
 				}
+				s.mu.Unlock()
 				time.Sleep(4 * time.Second) // before the first health RPC
 				synctest.Wait()
 				if m.Control() != nil || m.Client() != nil || checks.Err() == nil || m.Configured(c, nil) {
@@ -123,7 +125,7 @@ func TestSupervisorServiceOwnership(t *testing.T) {
 					}
 					return
 				}
-				s.status = service.Status{}
+				s.report(service.Status{}, nil)
 				time.Sleep(10 * time.Minute)
 				synctest.Wait()
 				if s.starts != 1 || s.stops != 0 || !exited(p) {

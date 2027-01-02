@@ -212,7 +212,9 @@ func TestStartupTunFailureKeepsMixedAndAllowsRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			// No retry storm from the next mesh observation.
+			a.applyMu.Lock()
 			a.lastRoutes.easyTier = &enhance.EasyTier{Mode: "external"}
+			a.applyMu.Unlock()
 			if err := a.applyTo(t.Context(), nil, true); err != nil || calls.Load() != 1 {
 				t.Fatalf("unexpected automatic retry: %v, calls=%d", err, calls.Load())
 			}

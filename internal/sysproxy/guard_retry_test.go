@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -80,12 +81,13 @@ func TestGuardWakeWithoutTunOrNotification(t *testing.T) {
 func TestGuardRetryRecoveryAndStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		want := Proxy{Enabled: true, Host: "localhost", Port: 7897, Bypass: []string{"local"}}
-		reads, writes, warnings, fixes := 0, 0, 0, 0
+		var readCount atomic.Int32
+		writes, warnings, fixes := 0, 0, 0
 		g := Guard{OnFail: func(error) { warnings++ }, OnRepair: func(Proxy) { fixes++ }}
 		defer g.Stop()
 		busy := errors.New("busy")
 		g.watchWith(want, time.Second, func() (Proxy, error) {
-			reads++
+			reads := readCount.Add(1)
 			switch reads {
 			case 13:
 				return Proxy{}, nil // recovery
@@ -109,12 +111,12 @@ func TestGuardRetryRecoveryAndStop(t *testing.T) {
 		for i, seconds := range []int{1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 60, 60, 60, 1, 1, 1, 1, 1, 1} {
 			time.Sleep(time.Duration(seconds)*time.Second - time.Millisecond)
 			synctest.Wait()
-			if reads != i {
+			if reads := int(readCount.Load()); reads != i {
 				t.Fatalf("early check: got %d, want %d", reads, i)
 			}
 			time.Sleep(time.Millisecond)
 			synctest.Wait()
-			if reads != i+1 {
+			if int(readCount.Load()) != i+1 {
 				t.Fatalf("missing check %d", i+1)
 			}
 		}
@@ -124,10 +126,28 @@ func TestGuardRetryRecoveryAndStop(t *testing.T) {
 		g.Stop()
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		if reads != 19 {
+		if readCount.Load() != 19 {
 			t.Fatal("guard retried after Stop")
 		}
 	})
+}
+
+// Wait lets us inspect a quiescent worker but does not publish changes
+// made by the test to the next timer tick. Model the OS as shared state.
+type guardFixture struct {
+	current       atomic.Pointer[Proxy]
+	reads, writes atomic.Int32
+}
+
+func (f *guardFixture) set(p Proxy) { f.current.Store(&p) }
+func (f *guardFixture) read() (Proxy, error) {
+	f.reads.Add(1)
+	return *f.current.Load(), nil
+}
+func (f *guardFixture) write(p Proxy) error {
+	f.writes.Add(1)
+	f.set(p)
+	return nil
 }
 
 // Exercise three simulated days on system proxy alone. Lose the event
@@ -136,17 +156,17 @@ func TestGuardLongSessionWithoutTun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
 		changes := make(chan struct{}, 1)
-		current := want
+		var os guardFixture
+		os.set(want)
 		replacements := []Proxy{{}, {Enabled: true, Host: "localhost", Port: 9999}, {Enabled: true, PAC: "http://example.invalid/other.pac"}}
 		guard := Guard{OnContention: func() { t.Error("isolated hourly repairs reported as contention") }}
-		writes, reads := 0, 0
-		guard.watchWith(want, 5*time.Second, func() (Proxy, error) { reads++; return current, nil }, func(p Proxy) error { current = p; writes++; return nil }, func(context.Context) <-chan struct{} { return changes })
+		guard.watchWith(want, 5*time.Second, os.read, os.write, func(context.Context) <-chan struct{} { return changes })
 		defer guard.Stop()
 		synctest.Wait()
 		for hour := 0; hour < 72; hour++ {
 			time.Sleep(time.Hour - 6*time.Second)
 			synctest.Wait()
-			current = replacements[hour%len(replacements)]
+			os.set(replacements[hour%len(replacements)])
 			switch {
 			case hour < 24:
 				changes <- struct{}{}
@@ -155,16 +175,17 @@ func TestGuardLongSessionWithoutTun(t *testing.T) {
 			}
 			time.Sleep(6 * time.Second)
 			synctest.Wait()
+			current, writes := *os.current.Load(), int(os.writes.Load())
 			if !want.Matches(current) || writes != hour+1 {
 				t.Fatalf("hour %d: proxy=%+v writes=%d", hour+1, current, writes)
 			}
 		}
 		guard.Stop()
-		before := reads
-		current = Proxy{}
+		before := os.reads.Load()
+		os.set(Proxy{})
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		if reads != before || current.Enabled {
+		if os.reads.Load() != before || os.current.Load().Enabled {
 			t.Fatal("guard re-enabled a manually disabled proxy")
 		}
 	})
@@ -238,7 +259,8 @@ func TestGuardEventBurstAndFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		want := Proxy{Enabled: true, Host: "127.0.0.1", Port: 7897}
 		other := Proxy{Enabled: true, Host: "other", Port: 8888}
-		cur := want
+		var os guardFixture
+		os.set(want)
 		events := make(chan struct{}, 1)
 		notify := func() {
 			select {
@@ -247,13 +269,8 @@ func TestGuardEventBurstAndFallback(t *testing.T) {
 			}
 		}
 		var g Guard
-		var writes, reads int
-		g.watchWith(want, 5*time.Second, func() (Proxy, error) {
-			reads++
-			return cur, nil
-		}, func(p Proxy) error {
-			writes++
-			cur = p
+		g.watchWith(want, 5*time.Second, os.read, func(p Proxy) error {
+			_ = os.write(p)
 			notify() // our own update also signals a change
 			return nil
 		}, func(context.Context) <-chan struct{} { return events })
@@ -264,30 +281,30 @@ func TestGuardEventBurstAndFallback(t *testing.T) {
 			synctest.Wait()
 		}
 		for i, changed := range []Proxy{{}, other, {Enabled: true, PAC: "http://example.invalid/pac"}} {
-			cur = changed
+			os.set(changed)
 			for range 3 {
 				notify()
 				synctest.Wait()
 			}
 			advance(300 * time.Millisecond)
-			if writes != i+1 || !want.Matches(cur) {
+			if writes, cur := int(os.writes.Load()), *os.current.Load(); writes != i+1 || !want.Matches(cur) {
 				t.Fatalf("repair %d: writes=%d current=%+v", i, writes, cur)
 			}
 			advance(1100 * time.Millisecond)
-			if writes != i+1 || reads != 2*(i+1) {
+			if writes, reads := int(os.writes.Load()), int(os.reads.Load()); writes != i+1 || reads != 2*(i+1) {
 				t.Fatal("notification loop", reads, writes)
 			}
 		}
-		cur = other
+		os.set(other)
 		advance(5 * time.Second) // missed notification
-		if writes != 4 || !want.Matches(cur) {
+		if os.writes.Load() != 4 || !want.Matches(*os.current.Load()) {
 			t.Fatal("no fallback check")
 		}
 		g.Stop()
-		cur = other
+		os.set(other)
 		notify()
 		advance(time.Minute)
-		if writes != 4 {
+		if os.writes.Load() != 4 {
 			t.Fatal("repaired after stop")
 		}
 	})
@@ -311,16 +328,16 @@ func TestGuardContentionBacksOffWithoutGivingUp(t *testing.T) {
 					default:
 					}
 				}
-				var writes, warnings int
+				var warnings atomic.Int32
 				g := Guard{
-					OnContention: func() { warnings++ },
+					OnContention: func() { warnings.Add(1) },
 					OnFail:       func(error) { t.Error("successful repairs reported as failures") },
 				}
 				defer g.Stop()
-				cur := other
-				g.watchWith(want, interval, func() (Proxy, error) { return cur, nil }, func(p Proxy) error {
-					writes++
-					cur = p
+				var os guardFixture
+				os.set(other)
+				g.watchWith(want, interval, os.read, func(p Proxy) error {
+					_ = os.write(p)
 					notify() // our own write
 					return nil
 				}, func(context.Context) <-chan struct{} { return events })
@@ -330,31 +347,31 @@ func TestGuardContentionBacksOffWithoutGivingUp(t *testing.T) {
 				}
 				for burst := 1; burst <= 2; burst++ {
 					for i, seconds := range []int{1, 1, 1, 1, 1, 2, 4, 8, 15, 15} {
-						cur = other
+						os.set(other)
 						notify()
 						synctest.Wait()
 						d := time.Duration(seconds) * time.Second
 						if i == 0 && events != nil {
 							d = 250 * time.Millisecond
 						}
-						before := writes
+						before := os.writes.Load()
 						advance(d - time.Millisecond)
-						if writes != before {
+						if os.writes.Load() != before {
 							t.Fatalf("repair %d ignored cooldown %v", i+1, d)
 						}
 						advance(time.Millisecond)
-						if writes != before+1 || !want.Matches(cur) {
+						if os.writes.Load() != before+1 || !want.Matches(*os.current.Load()) {
 							t.Fatalf("guard stopped at repair %d", i+1)
 						}
 					}
-					if warnings != burst {
+					if warnings := int(warnings.Load()); warnings != burst {
 						t.Fatalf("got %d contention warnings after %d bursts", warnings, burst)
 					}
 					if burst == 1 {
 						advance(time.Minute) // a quiet period resets the cooldown
 					}
 				}
-				cur = other
+				os.set(other)
 				notify()
 				synctest.Wait()
 				start := time.Now()
@@ -363,7 +380,7 @@ func TestGuardContentionBacksOffWithoutGivingUp(t *testing.T) {
 					t.Fatal("Stop waited for the cooldown")
 				}
 				advance(time.Hour)
-				if writes != 20 || !other.Matches(cur) {
+				if os.writes.Load() != 20 || !other.Matches(*os.current.Load()) {
 					t.Fatal("pending repair survived Stop")
 				}
 			})

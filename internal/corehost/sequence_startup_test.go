@@ -243,8 +243,7 @@ func TestSequenceStartupFailureAndRetirement(t *testing.T) {
 					p.result = errors.New("failed")
 					close(p.release)
 				case "changed":
-					provider.members = []C.Proxy{newStartupNode(p.name)}
-					provider.version++
+					provider.replace(newStartupNode(p.name))
 					close(p.release)
 				}
 				synctest.Wait()

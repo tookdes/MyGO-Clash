@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -130,17 +132,29 @@ func TestServiceLossIsNotExit(t *testing.T) {
 }
 
 type lostStart struct {
+	mu     sync.Mutex
 	status service.Status
 	err    error
 	starts int
 }
 
 func (s *lostStart) StartCore(context.Context, service.StartRequest) (service.Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.starts++
 	return service.Status{}, io.ErrUnexpectedEOF
 }
 
-func (s *lostStart) Status(context.Context) (service.Status, error) { return s.status, s.err }
+func (s *lostStart) Status(context.Context) (service.Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, s.err
+}
+func (s *lostStart) report(st service.Status, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status, s.err = st, err
+}
 func (*lostStart) StopCoreInstance(context.Context, int, string) error {
 	panic("must not stop an unverified PID")
 }
@@ -163,7 +177,7 @@ func TestLostServiceStartResponse(t *testing.T) {
 				ctx := t.Context()
 				defer func() {
 					synctest.Wait()
-					s.status, s.err = service.Status{}, nil
+					s.report(service.Status{}, nil)
 					m.Stop(ctx)
 				}()
 				if err := m.Start(ctx, ServiceLauncher{Client: s}); !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -180,13 +194,13 @@ func TestLostServiceStartResponse(t *testing.T) {
 					if s.starts != 1 || m.proc == nil || exited(m.proc) {
 						t.Fatalf("lost guard, starts=%d", s.starts)
 					}
-					s.status, s.err = service.Status{CoreRunning: true, CorePID: 99}, nil
+					s.report(service.Status{CoreRunning: true, CorePID: 99}, nil)
 					time.Sleep(4 * time.Second)
 					synctest.Wait()
 					if m.proc == nil || exited(m.proc) || s.starts != 1 {
 						t.Fatal("different PID is not proof the service is idle")
 					}
-					s.status = service.Status{}
+					s.report(service.Status{}, nil)
 					select {
 					case <-m.proc.Done():
 					case <-time.After(4 * time.Second):
@@ -202,6 +216,7 @@ func TestLostServiceStartResponse(t *testing.T) {
 }
 
 type recoveringService struct {
+	mu      sync.Mutex
 	status  service.Status
 	stops   int
 	fail    bool
@@ -209,12 +224,20 @@ type recoveringService struct {
 }
 
 func (s *recoveringService) StartCore(_ context.Context, req service.StartRequest) (service.Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.status.CoreID, s.status.Revision = req.CoreID(), service.Revision
 	s.status.UpdateKey, s.status.Updates = service.UpdateKey, service.UpdateKey != ""
 	return s.status, nil
 }
-func (s *recoveringService) Status(context.Context) (service.Status, error) { return s.status, nil }
+func (s *recoveringService) Status(context.Context) (service.Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, nil
+}
 func (s *recoveringService) StopCoreInstance(_ context.Context, pid int, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if pid != 42 || id == "" || id != s.status.CoreID {
 		panic("wrong PID")
 	}
@@ -244,10 +267,10 @@ func TestSuperviseFailedStop(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				c := coreapi.New("")
 				c.Close() // Health fails locally without dialing
-				starts := 0
+				var launches atomic.Int32
 				m := &Manager{Bootstrap: fakeBoot, proc: p, client: c, wantRun: true, cancel: cancel,
 					launcher: fakeLaunch(func() (Process, error) {
-						starts++
+						launches.Add(1)
 						return nil, errors.New("replacement attempted")
 					})}
 				defer func() {
@@ -256,30 +279,42 @@ func TestSuperviseFailedStop(t *testing.T) {
 					p.finish(nil)
 				}()
 				go m.supervise(ctx, 0)
-				advance := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+				var starts, stops int
+				advance := func(d time.Duration) {
+					time.Sleep(d)
+					synctest.Wait()
+					s.mu.Lock()
+					starts, stops = int(launches.Load()), s.stops
+					s.mu.Unlock()
+				}
 				advance(39 * time.Second)
-				if s.stops != 1 || starts != 0 || m.Control() != nil || m.State().Status != StatusError {
-					t.Fatalf("stops=%d starts=%d state=%+v", s.stops, starts, m.State())
+				if stops != 1 || starts != 0 || m.Control() != nil || m.State().Status != StatusError {
+					t.Fatalf("stops=%d starts=%d state=%+v", stops, starts, m.State())
 				}
 				switch scenario {
 				case "recover":
 					advance(10 * time.Second)
-					if s.stops != 2 || starts != 0 || exited(p) {
-						t.Fatalf("while stalled: stops=%d starts=%d", s.stops, starts)
+					if stops != 2 || starts != 0 || exited(p) {
+						t.Fatalf("while stalled: stops=%d starts=%d", stops, starts)
 					}
+					s.mu.Lock()
 					s.fail = false
+					s.mu.Unlock()
 					advance(3 * time.Second)
-					if s.stops != 3 || starts != 1 || !exited(p) {
-						t.Fatalf("after recovery: stops=%d starts=%d", s.stops, starts)
+					if stops != 3 || starts != 1 || !exited(p) {
+						t.Fatalf("after recovery: stops=%d starts=%d", stops, starts)
 					}
 				case "manual stop":
 					m.Stop(t.Context())
+					s.mu.Lock()
 					s.fail = false
+					s.mu.Unlock()
 					advance(time.Minute)
-					if s.stops != 2 || starts != 0 {
-						t.Fatalf("after Stop: stops=%d starts=%d", s.stops, starts)
+					if stops != 2 || starts != 0 {
+						t.Fatalf("after Stop: stops=%d starts=%d", stops, starts)
 					}
 				case "replacement", "service restart", "stop no-op":
+					s.mu.Lock()
 					s.fail = false
 					wantStops := 1
 					switch scenario {
@@ -290,9 +325,11 @@ func TestSuperviseFailedStop(t *testing.T) {
 					case "stop no-op":
 						s.replace, wantStops = true, 2
 					}
+					s.mu.Unlock()
 					advance(time.Minute)
-					if starts != 0 || exited(p) || s.stops != wantStops || !s.status.CoreRunning {
-						t.Fatalf("replacement not protected: starts=%d stops=%d status=%+v", starts, s.stops, s.status)
+					st, _ := s.Status(ctx)
+					if starts != 0 || exited(p) || stops != wantStops || !st.CoreRunning {
+						t.Fatalf("replacement not protected: starts=%d stops=%d status=%+v", starts, stops, st)
 					}
 				}
 			})

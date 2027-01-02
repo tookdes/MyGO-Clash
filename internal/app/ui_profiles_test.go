@@ -77,6 +77,9 @@ func TestProfileDialogLayout(t *testing.T) {
 				if r, ok := tt.Find(locales.CommonCancel()); !ok || r.Y+r.H > 560 {
 					t.Fatal("inaccessible dialog actions", r)
 				}
+				// Close does not clear the process-wide tester locale. Other
+				// tests can build their label tables before creating a Tester.
+				tt.SetLocale("")
 				tt.Close()
 			}
 		})
