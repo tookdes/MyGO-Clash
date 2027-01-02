@@ -109,9 +109,10 @@ type App struct {
 	startMu       sync.Mutex         // includes launcher selection, fallback and deferred recovery
 	stopCoreRetry context.CancelFunc // guarded by startMu
 	tunEpoch      atomic.Uint64      // invalidate deferred restarts even on off/on cycles
+	reconcile     runtimeReconciler
 	reapply       struct {
 		sync.Mutex
-		timer    *time.Timer
+		timer    runtimeTimer
 		profile  bool
 		explicit bool // coalescing must not downgrade a local edit
 	}
@@ -131,9 +132,9 @@ type App struct {
 	quitRestore    chan struct{} // macOS: cleanup joins the early restore
 	quitDeadline   time.Time     // current macOS restore phase, guarded by mu
 	lastSysApplied bool
-	policyPending  bool        // retry a failed browser restore during cleanup
-	proxyPending   bool        // a failed restore must be retried even after saving "off"
-	proxyRetry     *time.Timer // pending guard enable or restoration, under sysproxyMu
+	policyPending  bool         // retry a failed browser restore during cleanup
+	proxyPending   bool         // a failed restore must be retried even after saving "off"
+	proxyRetry     runtimeTimer // pending guard enable or restoration, under sysproxyMu
 	proxyRetryWait time.Duration
 	lastSysSpec    sysProxySpec
 	writeWebRTC    func(webrtc.Handling, string) error // simulated policy store in lifecycle tests
@@ -145,7 +146,7 @@ type App struct {
 	win        *mygo.Window
 	lightTimer *time.Timer
 	lightID    uint64
-	wakeTimer  *time.Timer
+	wakeTimer  runtimeTimer
 	wakeID     uint64
 	quitting   bool
 	cleaned    bool
@@ -871,6 +872,8 @@ func (a *App) watchWake() {
 }
 
 func (a *App) scheduleWake() {
+	fence := a.tunFence()
+	proxyRev := a.routeRevisions().Proxy
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.quitting || a.ctx.Err() != nil {
@@ -883,31 +886,36 @@ func (a *App) scheduleWake() {
 	id := a.wakeID
 	// A manual restart, supervisor recovery or older deferred wake may
 	// already rebuild the device while this callback is waiting.
-	var before *coreapi.Client
-	if a.core != nil {
-		before = a.core.Control()
-	}
-	epoch := a.tunEpoch.Load()
-	a.wakeTimer = time.AfterFunc(3*time.Second, func() {
+	before, epoch := fence.client, fence.epoch
+	a.wakeTimer = a.afterRuntime(workWake, 3*time.Second, func(job *runtimeJob) {
 		// Proxy-only users may have missed OS notifications during sleep.
 		// Wake the existing guard without waiting for a TUN or a service.
-		if !a.nudgeWakeGuard(id) {
+		if !fence.runtimeFence.current(a) {
+			a.claimWake(id)
+			return
+		}
+		if proxyRev == a.routeRevisions().Proxy && !a.nudgeWakeGuard(id) {
 			return
 		}
 		a.note(diag.Wake, nil, 0, 0)
+		if !fence.current(a) {
+			a.claimWake(id)
+			return
+		}
 		// Do not tear down a functioning TUN while the physical interface
 		// is still associating or acquiring its first address.
 		if before != nil && a.settings.Get().Tun.Enabled && !a.awaitWakeLink(id, epoch, uplinkReady) {
+			a.claimWake(id)
 			return
 		}
 		// Unlike a repeated manual click, a wake is not interchangeable with
 		// the active operation. Serialize first, then recheck the event/intent.
 		a.startMu.Lock()
 		defer a.startMu.Unlock()
-		if !a.claimWake(id) || before == nil {
+		if !a.claimWake(id) || before == nil || !job.current() {
 			return
 		}
-		if err := a.recoverLiveTunLocked(before, epoch, true); err == nil && a.core.Client() != before && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
+		if err := a.recoverTunFor(fence, true); err == nil && a.core.Client() != before && a.core.State().Status == coremgr.StatusRunning && a.snapshot().Tun {
 			a.notify(Notice{Level: "info", Message: tr(a, "tunWake")})
 		}
 	})

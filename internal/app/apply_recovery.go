@@ -37,6 +37,7 @@ func (e *profileApplyError) Unwrap() error { return e.err }
 // Only retain the identity of an outstanding write. The configuration may
 // contain credentials and must be regenerated from current preferences.
 type applyRecovery struct {
+	owner       runtimeFence // armed under applyMu; never grant an old probe a new session
 	client      *coreapi.Client
 	epoch       uint64
 	id          string
@@ -52,7 +53,7 @@ type applyRecovery struct {
 	failures    int    // all failed full attempts, never lightweight checks
 	sawBusy     bool   // while paused, require a real busy -> free transition
 	receiptOnly bool   // a late acknowledgement must never authorize a new POST
-	timer       *time.Timer
+	timer       runtimeTimer
 }
 
 func fingerprint(req coreapi.ApplyRequest) [32]byte {
@@ -78,33 +79,27 @@ func (a *App) retrySelections(c *coreapi.Client, uid string, applied time.Time) 
 	if session == nil || owner != c {
 		return
 	}
-	for delay := time.Second; delay <= 8*time.Second; delay *= 2 {
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-session.Done():
-			return
-		case <-time.After(delay):
-		}
+	fence := a.runtimeFence()
+	delay := time.Second
+	a.afterRuntime(workSelections, delay, func(j *runtimeJob) {
 		a.applyMu.Lock()
+		defer a.applyMu.Unlock()
 		s := a.snapshot()
-		if session.Err() != nil || a.core.Client() != c || !s.AppliedAt.Equal(applied) || s.ProfileUID != uid || a.stopping() {
-			a.applyMu.Unlock()
+		if !j.current() || !fence.current(a) || session.Err() != nil || a.core.Client() != c || !s.AppliedAt.Equal(applied) || s.ProfileUID != uid || a.stopping() {
 			return
 		}
 		rt := a.runtimeConfig()
 		if rt == nil || rt.ProfileUID != uid {
-			a.applyMu.Unlock()
 			return
 		}
 		ctx, cancel := context.WithTimeout(session, 4*time.Second)
 		err := a.restoreSelections(ctx, c, rt)
 		cancel()
-		a.applyMu.Unlock()
-		if err == nil || errors.Is(err, context.Canceled) {
-			return
+		if err != nil && !errors.Is(err, context.Canceled) && delay < 8*time.Second {
+			delay *= 2
+			j.again(delay)
 		}
-	}
+	})
 }
 
 func transientApplyError(err error) bool {
@@ -216,9 +211,10 @@ func (a *App) retireApplyRetry(p *applyRecovery) {
 // a generation already being probed outside the lock.
 func (a *App) refreshApplyEpoch(c *coreapi.Client) {
 	epoch := a.tunEpoch.Load()
-	if p := a.applyRetry; p != nil && (p.client != c || p.epoch != epoch) {
+	owner := a.runtimeFence()
+	if p := a.applyRetry; p != nil && (p.client != c || p.epoch != epoch || p.owner.client != nil && p.owner != owner) {
 		a.retireApplyRetry(p)
-		if c != nil && c == p.client && !a.stopping() {
+		if c != nil && c == p.client && owner.client == c && !a.stopping() && (p.owner.client == nil || p.owner.intent == owner.intent) {
 			next := *p
 			next.epoch, next.timer = epoch, nil
 			if a.applyPaused == c {
@@ -229,7 +225,11 @@ func (a *App) refreshApplyEpoch(c *coreapi.Client) {
 			}
 		}
 	}
-	if p := a.pausedProbe; p != nil && p.epoch != epoch && p.client == c && a.applyPaused == c && !a.stopping() {
+	if p := a.pausedProbe; p != nil && (p.epoch != epoch || p.owner != owner) && p.client == c && a.applyPaused == c && !a.stopping() {
+		if p.owner.intent != owner.intent {
+			a.clearApplyPause()
+			return
+		}
 		p.timer.Stop()
 		next := *p
 		next.epoch = epoch
@@ -254,14 +254,20 @@ const pausedProbeInterval = 15 * time.Minute
 
 func (a *App) armPausedProbe(p *applyRecovery) {
 	a.pausedProbe = p
-	p.timer = time.AfterFunc(pausedProbeInterval, func() { a.probePausedApply(p) })
+	p.owner = a.runtimeFence()
+	p.timer = a.afterRuntime(workApply, pausedProbeInterval, func(job *runtimeJob) { a.probePausedJob(p, job) })
 }
 
 // A green health endpoint is not evidence that a failed apply recovered.
 // Only resume on a verified late receipt (read-only) or a port observed
 // occupied *and then* released. Carry the spent budget across that attempt.
-func (a *App) probePausedApply(p *applyRecovery) {
+func (a *App) probePausedApply(p *applyRecovery) { a.probePausedJob(p, nil) }
+
+func (a *App) probePausedJob(p *applyRecovery, job *runtimeJob) {
 	current := func() bool {
+		if job != nil && !job.current() {
+			return false
+		}
 		if a.pausedProbe != p || a.applyPaused != p.client || a.stopping() || a.core.Control() != p.client {
 			return false
 		}
@@ -351,23 +357,36 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	}
 	p.delay = recoveryDelay(p.delay, p.busyPort != 0 || p.bindID != "")
 	a.applyRetry = p
-	p.timer = time.AfterFunc(p.delay, func() {
+	owner := a.runtimeFence()
+	p.owner = owner
+	p.timer = a.afterRuntime(workApply, p.delay, func(job *runtimeJob) {
 		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Minute)
 		defer cancel()
-		if a.stopping() || a.core.Control() != p.client || a.tunEpoch.Load() != p.epoch {
+		if a.stopping() || !owner.current(a) || a.core.Control() != p.client || a.tunEpoch.Load() != p.epoch {
 			a.applyMu.Lock()
-			if a.applyRetry == p {
-				a.scheduleApplyRecovery(p)
+			if a.applyRetry == p && job.current() {
+				if a.stopping() {
+					a.retireApplyRetry(p)
+				} else {
+					a.refreshApplyEpoch(a.core.Control())
+				}
 			}
 			a.applyMu.Unlock()
 			return
 		}
 		if !a.retryBindReady(ctx, p) {
 			a.applyMu.Lock()
-			if p == a.applyRetry {
-				a.scheduleApplyRecovery(p)
+			if p == a.applyRetry && job.current() {
+				if !owner.current(a) {
+					a.refreshApplyEpoch(a.core.Control())
+				} else {
+					a.scheduleApplyRecovery(p)
+				}
 			}
 			a.applyMu.Unlock()
+			return
+		}
+		if !job.current() {
 			return
 		}
 		if err := a.runApply(ctx, nil, false, nil, 0, p); err != nil && !errors.Is(err, context.Canceled) && !a.rollbackRejectedApply(err) {
@@ -475,6 +494,10 @@ func (a *App) applyReceipt(ctx context.Context, p *applyRecovery, raw string) (*
 }
 
 func (a *App) sendApply(ctx context.Context, req coreapi.ApplyRequest, p *applyRecovery) (coreapi.ApplyResponse, error) {
+	return a.sendApplyFor(ctx, req, p, nil)
+}
+
+func (a *App) sendApplyFor(ctx context.Context, req coreapi.ApplyRequest, p *applyRecovery, listener *tunFence) (coreapi.ApplyResponse, error) {
 	var zero coreapi.ApplyResponse
 	gated := a.core.State().GatedApply
 	fp := fingerprint(req)
@@ -512,7 +535,7 @@ func (a *App) sendApply(ctx context.Context, req coreapi.ApplyRequest, p *applyR
 	if !retransmit {
 		req.ID = rand.Text()
 	}
-	if gated && !a.profiles.CurrentGeneration(p.generation) {
+	if listener != nil && !listener.current(a) || gated && !a.profiles.CurrentGeneration(p.generation) {
 		return zero, context.Canceled
 	}
 	p.id, p.gate, p.fingerprint, p.outcome = req.ID, req.Gate, fp, applyUncertain

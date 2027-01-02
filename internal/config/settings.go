@@ -1340,12 +1340,16 @@ func (s *Store) RequestSystemProxy(on bool) (old, cur Settings, err error) {
 	return old, cur, err
 }
 
-// TunRevision fences the result of a slow, out-of-lock service probe.
-func (s *Store) TunRevision() uint64 {
+// RouteRevisions includes persisted changes even when the caller has not
+// yet dispatched its settings callback. No copy of credentials is needed.
+func (s *Store) RouteRevisions() RouteRevision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.routes.Tun
+	return s.routes
 }
+
+// TunRevision fences the result of a slow, out-of-lock service probe.
+func (s *Store) TunRevision() uint64 { return s.RouteRevisions().Tun }
 
 func (s *Store) NoteTunRetry() {
 	s.mu.Lock()

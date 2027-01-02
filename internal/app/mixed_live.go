@@ -14,34 +14,36 @@ import (
 // belongs to one committed configuration, not the next profile to load.
 // It may coexist with a healthy TUN and an unrelated pending profile edit.
 type mixedOutage struct {
+	owner   runtimeFence
 	client  *coreapi.Client
 	id      string
 	port    int
 	delay   time.Duration
-	timer   *time.Timer
+	timer   runtimeTimer
 	message string
 }
 
 // Do not turn one slow accept after sleep into a disruption. Old services
 // don't advertise this capability, so no probe is sent to an unverified port.
 func (a *App) watchMixed(session context.Context, c *coreapi.Client) {
-	tick := time.NewTicker(30 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-session.Done():
+	const interval = 30 * time.Second
+	a.afterRuntime(workCheckMixed, interval, func(j *runtimeJob) {
+		if session.Err() != nil {
 			return
-		case <-a.ctx.Done():
-			return
-		case <-tick.C:
 		}
+		defer func() {
+			if session.Err() == nil {
+				j.again(interval)
+			}
+		}()
 		if !a.applyMu.TryLock() {
-			continue
+			return
 		}
+		fence := a.runtimeFence()
 		id, port := a.mixedID, a.snapshot().MixedPort
 		a.applyMu.Unlock()
-		if id == "" || port <= 0 || session.Err() != nil || coreapi.ProbeMixed(session, port) == nil {
-			continue
+		if id == "" || port <= 0 || !j.current() || session.Err() != nil || coreapi.ProbeMixed(session, port) == nil {
+			return
 		}
 		select {
 		case <-session.Done():
@@ -50,16 +52,20 @@ func (a *App) watchMixed(session context.Context, c *coreapi.Client) {
 			return
 		case <-time.After(time.Second):
 		}
-		if coreapi.ProbeMixed(session, port) != nil {
-			a.repairMixed(session, c, id)
+		if j.current() && fence.current(a) && coreapi.ProbeMixed(session, port) != nil {
+			a.repairMixedFor(session, c, id, fence)
 		}
-	}
+	})
 }
 
 func (a *App) repairMixed(session context.Context, c *coreapi.Client, id string) {
+	a.repairMixedFor(session, c, id, a.runtimeFence())
+}
+
+func (a *App) repairMixedFor(session context.Context, c *coreapi.Client, id string, fence runtimeFence) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
-	if session.Err() != nil || a.core.Client() != c || a.mixedID != id || id == "" || a.mixedRetry != nil || a.stopping() {
+	if !fence.current(a) || session.Err() != nil || a.core.Client() != c || a.mixedID != id || id == "" || a.mixedRetry != nil || a.stopping() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(session, 7*time.Second)
@@ -128,7 +134,12 @@ func (a *App) markMixedOffline(c *coreapi.Client, cause error) {
 
 func (a *App) scheduleMixedRepair(p *mixedOutage) {
 	p.delay = min(2*time.Minute, max(3*time.Second, 2*p.delay))
-	p.timer = time.AfterFunc(p.delay, func() { a.resumeMixed(p) })
+	a.armMixedRepair(p)
+}
+
+func (a *App) armMixedRepair(p *mixedOutage) {
+	p.owner = a.runtimeFence()
+	p.timer = a.afterRuntime(workMixed, p.delay, func(job *runtimeJob) { a.resumeMixedJob(p, job) })
 }
 
 func (a *App) mixedReceipt(ctx context.Context, c *coreapi.Client, id string) (*coreapi.ApplyResponse, bool) {
@@ -140,12 +151,17 @@ func (a *App) mixedReceipt(ctx context.Context, c *coreapi.Client, id string) (*
 		h.Stage == "" && h.Receipt != nil && h.Receipt.ID == id && h.Receipt.ConfigHash == h.ConfigHash && h.Receipt.MixedRepairPort == a.mixedPort
 }
 
-func (a *App) resumeMixed(p *mixedOutage) {
+func (a *App) resumeMixed(p *mixedOutage) { a.resumeMixedJob(p, nil) }
+
+func (a *App) resumeMixedJob(p *mixedOutage, job *runtimeJob) {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+	if job != nil && !job.current() {
+		return
+	}
 	// A refused TUN switch advances tunEpoch without replacing Mixed.
 	// Only a new core or committed listener may retire this retry.
-	if a.mixedRetry != p || a.stopping() || a.core.Control() != p.client || a.mixedID != p.id || a.mixedPort != p.port {
+	if a.mixedRetry != p || !p.owner.current(a) || a.stopping() || a.core.Control() != p.client || a.mixedID != p.id || a.mixedPort != p.port {
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 7*time.Second)
@@ -153,13 +169,16 @@ func (a *App) resumeMixed(p *mixedOutage) {
 	// Always use the private API. An arbitrary process accepting SOCKS on
 	// our old port is not authority to restore a system proxy or send URLs.
 	err := p.client.RepairMixed(ctx, p.id)
+	if !p.owner.current(a) || a.stopping() {
+		return
+	}
 	var api *coreapi.APIError
 	if errors.As(err, &api) && api.Status == http.StatusServiceUnavailable {
 		a.scheduleMixedRepair(p)
 		return
 	}
 	res, ok := a.mixedReceipt(a.ctx, p.client, p.id)
-	if a.stopping() || a.core.Control() != p.client {
+	if a.stopping() || !p.owner.current(a) || a.core.Control() != p.client {
 		return
 	}
 	if !ok || !res.MixedChecked || res.MixedError != "" || res.MixedPort != p.port {

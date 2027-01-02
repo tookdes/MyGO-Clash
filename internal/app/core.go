@@ -229,20 +229,22 @@ type restartIntent struct {
 	started time.Time
 	// Reject a mode change or off/on cycle even if the current
 	// preference eventually returns to the same value.
-	client *coreapi.Client
-	epoch  uint64
+	client   *coreapi.Client
+	epoch    uint64
+	revision uint64 // saved TUN/route intent, before settingsChanged runs
 }
 
 func (want restartIntent) superseded(now restartIntent) bool {
-	return now.mode != want.mode || now.tun != want.tun || now.epoch != want.epoch ||
+	return now.mode != want.mode || now.tun != want.tun || now.epoch != want.epoch || now.revision != want.revision ||
 		(now.client != nil && now.client != want.client) ||
 		(want.pid > 0 && now.pid > 0 && now.pid != want.pid) ||
 		(!want.started.IsZero() && !now.started.IsZero() && !now.started.Equal(want.started))
 }
 
 func (a *App) coreRestartIntent() restartIntent {
+	f := a.tunFence()
 	st, core := a.settings.Get(), a.core.State()
-	return restartIntent{mode: st.CoreMode, tun: st.Tun.Enabled, pid: core.PID, started: core.StartedAt, client: a.core.Control(), epoch: a.tunEpoch.Load()}
+	return restartIntent{mode: st.CoreMode, tun: st.Tun.Enabled, pid: core.PID, started: core.StartedAt, client: f.client, epoch: f.epoch, revision: f.revision}
 }
 
 func (a *App) stopping() bool {
@@ -273,11 +275,12 @@ func (a *App) startWithRecoveryLocked(ctx context.Context, intent func() restart
 		a.stopCoreRetry = nil
 	}
 	wanted := intent()
+	fence := a.runtimeFence()
 	p := plan(ctx)
 	if ctx.Err() != nil || a.stopping() {
 		return context.Canceled
 	}
-	if wanted.superseded(intent()) {
+	if wanted.superseded(intent()) || !fence.current(a) {
 		// Settings changes that still need a restart enqueue their own
 		// request. Never retire a newer or reconfigured instance here.
 		return context.Canceled
@@ -292,48 +295,52 @@ func (a *App) startWithRecoveryLocked(ctx context.Context, intent func() restart
 	// A mixed-only fallback may itself be a new process. Pin retries to
 	// that instance, not the one retired before it started.
 	now := intent()
-	if now.mode != wanted.mode || now.tun != wanted.tun || now.epoch != wanted.epoch {
+	if now.mode != wanted.mode || now.tun != wanted.tun || now.epoch != wanted.epoch || now.revision != wanted.revision {
 		return err
 	}
 	wanted = now
 	retry, cancel := context.WithCancel(a.ctx)
+	// Keep a single deferred restart. Its cancellation cannot recall a
+	// callback already waiting on startMu, so recheck inside that lock.
 	a.stopCoreRetry = cancel
-	go func() {
-		defer cancel()
-		for delay := 3 * time.Second; ; delay = min(delay*2, time.Minute) {
-			select {
-			case <-retry.Done():
-				return
-			case <-time.After(delay):
-			}
-			a.startMu.Lock()
-			if retry.Err() != nil {
-				a.startMu.Unlock()
-				return
-			}
-			done := a.stopping() || wanted.superseded(intent())
-			if !done {
-				next := plan(retry)
-				switch {
-				case retry.Err() != nil || a.stopping() || wanted.superseded(intent()) || !(next.required || next.recoverTun):
-					done = true
-				case next.serviceReady && !next.keepRunning:
-					// A failed launch belongs to the service supervisor. Don't
-					// tear down a working sidecar over and over on each tick.
-					next.fallback = nil
-					err := launch(retry, next)
-					done = !errors.Is(err, coremgr.ErrServiceStopPending) && !errors.Is(err, errServiceRestartDeferred)
-				}
-			}
-			if done {
-				a.stopCoreRetry = nil
-			}
-			a.startMu.Unlock()
-			if done {
-				return
+	fence = a.runtimeFence()
+	delay := 3 * time.Second
+	a.afterRuntime(workRestart, delay, func(j *runtimeJob) {
+		a.startMu.Lock()
+		defer a.startMu.Unlock()
+		if retry.Err() != nil || !j.current() {
+			return
+		}
+		done := a.stopping() || wanted.superseded(intent())
+		if !done && !fence.current(a) {
+			// The same fallback can be reconfigured while the helper is
+			// absent. Hand off a fresh probe, never launch on stale evidence.
+			fence = a.runtimeFence()
+			j.again(delay)
+			return
+		}
+		if !done {
+			next := plan(retry)
+			switch {
+			case retry.Err() != nil || !j.current() || a.stopping() || wanted.superseded(intent()) || !(next.required || next.recoverTun):
+				done = true
+			case !fence.current(a):
+				fence = a.runtimeFence()
+			case next.serviceReady && !next.keepRunning:
+				// Don't repeatedly tear down a working fallback on each tick.
+				next.fallback = nil
+				launchErr := launch(retry, next)
+				done = !errors.Is(launchErr, coremgr.ErrServiceStopPending) && !errors.Is(launchErr, errServiceRestartDeferred)
 			}
 		}
-	}()
+		if done {
+			a.stopCoreRetry = nil
+			cancel()
+			return
+		}
+		delay = min(delay*2, time.Minute)
+		j.again(delay)
+	})
 	log.Printf("core: privileged service restart deferred: %v", err)
 	return err
 }
@@ -559,6 +566,7 @@ type applyPlan struct {
 	retrySession         context.Context
 	attempt              int
 	retry                *applyRecovery
+	listener             *tunFence // captured before any unlocked recovery probe
 	activation           profiles.Activation
 }
 
@@ -585,6 +593,9 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	initial, routesOnly, explicit := plan.initial, plan.routesOnly, plan.explicit
 	retrySession, attempt, retry := plan.retrySession, plan.attempt, plan.retry
+	if plan.listener != nil && !plan.listener.current(a) {
+		return nil
+	}
 	c := a.core.Control()
 	a.refreshApplyEpoch(c)
 	if ctx.Err() != nil {
@@ -610,7 +621,9 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	}
 	// Automatic callers neither replace a running timer (which will read
 	// current settings) nor get a fresh budget after the circuit opens.
-	if !explicit && retry == nil && (a.applyRetry != nil || c != nil && a.applyPaused == c) {
+	st := a.settings.Get()
+	policy := a.runtimePolicyLocked(previous, c, st.Tun.Enabled)
+	if !explicit && retry == nil && policy.deferApply {
 		if routesOnly || retrySession != nil {
 			return nil
 		}
@@ -627,7 +640,6 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 		pending.conflicts, pending.failures = retry.conflicts, retry.failures
 		pending.receiptOnly = retry.receiptOnly
 	}
-	st := a.settings.Get()
 	var failed *profiles.Runtime
 	switching, sent, handled := false, false, false
 	defer func() {
@@ -748,6 +760,9 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	if ctx.Err() != nil || a.core.Control() != c || !a.profiles.CurrentGeneration(rt.Generation) {
 		return context.Canceled
 	}
+	if plan.listener != nil && !plan.listener.current(a) {
+		return nil
+	}
 	prevRuntime := a.runtimeConfig()
 	profileChanged := previous.ProfileUID != rt.ProfileUID || (prevRuntime != nil && prevRuntime.ContentHash != rt.ContentHash)
 	if !first && (profileChanged || previous.MixedPort != st.Clash.MixedPort || previous.Tun != in.Base.Tun.Enable) {
@@ -761,7 +776,20 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	a.retireApplyRetry(a.applyRetry)
 	a.clearApplyPause()
 	sent = true
-	res, err := a.sendApply(ctx, req, pending)
+	res, err := a.sendApplyFor(ctx, req, pending, plan.listener)
+	if plan.listener != nil && !plan.listener.current(a) {
+		// A saved route change can overtake the last IPC. Do not report
+		// ownership of that listener or blame a profile in the new intent.
+		err = context.Canceled
+	}
+	// Even a same-session reload of identical YAML replaces listener
+	// ownership. A lost acknowledgement revokes old repair authority too;
+	// read-only checks of that outstanding request do not keep advancing it.
+	if pending.outcome == applyCommitted || pending.outcome == applyUncertain && (retry == nil || pending.id != retry.id || pending.gate != retry.gate) {
+		a.reconcile.intent.Add(1)
+		a.setMixedCommit(coreapi.ApplyResponse{}, 0)
+		a.tunOwner, a.tunState = nil, nil
+	}
 	if err != nil {
 		var api *coreapi.APIError
 		if pending.outcome == applyRejected && errors.As(err, &api) && api.Status == 400 {
@@ -861,7 +889,7 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 	}
 	if selectionErr != nil {
 		a.notify(Notice{Level: "warning", Message: selectionErr.Error(), Page: "profiles"})
-		go a.retrySelections(c, rt.ProfileUID, now)
+		a.retrySelections(c, rt.ProfileUID, now)
 	}
 	if listenerErr != nil {
 		if retrySession == nil {
@@ -905,31 +933,33 @@ func (a *App) applyLocked(ctx context.Context, plan applyPlan) (result error) {
 // configuration to this same ready session, without restarting the process.
 // Bound retries so a permanent route conflict cannot cause endless reloads.
 func (a *App) retryTunListener(c *coreapi.Client, attempt int) {
-	epoch := a.tunEpoch.Load()
+	fence := a.tunFence()
 	session, owner := a.core.Checks()
-	if session == nil || owner != c || attempt >= 4 {
+	if session == nil || owner != c || fence.client != c || attempt >= 4 {
 		return
 	}
-	go func() {
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-session.Done():
-			return
-		case <-time.After((3 * time.Second) << attempt):
-		}
+	a.afterRuntime(workTun, (3*time.Second)<<attempt, func(j *runtimeJob) {
 		a.startMu.Lock()
 		defer a.startMu.Unlock()
-		if session.Err() != nil || !a.sameTun(c, epoch) {
+		if !j.current() || session.Err() != nil || !fence.current(a) || !a.sameTun(c, fence.epoch) {
 			return
 		}
-		if a.retryLiveTunLocked(c, session, attempt+1) {
-			return
-		}
-		if err := a.applyAttempt(a.ctx, nil, false, session, attempt+1); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("TUN: retry failed: %v", err)
-		}
-	}()
+		a.reconcileTunLocked(fence, session, attempt+1)
+	})
+}
+
+// A missing listener may require full Apply. Retain the original fence
+// across service preflight, peer resolution and the last applyMu handoff.
+func (a *App) reconcileTunLocked(fence tunFence, session context.Context, attempt int) {
+	if a.retryLiveTunLocked(fence, session, attempt) || !fence.current(a) {
+		return
+	}
+	a.primeApplyRoutes(a.ctx)
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	if err := a.applyLocked(a.ctx, applyPlan{retrySession: session, attempt: attempt, listener: &fence}); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("TUN: retry failed: %v", err)
+	}
 }
 
 // During BeginSwitch the client is hidden and proxy changes are deferred.
@@ -943,9 +973,14 @@ func (a *App) applyReadyProxy(st config.Settings) {
 
 func (a *App) watchReadySession(c *coreapi.Client) {
 	if session, owner := a.core.Checks(); session != nil && owner == c {
+		// A rejected switch starts new checks without replacing the live
+		// Mixed listener. Transfer its budget, not its obsolete callback.
+		if p := a.mixedRetry; p != nil && p.client == c && p.id == a.mixedID && !p.owner.current(a) {
+			a.armMixedRepair(p)
+		}
 		go a.et.watch(session, owner)
-		go a.watchTun(session, owner)
-		go a.watchMixed(session, owner)
+		a.watchTun(session, owner)
+		a.watchMixed(session, owner)
 	}
 }
 
@@ -992,26 +1027,42 @@ func (a *App) queueApply(routesOnly, explicit bool) {
 	if q.timer != nil {
 		q.timer.Stop()
 	}
-	var timer *time.Timer
-	timer = time.AfterFunc(300*time.Millisecond, func() {
+	fence := a.runtimeFence()
+	q.timer = a.afterRuntime(workDebounce, 300*time.Millisecond, func(timer *runtimeJob) {
+		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
+		defer cancel()
 		q.Lock()
-		if q.timer != timer {
+		prime := q.profile && q.timer == timer
+		q.Unlock()
+		if prime && fence.current(a) {
+			a.primeApplyRoutes(ctx)
+		}
+		// Claim only at the write lock. A simultaneous full Apply may have
+		// already consumed this work during generation or peer resolution.
+		a.applyMu.Lock()
+		q.Lock()
+		if q.timer != timer || !timer.current() {
 			q.Unlock()
+			a.applyMu.Unlock()
 			return
 		}
 		only, manual := !q.profile, q.explicit
 		q.timer, q.profile, q.explicit = nil, false, false
 		q.Unlock()
-		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
-		defer cancel()
-		if err := a.applyWithIntent(ctx, nil, only, nil, 0, nil, manual); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errApplyDeferred) {
+		if !fence.current(a) {
+			a.queueApply(only, manual)
+			a.applyMu.Unlock()
+			return
+		}
+		err := a.applyLocked(ctx, applyPlan{routesOnly: only, explicit: manual})
+		a.applyMu.Unlock()
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errApplyDeferred) {
 			if !only && a.rollbackRejectedApply(err) {
 				return
 			}
 			a.notifyErr("profiles", tr(a, "applyFailed"), err)
 		}
 	})
-	q.timer = timer
 }
 
 // restoreSelections selects again what the user selected in the current

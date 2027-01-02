@@ -45,55 +45,54 @@ func (a *App) watchTun(session context.Context, c *coreapi.Client) {
 	}
 	epoch := a.tunEpoch.Load()
 	next := time.Now().Add(tunSlowRetry)
-	tick := time.NewTicker(30 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-a.ctx.Done():
+	const interval = 30 * time.Second
+	a.afterRuntime(workCheckTun, interval, func(j *runtimeJob) {
+		if session.Err() != nil || !j.current() {
 			return
-		case <-session.Done():
-			return
-		case now := <-tick.C:
-			// A rejected settings change can advance the epoch without
-			// replacing the checks session. Discard old retry timing, not
-			// the only watcher for a still-live privileged core.
-			if current := a.tunEpoch.Load(); current != epoch {
-				epoch, next = current, now.Add(tunSlowRetry)
-			}
-			if a.startMu.TryLock() {
-				next = a.pollTunLocked(session, c, epoch, now, next)
-				a.startMu.Unlock()
-			}
 		}
-	}
+		now := time.Now()
+		// A rejected switch may advance the epoch but leave the same
+		// checks session alive. Renew the observation, not a retry burst.
+		if current := a.tunEpoch.Load(); current != epoch {
+			epoch, next = current, now.Add(tunSlowRetry)
+		}
+		if a.startMu.TryLock() {
+			if j.current() {
+				next = a.pollTunLocked(session, c, epoch, now, next)
+			}
+			a.startMu.Unlock()
+		}
+		if session.Err() == nil {
+			j.again(interval)
+		}
+	})
 }
 
 func (a *App) pollTunLocked(session context.Context, c *coreapi.Client, epoch uint64, now, next time.Time) time.Time {
-	if session.Err() != nil || !a.sameTun(c, epoch) {
+	fence := a.tunFence()
+	if session.Err() != nil || fence.epoch != epoch || fence.client != c || !a.sameTun(c, epoch) {
 		return next
 	}
 	if a.stopCoreRetry != nil {
 		return next // the deferred operation rechecks its own evidence, including DNS
 	}
 	if a.snapshot().Tun {
-		_ = a.recoverLiveTunLocked(c, epoch, false)
+		_ = a.recoverTunFor(fence, false)
 		return now.Add(tunSlowRetry)
 	}
 	if now.Before(next) {
 		a.applyMu.Lock()
 		defer a.applyMu.Unlock()
-		if session.Err() != nil || a.tunOwner != c || a.tunState == nil || a.applyRetry != nil || a.snapshot().Tun {
+		if session.Err() != nil || !fence.current(a) || a.tunOwner != c || a.tunState == nil || a.applyRetry != nil || a.snapshot().Tun {
 			return next
 		}
-		if a.checkLiveTun(a.tunState) == nil && session.Err() == nil && a.sameTun(c, epoch) {
+		if a.checkLiveTun(a.tunState) == nil && session.Err() == nil && fence.current(a) && a.sameTun(c, epoch) {
 			a.publishTunCheck(c, nil)
 		}
 		return next
 	}
 	// Use the exhausted attempt number: one repair, never another fast loop.
-	if !a.retryLiveTunLocked(c, session, 4) {
-		_ = a.applyAttempt(a.ctx, nil, false, session, 4)
-	}
+	a.reconcileTunLocked(fence, session, 4)
 	return now.Add(tunSlowRetry)
 }
 
@@ -137,8 +136,17 @@ func legacyTunCheck(session context.Context, c *coreapi.Client) error {
 // The wake timer may have expired while BeginSwitch hid Client(). Wait for
 // that apply first. Do not disturb a healthy device or a working mixed proxy.
 func (a *App) recoverLiveTunLocked(c *coreapi.Client, epoch uint64, wake bool) error {
+	f := a.tunFence()
+	if c != f.client || epoch != f.epoch {
+		return context.Canceled
+	}
+	return a.recoverTunFor(f, wake)
+}
+
+func (a *App) recoverTunFor(fence tunFence, wake bool) error {
+	c, epoch := fence.client, fence.epoch
 	a.applyMu.Lock()
-	if !a.sameTun(c, epoch) || a.tunOwner != c || a.applyRetry != nil {
+	if !fence.current(a) || !a.sameTun(c, epoch) || a.tunOwner != c || a.applyRetry != nil {
 		a.applyMu.Unlock()
 		return context.Canceled
 	}
@@ -155,7 +163,7 @@ func (a *App) recoverLiveTunLocked(c *coreapi.Client, epoch uint64, wake bool) e
 			return context.Canceled
 		}
 		return a.startWithRecoveryLocked(a.ctx, a.coreRestartIntent, a.launcher, func(ctx context.Context, p coreLaunchPlan) error {
-			if session.Err() != nil || !a.sameTun(c, epoch) {
+			if session.Err() != nil || !fence.current(a) || !a.sameTun(c, epoch) {
 				return context.Canceled
 			}
 			if !p.serviceReady {
@@ -177,7 +185,7 @@ func (a *App) recoverLiveTunLocked(c *coreapi.Client, epoch uint64, wake bool) e
 		return a.checkWakeDNS(session, want)
 	}
 	current := func() bool {
-		return session.Err() == nil && a.sameTun(c, epoch) && a.tunOwner == c && a.tunState == want && a.applyRetry == nil && a.snapshot().AppliedAt.Equal(previous.AppliedAt)
+		return session.Err() == nil && fence.current(a) && a.sameTun(c, epoch) && a.tunOwner == c && a.tunState == want && a.applyRetry == nil && a.snapshot().AppliedAt.Equal(previous.AppliedAt)
 	}
 	err := a.confirmTun(session, check)
 	a.applyMu.Lock()
@@ -225,13 +233,17 @@ func (a *App) recoverLiveTunLocked(c *coreapi.Client, epoch uint64, wake bool) e
 		if !errors.Is(latest, err) {
 			return errTunProbe
 		}
-		return a.reopenTun(ctx, c, epoch, 0)
+		return a.reopenTun(ctx, fence, 0)
 	})
 }
 
 // Called under startMu then applyMu. A transient IPC loss is not authority
 // to kill a process or to label an unconfirmed reopen successful.
-func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, attempt int) error {
+func (a *App) reopenTun(ctx context.Context, fence tunFence, attempt int) error {
+	c, epoch := fence.client, fence.epoch
+	if !fence.current(a) || !a.sameTun(c, epoch) {
+		return context.Canceled
+	}
 	want := a.tunState
 	if want == nil || want.Revision.ConfigHash == "" || want.Revision.AppliedAt.IsZero() {
 		return errTunProbe
@@ -240,7 +252,7 @@ func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, at
 	defer cancel()
 	a.note(diag.TunReopen, nil, 0, attempt+1)
 	res, err := c.ReopenTun(job, want.Revision)
-	if !a.sameTun(c, epoch) {
+	if !fence.current(a) || !a.sameTun(c, epoch) {
 		return context.Canceled
 	}
 	if err != nil {
@@ -272,7 +284,7 @@ func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, at
 		a.tunState = res.TunState
 		err = a.checkLiveTun(res.TunState)
 	}
-	if !a.sameTun(c, epoch) {
+	if !fence.current(a) || !a.sameTun(c, epoch) {
 		return context.Canceled
 	}
 	a.publishTunCheck(c, err)
@@ -286,16 +298,17 @@ func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, at
 
 // Recheck the exact listener before any destructive retry. Return false
 // only when the same ready session really needs a fresh apply.
-func (a *App) retryLiveTunLocked(c *coreapi.Client, session context.Context, attempt int) bool {
+func (a *App) retryLiveTunLocked(fence tunFence, session context.Context, attempt int) bool {
 	if a.stopCoreRetry != nil {
 		return true
 	}
-	epoch := a.tunEpoch.Load()
+	c, epoch := fence.client, fence.epoch
 	a.applyMu.Lock()
 	want, applied := a.tunState, a.snapshot().AppliedAt
 	current := func() bool {
 		s := a.snapshot()
-		return session.Err() == nil && a.sameTun(c, epoch) && a.tunOwner == c && a.tunState == want && !s.Tun && s.AppliedAt.Equal(applied) && a.applyRetry == nil
+		policy := a.runtimePolicyLocked(s, c, a.settings.Get().Tun.Enabled)
+		return policy.checkTun && session.Err() == nil && fence.current(a) && a.sameTun(c, epoch) && a.tunState == want && !s.Tun && s.AppliedAt.Equal(applied)
 	}
 	if !current() {
 		a.applyMu.Unlock()
@@ -340,7 +353,7 @@ func (a *App) retryLiveTunLocked(c *coreapi.Client, session context.Context, att
 		a.retryTunListener(c, attempt)
 		return true
 	}
-	if err := a.reopenTun(a.ctx, c, epoch, attempt); errors.Is(err, errServiceRestartDeferred) {
+	if err := a.reopenTun(a.ctx, fence, attempt); errors.Is(err, errServiceRestartDeferred) {
 		a.retryTunListener(c, attempt)
 	}
 	return true

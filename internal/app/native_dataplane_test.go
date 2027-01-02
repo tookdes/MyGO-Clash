@@ -242,6 +242,27 @@ rules:
 		t.Fatal(err)
 	}
 	check("startup", firstPort, 1, nodeA)
+	// Same process, same Checks context, identical YAML and listener port:
+	// only the intent generation distinguishes this replacement. Exercise
+	// the real IPC reload before testing the more obvious session switch.
+	prior := a.runtimeFence()
+	priorSession, _ := a.core.Checks()
+	beforeReload, err := prior.client.Health(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyConfig(ctx); err != nil {
+		t.Fatal("same-intent reload", err)
+	}
+	current := a.runtimeFence()
+	if prior.current(a) || current.intent <= prior.intent || prior.client != current.client || prior.session != current.session || priorSession.Err() != nil {
+		t.Fatal("reload was not fenced within the current session")
+	}
+	afterReload, err := current.client.Health(ctx)
+	if err != nil || afterReload.ConfigHash != beforeReload.ConfigHash || afterReload.AppliedAt.Equal(beforeReload.AppliedAt) || afterReload.ApplyGate == beforeReload.ApplyGate {
+		t.Fatal("same-YAML reload did not commit exactly one new revision", err)
+	}
+	check("same-session intent replacement", firstPort, 1, nodeA)
 	if err := a.selectProxy(ctx, "Route", nodeB.Name); err != nil {
 		t.Fatal(err)
 	}

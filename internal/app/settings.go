@@ -683,16 +683,30 @@ func (a *App) scheduleProxyRetry(enable bool) {
 	if a.proxyRetry != nil || a.ctx == nil || a.ctx.Err() != nil || a.isReleased() || (a.proxyLease == nil && a.setSysProxy == nil) || (enable && a.settings == nil) {
 		return
 	}
+	fence, rev := a.runtimeFence(), a.routeRevisions().Proxy
 	a.proxyRetryWait = min(max(time.Second, 2*a.proxyRetryWait), time.Minute)
-	var timer *time.Timer
-	timer = time.AfterFunc(a.proxyRetryWait, func() {
+	a.proxyRetry = a.afterRuntime(workProxy, a.proxyRetryWait, func(timer *runtimeJob) {
 		a.sysproxyMu.Lock()
 		defer a.sysproxyMu.Unlock()
-		if timer != a.proxyRetry {
+		if timer != a.proxyRetry || !timer.current() {
 			return
 		}
 		a.proxyRetry = nil
 		if a.ctx.Err() != nil || a.isReleased() {
+			return
+		}
+		if !fence.current(a) || rev != a.routeRevisions().Proxy {
+			// A stale timer may hand the outstanding lease back to the
+			// current owner, but may not write or resurrect its old PAC.
+			if enable && a.settings != nil {
+				if sp := a.settings.Get().SystemProxy; sp.Enabled && sp.Guard {
+					a.scheduleProxyRetry(true)
+					return
+				}
+			}
+			if a.proxyPending {
+				a.scheduleProxyRetry(false)
+			}
 			return
 		}
 		if enable {
@@ -704,7 +718,6 @@ func (a *App) scheduleProxyRetry(enable bool) {
 			_ = a.disableSystemProxy() // records the error and schedules the next attempt
 		}
 	})
-	a.proxyRetry = timer
 }
 
 func (a *App) stopProxyRetry() {
@@ -759,8 +772,9 @@ func (a *App) observeSystemProxy(read func() (sysproxy.Proxy, error)) {
 	if a.isReleased() || !a.lastSysApplied || !a.lastSysSpec.want.Enabled || a.proxyPending {
 		return
 	}
+	owner, rev := a.runtimeFence(), a.routeRevisions().Proxy
 	current, err := read()
-	if err != nil {
+	if err != nil || !owner.current(a) || rev != a.routeRevisions().Proxy {
 		return
 	}
 	active := a.lastSysSpec.want.Matches(current)
@@ -962,6 +976,15 @@ func (a *App) applySystemProxyLocked(st config.Settings, explicit bool) error {
 // Guard holds its write lock here. Never wait on sysproxyMu: Stop takes
 // those locks in the opposite order. A saved switch may precede Stop.
 func (a *App) repairSystemProxy(want sysproxy.Proxy) error {
+	return a.bindProxyRepair()(want)
+}
+
+func (a *App) bindProxyRepair() func(sysproxy.Proxy) error {
+	fence, revision := a.runtimeFence(), a.routeRevisions().Proxy
+	return func(want sysproxy.Proxy) error { return a.repairProxyFor(want, fence, revision) }
+}
+
+func (a *App) repairProxyFor(want sysproxy.Proxy, fence runtimeFence, revision uint64) error {
 	// A concurrent switch or observation takes precedence over this check.
 	if !a.sysproxyMu.TryLock() {
 		return context.Canceled
@@ -982,7 +1005,16 @@ func (a *App) repairSystemProxy(want sysproxy.Proxy) error {
 			return context.Canceled
 		}
 	}
+	if !fence.current(a) || revision != a.routeRevisions().Proxy {
+		return context.Canceled
+	}
 	err := a.sysproxyRepair(want)
+	// A native write already in flight cannot be recalled. Its lease is
+	// still tracked, but completion must not publish readiness for a newer
+	// owner. The serialized successor rechecks the current OS state.
+	if !fence.current(a) || revision != a.routeRevisions().Proxy {
+		return context.Canceled
+	}
 	if err != nil {
 		log.Printf("system proxy: guard repair failed: %v", err)
 	}
@@ -1012,7 +1044,7 @@ func (a *App) watchSystemProxy(spec sysProxySpec) {
 				a.notify(Notice{Level: "warning", Message: tr(a, "sysproxyFailed"), Detail: err.Error(), Page: "settings/network"})
 			}
 		}
-		a.guard.WatchWith(spec.want, time.Duration(spec.guardInterval)*time.Second, a.repairSystemProxy)
+		a.guard.WatchFenced(spec.want, time.Duration(spec.guardInterval)*time.Second, a.bindProxyRepair)
 	} else {
 		a.guard.Stop()
 	}

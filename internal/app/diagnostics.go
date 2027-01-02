@@ -18,7 +18,7 @@ import (
 // Record only typed facts at the point of failure. Never try to recover a
 // cause by parsing arbitrary text from profiles, providers or subprocesses.
 func (a *App) note(code diag.Code, err error, port, attempt int) {
-	d := diag.Detail{Session: a.snapshot().Core.Session, TunEpoch: a.tunEpoch.Load(), Port: port, Attempt: attempt}
+	d := diag.Detail{Session: a.snapshot().Core.Session, IntentGen: a.reconcile.intent.Load(), TunEpoch: a.tunEpoch.Load(), Port: port, Attempt: attempt}
 	var api *coreapi.APIError
 	if errors.As(err, &api) && api.Status >= 100 && api.Status <= 599 {
 		d.HTTPStatus = api.Status
@@ -97,6 +97,9 @@ type diagnosticReport struct {
 	Observed diagnosticRuntime
 	Recovery struct {
 		Available                       bool
+		IntentGen                       uint64
+		Phase                           string
+		Scheduled                       int
 		Failures, BindConflicts         int
 		DelaySeconds, MixedDelaySeconds int
 		ExpectedRoutes                  int
@@ -117,7 +120,19 @@ func (a *App) diagnosticReport() diagnosticReport {
 	r.Desired.Tun, r.Desired.SystemProxy, r.Desired.Guard = st.Tun.Enabled, st.SystemProxy.Enabled, st.SystemProxy.Guard
 	r.Desired.AllowLAN, r.Desired.MixedPort = st.Clash.AllowLAN, st.Clash.MixedPort
 	if a.applyMu.TryLock() {
+		f := a.runtimeFence()
+		s = a.snapshot()
+		r.Observed = diagnosticState(s)
 		r.Recovery.Available = true
+		r.Recovery.IntentGen = f.intent
+		r.Recovery.Phase = a.runtimePolicyLocked(s, f.client, st.Tun.Enabled).phase
+		a.reconcile.mu.Lock()
+		for _, job := range a.reconcile.jobs {
+			if job != nil {
+				r.Recovery.Scheduled++
+			}
+		}
+		a.reconcile.mu.Unlock()
 		p := a.applyRetry
 		if p == nil {
 			p = a.pausedProbe

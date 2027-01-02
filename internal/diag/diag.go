@@ -72,6 +72,7 @@ func (c Code) MarshalText() ([]byte, error) {
 // Detail is deliberately closed: no arbitrary metadata, payloads or paths.
 type Detail struct {
 	Session    uint64 `json:"session,omitempty"`
+	IntentGen  uint64 `json:"intentGen,omitempty"`
 	TunEpoch   uint64 `json:"tunEpoch,omitempty"`
 	Attempt    int    `json:"attempt,omitempty"`
 	Port       int    `json:"port,omitempty"`

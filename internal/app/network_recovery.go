@@ -32,20 +32,17 @@ func (a *App) watchServiceAvailability() {
 	if !serviceSupported() {
 		return
 	}
-	for wait := 3 * time.Second; ; wait = min(2*wait, 5*time.Minute) {
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-time.After(wait):
+	wait := 3 * time.Second
+	a.afterRuntime(workService, wait, func(j *runtimeJob) {
+		if !a.snapshot().TunAvailable && !a.svcUpdating.Load() && a.startMu.TryLock() {
+			if j.current() && !a.stopping() && a.stopCoreRetry == nil {
+				a.serviceForTun(a.ctx)
+			}
+			a.startMu.Unlock()
 		}
-		if a.snapshot().TunAvailable || a.svcUpdating.Load() || !a.startMu.TryLock() {
-			continue
-		}
-		if !a.stopping() && a.stopCoreRetry == nil {
-			a.serviceForTun(a.ctx)
-		}
-		a.startMu.Unlock()
-	}
+		wait = min(2*wait, 5*time.Minute)
+		j.again(wait)
+	})
 }
 
 // On macOS sing-tun publishes a temporary catch-all resolver. configd may

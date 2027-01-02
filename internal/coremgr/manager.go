@@ -94,12 +94,19 @@ func (m *Manager) State() State {
 // Control is available as soon as health answers, including after an
 // apply failure so the user can fix the profile without a process restart.
 func (m *Manager) Control() *coreapi.Client {
+	c, _ := m.ControlSession()
+	return c
+}
+
+// ControlSession captures both the process and readiness generation at
+// one linearization point. The session counter alone survives Stop/Start.
+func (m *Manager) ControlSession() (*coreapi.Client, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.wantRun {
-		return nil
+		return nil, m.state.Session
 	}
-	return m.client
+	return m.client, m.state.Session
 }
 
 // Checks binds a probe to the exact ready instance, not its reusable socket.

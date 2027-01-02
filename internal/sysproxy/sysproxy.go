@@ -262,7 +262,18 @@ func (g *Guard) WatchWith(want Proxy, interval time.Duration, write func(Proxy) 
 	g.watchWith(want, interval, Get, write, watchProxyChanges)
 }
 
+// WatchFenced binds a new write authority before every potentially slow
+// OS read. Keeping the watch alive preserves its contention and backoff
+// history even as the application replaces its core or configuration.
+func (g *Guard) WatchFenced(want Proxy, interval time.Duration, bind func() func(Proxy) error) {
+	g.watchBound(want, interval, Get, bind, watchProxyChanges)
+}
+
 func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy, error), write func(Proxy) error, listen func(context.Context) <-chan struct{}) {
+	g.watchBound(want, interval, read, func() func(Proxy) error { return write }, listen)
+}
+
+func (g *Guard) watchBound(want Proxy, interval time.Duration, read func() (Proxy, error), bind func() func(Proxy) error, listen func(context.Context) <-chan struct{}) {
 	if interval <= 0 {
 		g.Stop()
 		return
@@ -328,7 +339,7 @@ func (g *Guard) watchWith(want Proxy, interval time.Duration, read func() (Proxy
 			if ctx.Err() != nil {
 				return
 			}
-			previous, changed, err := g.reconcile(ctx, want, read, write)
+			previous, changed, err := g.reconcile(ctx, want, read, bind())
 			if ctx.Err() != nil {
 				return
 			}
