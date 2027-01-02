@@ -109,6 +109,7 @@ func Sweep(dir string) error {
 // protected journals, but have no independent service reaper on SIGKILL.
 func Bind(dir string) {
 	tun.ManageRedirect = openRedirect
+	tun.ManageLinkDNS = configureLinkDNS
 	tun.ManageRules = func(input []*netlink.Rule) (func() error, error) {
 		if len(input) == 0 {
 			return nil, nil

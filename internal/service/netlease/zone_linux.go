@@ -23,7 +23,7 @@ const (
 	busPath       = "/run/dbus/system_bus_socket"
 )
 
-var errNoFirewall = errors.New("netlease: firewalld is not running")
+var errBusServiceInactive = errors.New("netlease: system bus service inactive")
 
 // ZoneLease is serialized by the host's existing coalescing worker. Its
 // independent lock survives listener reloads but not the owner's SIGKILL.
@@ -100,17 +100,17 @@ func (z *ZoneLease) Sync(parent context.Context, dir string, want Device) error 
 	}()
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	api, err := connectFirewall(ctx)
+	service, err := connectService(ctx, firewallName, firewallPath)
 	if err != nil {
-		if errors.Is(err, errNoFirewall) {
+		if errors.Is(err, errBusServiceInactive) {
 			if _, statErr := os.Lstat(z.journal.path); errors.Is(statErr, os.ErrNotExist) {
 				return nil
 			}
 		}
 		return err
 	}
-	defer api.conn.Close()
-	return z.journal.reconcile(ctx, api, want)
+	defer service.conn.Close()
+	return z.journal.reconcile(ctx, &firewall{service}, want)
 }
 
 func recoverZone(dir string) error {
@@ -118,7 +118,9 @@ func recoverZone(dir string) error {
 	return z.Sync(context.Background(), dir, Device{})
 }
 
-type firewall struct {
+type firewall struct{ *systemService }
+
+type systemService struct {
 	conn   *dbus.Conn
 	object dbus.BusObject
 	id     string
@@ -127,18 +129,18 @@ type firewall struct {
 // Do not use the calling user's bus address or activate a sleeping service.
 // Dial, authentication, Hello and all calls share a hard deadline. Pin each
 // method to the unique owner so a restart cannot redirect a pending write.
-func connectFirewall(ctx context.Context) (*firewall, error) {
+func connectService(ctx context.Context, name string, path dbus.ObjectPath) (*systemService, error) {
 	raw, err := (&net.Dialer{}).DialContext(ctx, "unix", busPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, errNoFirewall
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ECONNREFUSED) {
+		return nil, errBusServiceInactive
 	}
 	if err != nil {
 		return nil, err
 	}
-	return authenticateFirewall(ctx, raw)
+	return authenticateService(ctx, raw, name, path)
 }
 
-func authenticateFirewall(ctx context.Context, raw net.Conn) (*firewall, error) {
+func authenticateService(ctx context.Context, raw net.Conn, name string, path dbus.ObjectPath) (*systemService, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := raw.SetDeadline(deadline); err != nil {
 			raw.Close()
@@ -150,7 +152,7 @@ func authenticateFirewall(ctx context.Context, raw net.Conn) (*firewall, error) 
 		raw.Close()
 		return nil, err
 	}
-	fail := func(err error) (*firewall, error) { conn.Close(); return nil, err }
+	fail := func(err error) (*systemService, error) { conn.Close(); return nil, err }
 	if err := conn.Auth([]dbus.Auth{dbus.AuthExternal("0")}); err != nil {
 		return fail(err)
 	}
@@ -159,10 +161,10 @@ func authenticateFirewall(ctx context.Context, raw net.Conn) (*firewall, error) 
 	}
 	var owner, id string
 	bus := conn.BusObject()
-	if err := bus.CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", dbus.FlagNoAutoStart, firewallName).Store(&owner); err != nil {
+	if err := bus.CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", dbus.FlagNoAutoStart, name).Store(&owner); err != nil {
 		var e dbus.Error
 		if errors.As(err, &e) && e.Name == "org.freedesktop.DBus.Error.NameHasNoOwner" {
-			return fail(errNoFirewall)
+			return fail(errBusServiceInactive)
 		}
 		return fail(err)
 	}
@@ -170,9 +172,9 @@ func authenticateFirewall(ctx context.Context, raw net.Conn) (*firewall, error) 
 		return fail(err)
 	}
 	if !strings.HasPrefix(owner, ":") || len(owner) > 255 || len(id) != 32 {
-		return fail(errZoneAmbiguous)
+		return fail(errors.New("netlease: invalid system bus identity"))
 	}
-	return &firewall{conn: conn, object: conn.Object(owner, firewallPath), id: id + owner}, nil
+	return &systemService{conn: conn, object: conn.Object(owner, path), id: id + owner}, nil
 }
 
 func (f *firewall) owner() string { return f.id }

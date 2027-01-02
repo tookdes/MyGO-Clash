@@ -25,6 +25,7 @@ type testFirewall struct {
 	mu            sync.Mutex
 	adds, removes int
 	confirmed     bool
+	resolved      testResolved
 	err           error
 }
 
@@ -92,18 +93,32 @@ func (f *testFirewall) serve(c net.Conn) error {
 			return err
 		}
 		method := m.Headers[dbus.FieldMember].Value()
-		var result string
+		var result any
 		switch method {
 		case "Hello":
 			result = ":1.15"
 		case "GetId":
 			result = busID
 		case "GetNameOwner":
-			if len(m.Body) != 1 || m.Body[0] != "org.fedoraproject.FirewallD1" {
+			if len(m.Body) != 1 {
+				return errors.New("malformed owner query")
+			}
+			switch m.Body[0] {
+			case "org.fedoraproject.FirewallD1":
+				result = ":1.42"
+			case "org.freedesktop.resolve1":
+				result = ":1.43"
+			default:
 				return errors.New("unexpected bus target")
 			}
-			result = ":1.42"
 		default:
+			if m.Headers[dbus.FieldDestination].Value() == ":1.43" {
+				result, err = f.resolved.call(m)
+				if err != nil {
+					return err
+				}
+				break
+			}
 			if m.Headers[dbus.FieldDestination].Value() != ":1.42" || m.Headers[dbus.FieldPath].Value() != dbus.ObjectPath("/org/fedoraproject/FirewallD1") || m.Headers[dbus.FieldInterface].Value() != "org.fedoraproject.FirewallD1.zone" || m.Flags&dbus.FlagNoAutoStart == 0 {
 				return errors.New("firewalld request not pinned to runtime owner")
 			}
@@ -113,8 +128,12 @@ func (f *testFirewall) serve(c net.Conn) error {
 			}
 		}
 		reply := dbus.Message{Type: dbus.TypeMethodReply, Headers: map[dbus.HeaderField]dbus.Variant{
-			dbus.FieldReplySerial: dbus.MakeVariant(m.Serial()), dbus.FieldSignature: dbus.MakeVariant(dbus.SignatureOf(result)),
-		}, Body: []any{result}}
+			dbus.FieldReplySerial: dbus.MakeVariant(m.Serial()),
+		}}
+		if result != nil {
+			reply.Headers[dbus.FieldSignature] = dbus.MakeVariant(dbus.SignatureOf(result))
+			reply.Body = []any{result}
+		}
 		if err := reply.EncodeTo(c, binary.LittleEndian); err != nil {
 			return err
 		}

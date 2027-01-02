@@ -1,8 +1,8 @@
-//go:build !linux
+//go:build !linux && !windows && !darwin
 
 package netlease
 
-// No service change on platforms that don't use Linux policy rules.
+// Non-desktop targets do not install a TUN helper.
 const ServiceRevision = 13
 
 func Bind(string)        {}

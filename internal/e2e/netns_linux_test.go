@@ -234,6 +234,25 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		}
 		st := waitService(t, client, true)
 		core := coreapi.New(client.Addr)
+		if redirect && i == 0 {
+			bad := strings.Replace(cfg, "mtu: 9000", "mtu: 8900", 1)
+			failed, err := core.Apply(ctx, coreapi.ApplyRequest{ID: rand.Text(), Config: bad})
+			if err != nil || !fw.resolved.mismatchInjected() || failed.TunState != nil || !failed.MixedChecked || failed.MixedPort != 17897 {
+				if data, e := os.ReadFile(service.Layout(testSlug).Logs + "/core.log"); e == nil {
+					t.Log(string(data))
+				}
+				t.Fatalf("expected only TUN to fail on DNS readback: %+v: %v", failed, err)
+			}
+			if _, err := net.InterfaceByName("mygo-ci0"); err == nil || len(table2022(t)) != 0 || !reflect.DeepEqual(policyRules(t), baseline) {
+				t.Fatal("DNS failure leaked a link, route or policy rule")
+			}
+			if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("DNS failure left an active lease", err)
+			}
+			nft.checkReleased(t)
+			fw.check(t, dir, 0, false)
+			t.Logf("LINKDNS_ROLLBACK %s: partial setup retired, Mixed healthy", variant)
+		}
 		res, err := core.Apply(ctx, coreapi.ApplyRequest{ID: rand.Text(), Config: cfg})
 		core.Close()
 		if err != nil || res.TunState == nil || res.TunState.Table != 2022 || res.TunState.Device != "mygo-ci0" || !res.MixedChecked || res.MixedError != "" {
@@ -282,6 +301,8 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		if redirect {
 			nft.checkActive(t)
 			fw.check(t, dir, i+1, true)
+			fw.resolved.check(t, i+2, dev.Index, res.TunState.Addresses)
+			t.Logf("LINKDNS_BOUND %s %s: verified simulated resolved settings on current ifindex", variant, scenario)
 		}
 		t.Logf("%s: real TUN TCP/UDP through service core %d", variant, st.CorePID)
 		if crash {

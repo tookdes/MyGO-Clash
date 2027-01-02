@@ -156,27 +156,202 @@ index 87327a4..9a8c813 100644
 @@ -98 +98 @@ func (r *autoRedirect) nftablesCreateLocalAddressSets(
 -		updateAddresses6 := common.Filter(localAddresses, func(it netip.Prefix) bool {
 +		updateAddresses6 := common.Filter(lastAddresses, func(it netip.Prefix) bool {
+diff --git a/tun_darwin.go b/tun_darwin.go
+index bf1739a..af76803 100644
+--- a/tun_darwin.go
++++ b/tun_darwin.go
+@@ -47,0 +48,2 @@ type NativeTun struct {
++	closeOnce       sync.Once
++	closeErr        error
+@@ -117,0 +120 @@ func New(options Options) (Tun, error) {
++		unix.CloseOnExec(tunFd)
+@@ -187,6 +190,9 @@ func (t *NativeTun) Close() error {
+-	defer flushDNSCache(t.options.Logger)
+-	dnsErr := common.Close(t.dnsRegistration)
+-	t.stopFd.Stop()
+-	err := t.tunFile.Close()
+-	t.stopFd.Close()
+-	return E.Errors(dnsErr, err)
++	t.closeOnce.Do(func() {
++		defer flushDNSCache(t.options.Logger)
++		dnsErr := common.Close(t.dnsRegistration)
++		t.stopFd.Stop()
++		err := t.tunFile.Close()
++		t.stopFd.Close()
++		t.closeErr = E.Errors(dnsErr, err)
++	})
++	return t.closeErr
+@@ -242,0 +249,9 @@ func create(tunFd int, ifIndex int, name string, options Options) error {
++	// SYSPROTO_CONTROL / UTUN_OPT_IFNAME: configuration must address
++	// the link allocated to our control socket, not just an input name.
++	actual, err := unix.GetsockoptString(tunFd, 2, 2)
++	if err != nil {
++		return os.NewSyscallError("UTUN_OPT_IFNAME", err)
++	}
++	if actual != name {
++		return errors.New("unexpected utun interface name")
++	}
+@@ -337,0 +353,4 @@ func create(tunFd int, ifIndex int, name string, options Options) error {
++		iface, err := net.InterfaceByName(actual)
++		if err != nil {
++			return err
++		}
+@@ -340 +359 @@ func create(tunFd int, ifIndex int, name string, options Options) error {
+-				err = addRoute(routeRange, gateway4)
++				err = addRoute(iface, routeRange, gateway4)
+@@ -342 +361 @@ func create(tunFd int, ifIndex int, name string, options Options) error {
+-				err = addRoute(routeRange, gateway6)
++				err = addRoute(iface, routeRange, gateway6)
+@@ -518 +537 @@ func useSocket(domain, typ, proto int, block func(socketFd int) error) error {
+-func addRoute(destination netip.Prefix, gateway netip.Addr) error {
++func addRoute(iface *net.Interface, destination netip.Prefix, gateway netip.Addr) error {
+@@ -519,0 +539 @@ func addRoute(destination netip.Prefix, gateway netip.Addr) error {
++		Index:   iface.Index,
+@@ -537,0 +558,6 @@ func addRoute(destination netip.Prefix, gateway netip.Addr) error {
++	// Explicit RTAX_IFP prevents gateway overlap from selecting a foreign
++	// interface. Keep the routes global (do not add RTF_IFSCOPE).
++	for len(routeMessage.Addrs) <= syscall.RTAX_IFP {
++		routeMessage.Addrs = append(routeMessage.Addrs, nil)
++	}
++	routeMessage.Addrs[syscall.RTAX_IFP] = &route.LinkAddr{Index: iface.Index, Name: iface.Name}
 diff --git a/tun_linux.go b/tun_linux.go
-index 91d4814..dfb09af 100644
+index 91d4814..8821326 100644
 --- a/tun_linux.go
 +++ b/tun_linux.go
-@@ -30,0 +31,4 @@ var _ LinuxTUN = (*NativeTun)(nil)
+@@ -30,0 +31,8 @@ var _ LinuxTUN = (*NativeTun)(nil)
 +// ManageRules, if installed before opening any device, owns both creation
 +// and removal. Never run the priority-range sweep for a managed listener.
 +var ManageRules func([]*netlink.Rule) (release func() error, err error)
 +
-@@ -31,0 +36 @@ type NativeTun struct {
++// ManageLinkDNS binds only the newly opened TUN's kernel index. It must
++// finish before Close can allow a subsequent device to reuse the name.
++var ManageLinkDNS func(name string, index int, servers []netip.Addr) error
++
+@@ -31,0 +40 @@ type NativeTun struct {
 +	releaseRules      func() error
-@@ -946,0 +952,5 @@ func (t *NativeTun) setRules() error {
+@@ -67 +76,4 @@ func New(options Options) (Tun, error) {
+-			return nil, E.Errors(err, unix.Close(tunFd))
++			if ManageRules != nil {
++				return nil, E.Errors(err, nativeTun.Close())
++			}
++			return nil, E.Errors(err, nativeTun.tunFile.Close())
+@@ -276 +288 @@ func open(name string, vnetHdr bool) (int, error) {
+-	fd, err := unix.Open(controlPath, unix.O_RDWR, 0)
++	fd, err := unix.Open(controlPath, unix.O_RDWR|unix.O_CLOEXEC, 0)
+@@ -288,0 +301,3 @@ func open(name string, vnetHdr bool) (int, error) {
++	if ManageRules != nil {
++		ifr.flags |= unix.IFF_TUN_EXCL
++	}
+@@ -297,0 +313,4 @@ func open(name string, vnetHdr bool) (int, error) {
++	if ManageRules != nil && unix.ByteSliceToString(ifr.name[:]) != name {
++		unix.Close(fd)
++		return -1, unix.EINVAL
++	}
+@@ -395 +414,3 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
+-		_ = t.unsetRoute0(tunLink)
++		if ManageRules == nil {
++			_ = t.unsetRoute0(tunLink)
++		}
+@@ -409,0 +431,7 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
++		if ManageLinkDNS != nil {
++			servers, err := t.options.DNSServerAddress()
++			if err != nil {
++				return err
++			}
++			return ManageLinkDNS(t.options.Name, tunLink.Attrs().Index, servers)
++		}
+@@ -448,0 +477,6 @@ func (t *NativeTun) Close() error {
++	if ManageRules != nil {
++		// IFF_TUN_EXCL gives this fd a private non-persistent link. The
++		// kernel retires its addresses and routes, resolved its per-link
++		// DNS. Never look up a replacement by name or revert foreign DNS.
++		return E.Errors(t.unsetRules(), common.Close(common.PtrOrNil(t.tunFile)))
++	}
+@@ -946,0 +981,5 @@ func (t *NativeTun) setRules() error {
 +	if ManageRules != nil {
 +		var err error
 +		t.releaseRules, err = ManageRules(t.rules())
 +		return err
 +	}
-@@ -984,0 +995,6 @@ func (t *NativeTun) unsetRules() error {
+@@ -984,0 +1024,6 @@ func (t *NativeTun) unsetRules() error {
 +	if ManageRules != nil {
 +		if t.releaseRules == nil {
 +			return nil
 +		}
 +		return t.releaseRules()
 +	}
+diff --git a/tun_windows.go b/tun_windows.go
+index bdd1c73..f4d8beb 100644
+--- a/tun_windows.go
++++ b/tun_windows.go
+@@ -9,0 +10 @@ import (
++	"strings"
+@@ -41,0 +43,4 @@ type NativeTun struct {
++// CheckAdapterName rejects conflicting friendly names before the driver
++// can rename an unrelated interface. Creation must still be exclusive.
++var CheckAdapterName func(string) error
++
+@@ -46,3 +51,2 @@ func New(options Options) (WinTun, error) {
+-	adapter, err := wintun.CreateAdapter(options.Name, TunnelType, generateGUIDByDeviceName(options.Name))
+-	if err != nil {
+-		if !errors.Is(err, os.ErrExist) {
++	if CheckAdapterName != nil {
++		if err := CheckAdapterName(options.Name); err != nil {
+@@ -51,5 +55,6 @@ func New(options Options) (WinTun, error) {
+-		createErr := err
+-		adapter, err = wintun.OpenAdapter(options.Name)
+-		if err != nil {
+-			return nil, E.Errors(E.Cause(createErr, "create adapter"), E.Cause(err, "open existing adapter"))
+-		}
++	}
++	adapter, err := wintun.CreateAdapter(options.Name, TunnelType, generateGUIDByDeviceName(options.Name))
++	if err != nil {
++		// Opening a same-name adapter would overwrite another owner's DNS,
++		// addresses and routes, and Close would not delete that adapter.
++		return nil, E.Cause(err, "create exclusive adapter")
+@@ -62,0 +68 @@ func New(options Options) (WinTun, error) {
++		_ = adapter.Close()
+@@ -69,3 +75,3 @@ func New(options Options) (WinTun, error) {
+-		session.End()
+-		adapter.Close()
+-		return nil, err
++		// configure may already own a dynamic WFP session with active
++		// filters. Use exactly the same teardown as a normal close.
++		return nil, E.Errors(err, nativeTun.Close())
+@@ -77,0 +84,7 @@ func (t *NativeTun) configure() error {
++	row, err := luid.Interface()
++	if err != nil {
++		return E.Cause(err, "verify adapter identity")
++	}
++	if luid == 0 || row.InterfaceLUID != luid || !strings.EqualFold(row.Alias(), t.options.Name) {
++		return errors.New("unexpected tun adapter identity")
++	}
+@@ -130,4 +143,13 @@ func (t *NativeTun) configure() error {
+-			if routeRange.Addr().Is4() {
+-				err = luid.AddRoute(routeRange, gateway4, 0)
+-			} else {
+-				err = luid.AddRoute(routeRange, gateway6, 0)
++			gateway := gateway4
++			if !routeRange.Addr().Is4() {
++				gateway = gateway6
++			}
++			if err := luid.AddRoute(routeRange, gateway, 0); err != nil {
++				// A duplicate is harmless only if the exact route on this
++				// adapter already exists. Never hide a failure with a later add.
++				if errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
++					if _, check := luid.Route(routeRange, gateway); check == nil {
++						continue
++					}
++				}
++				return E.Cause(err, "add tun route")
+@@ -135,3 +156,0 @@ func (t *NativeTun) configure() error {
+-		}
+-		if err != nil {
+-			return err
+@@ -576 +594,0 @@ func (t *NativeTun) Close() error {
+-		t.adapter.Close()
+@@ -578 +596 @@ func (t *NativeTun) Close() error {
+-			winsys.FwpmEngineClose0(t.fwpmSession)
++			err = winsys.FwpmEngineClose0(t.fwpmSession)
+@@ -579,0 +598 @@ func (t *NativeTun) Close() error {
++		t.adapter.Close()

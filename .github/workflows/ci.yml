@@ -88,7 +88,15 @@ jobs:
               echo "::error::${stack}: isolated TUN test failed or did not run"
               failed=1
             fi
+            if [[ "$stack" == *-nft ]] && ! grep -q "LINKDNS_ROLLBACK $stack:" "$stack.log"; then
+              echo "::error::${stack}: missing rollback after DNS readback mismatch"
+              failed=1
+            fi
             for scenario in owner-exit core-kill service-restart; do
+              if [[ "$stack" == *-nft ]] && ! grep -q "LINKDNS_BOUND $stack $scenario:" "$stack.log"; then
+                echo "::error::${stack}: missing per-link resolved readback for ${scenario}"
+                failed=1
+              fi
               if [[ "$stack" == *-nft ]] && ! grep -q "ZONELEASE_CLEAN $stack $scenario:" "$stack.log"; then
                 echo "::error::${stack}: missing firewalld test-bus recovery after ${scenario}"
                 failed=1
@@ -138,6 +146,11 @@ jobs:
         run: go vet -mod=readonly -tags=with_gvisor ./...
       - name: Test all packages natively
         run: go test -mod=readonly -tags=with_gvisor -count=1 -shuffle=on -timeout=${{ matrix.timeout }} ./...
+      # Uses real CoreFoundation values, but replaces the dynamic store
+      # boundary. Do not run tests that publish a resolver on the runner.
+      - name: Verify temporary macOS DNS registration and release
+        if: runner.os == 'macOS'
+        run: go test -mod=readonly -count=1 -v -run '^Test(DNSDictionary|DNSRegistrationLifecycle)$' github.com/metacubex/sing-tun/internal/systemconfiguration
       - name: Vet native OS ARM64 target
         if: runner.os != 'Linux'
         env:

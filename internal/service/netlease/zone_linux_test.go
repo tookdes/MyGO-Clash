@@ -17,7 +17,7 @@ func TestFirewallCommandTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, err := authenticateFirewall(ctx, raw); done <- err }()
+	go func() { _, err := authenticateService(ctx, raw, firewallName, firewallPath); done <- err }()
 	select {
 	case err := <-done:
 		if err == nil {

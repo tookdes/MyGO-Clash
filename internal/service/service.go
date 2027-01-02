@@ -75,8 +75,10 @@ const (
 // and backs off independent DNS and controller repairs.
 // Revision 13 keeps DNS repair bound to its committed resolver even
 // after a failed publication, and samples both sockets during backoff.
-// Revision 14 on Linux requires crash recovery of the service core's policy
-// rules. Other platforms keep their existing helper and wire contract.
+// Revision 14 on Linux requires crash recovery of service policy rules.
+// Revision 15 adds socket-owned redirect tables, firewalld recovery and
+// per-link resolver ownership. Windows and macOS revision 14 require
+// exclusive Wintun and utun identity checks before configuring a device.
 const Revision = netlease.ServiceRevision
 
 // Status describes the service.
