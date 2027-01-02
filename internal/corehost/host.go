@@ -144,9 +144,11 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 		return fmt.Errorf("core home: %w", err)
 	}
 	boot.Home = abs
+	var leaseDir string
 	if boot.Mode == "service" {
-		netlease.Bind(filepath.Dir(boot.Socket))
+		leaseDir = filepath.Dir(boot.Socket)
 	}
+	netlease.Bind(leaseDir)
 	if err := os.MkdirAll(boot.Home, 0o700); err != nil {
 		return err
 	}

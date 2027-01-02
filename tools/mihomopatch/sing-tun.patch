@@ -1,3 +1,161 @@
+diff --git a/redirect_linux.go b/redirect_linux.go
+index fc160ec..30797e7 100644
+--- a/redirect_linux.go
++++ b/redirect_linux.go
+@@ -8,0 +9 @@ import (
++	"sync"
+@@ -20,0 +22,4 @@ import (
++// ManageRedirect is installed once before opening a device. The returned
++// table is owned by the lasting socket; never clean it up by table name.
++var ManageRedirect func() (*nftables.Conn, *nftables.Table, error)
++
+@@ -21,0 +27,2 @@ type autoRedirect struct {
++	nftMu                  sync.Mutex
++	nftOwner               *nftables.Conn
+@@ -87,0 +95,3 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
++		if ManageRedirect != nil && !r.useNFTables {
++			return nil, E.New("auto redirect requires socket-owned nftables; refusing unowned iptables fallback")
++		}
+@@ -137 +147,3 @@ func (r *autoRedirect) Start() error {
+-		r.cleanupNFTables()
++		if ManageRedirect == nil {
++			r.cleanupNFTables()
++		}
+diff --git a/redirect_nftables.go b/redirect_nftables.go
+index e6af794..75447e3 100644
+--- a/redirect_nftables.go
++++ b/redirect_nftables.go
+@@ -19,3 +19,29 @@ func (r *autoRedirect) setupNFTables() error {
+-	nft, err := nftables.New()
+-	if err != nil {
+-		return err
++	r.nftMu.Lock()
++	defer r.nftMu.Unlock()
++	if r.nftOwner != nil {
++		return unix.EBUSY
++	}
++	var nft *nftables.Conn
++	var table *nftables.Table
++	var err error
++	if ManageRedirect != nil {
++		nft, table, err = ManageRedirect()
++		if err != nil {
++			return err
++		}
++		r.tableName = table.Name
++		defer func() {
++			if r.nftOwner == nil {
++				_ = nft.CloseLasting()
++			}
++		}()
++	} else {
++		nft, err = nftables.New()
++		if err != nil {
++			return err
++		}
++		defer nft.CloseLasting()
++		table = nft.AddTable(&nftables.Table{
++			Name:   r.tableName,
++			Family: nftables.TableFamilyINet,
++		})
+@@ -23,6 +48,0 @@ func (r *autoRedirect) setupNFTables() error {
+-	defer nft.CloseLasting()
+-
+-	table := nft.AddTable(&nftables.Table{
+-		Name:   r.tableName,
+-		Family: nftables.TableFamilyINet,
+-	})
+@@ -270,3 +290,5 @@ func (r *autoRedirect) setupNFTables() error {
+-	err = r.configureOpenWRTFirewall4(nft, false)
+-	if err != nil {
+-		return err
++	if ManageRedirect == nil {
++		err = r.configureOpenWRTFirewall4(nft, false)
++		if err != nil {
++			return err
++		}
+@@ -279,0 +302,3 @@ func (r *autoRedirect) setupNFTables() error {
++	if ManageRedirect != nil {
++		r.nftOwner = nft
++	}
+@@ -281,2 +306 @@ func (r *autoRedirect) setupNFTables() error {
+-		err = r.nftablesUpdateLocalAddressSet()
+-		if err != nil {
++		if err := r.nftablesUpdateLocalAddressSet(); err != nil {
+@@ -289 +313,2 @@ func (r *autoRedirect) setupNFTables() error {
+-// TODO; test is this works
++// Serialize complete update batches with Close. A callback already copied
++// by the monitor must never reopen a transient socket after the lease ends.
+@@ -290,0 +316,5 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
++	r.nftMu.Lock()
++	defer r.nftMu.Unlock()
++	if ManageRedirect != nil && r.nftOwner == nil {
++		return nil
++	}
+@@ -299,3 +329,8 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
+-	nft, err := nftables.New()
+-	if err != nil {
+-		return err
++	nft := r.nftOwner
++	if nft == nil {
++		var err error
++		nft, err = nftables.New()
++		if err != nil {
++			return err
++		}
++		defer nft.CloseLasting()
+@@ -303 +337,0 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
+-	defer nft.CloseLasting()
+@@ -311,0 +346,3 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
++	if err := nft.Flush(); err != nil {
++		return err
++	}
+@@ -313 +350 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
+-	return nft.Flush()
++	return nil
+@@ -317,3 +354,13 @@ func (r *autoRedirect) nftablesUpdateRouteAddressSet() error {
+-	nft, err := nftables.New()
+-	if err != nil {
+-		return err
++	r.nftMu.Lock()
++	defer r.nftMu.Unlock()
++	nft := r.nftOwner
++	if nft == nil {
++		if ManageRedirect != nil {
++			return nil
++		}
++		var err error
++		nft, err = nftables.New()
++		if err != nil {
++			return err
++		}
++		defer nft.CloseLasting()
+@@ -321 +367,0 @@ func (r *autoRedirect) nftablesUpdateRouteAddressSet() error {
+-	defer nft.CloseLasting()
+@@ -333,0 +380,2 @@ func (r *autoRedirect) cleanupNFTables() {
++	r.nftMu.Lock()
++	defer r.nftMu.Unlock()
+@@ -335,0 +384,10 @@ func (r *autoRedirect) cleanupNFTables() {
++		r.networkListener = nil
++	}
++	if ManageRedirect != nil {
++		if r.nftOwner != nil {
++			if err := r.nftOwner.CloseLasting(); err != nil {
++				r.logger.Error("release nftables owner: ", err)
++			}
++			r.nftOwner = nil
++		}
++		return
+diff --git a/redirect_nftables_rules.go b/redirect_nftables_rules.go
+index 87327a4..9a8c813 100644
+--- a/redirect_nftables_rules.go
++++ b/redirect_nftables_rules.go
+@@ -78 +78 @@ func (r *autoRedirect) nftablesCreateLocalAddressSets(
+-		updateAddresses4 := common.Filter(localAddresses, func(it netip.Prefix) bool {
++		updateAddresses4 := common.Filter(lastAddresses, func(it netip.Prefix) bool {
+@@ -98 +98 @@ func (r *autoRedirect) nftablesCreateLocalAddressSets(
+-		updateAddresses6 := common.Filter(localAddresses, func(it netip.Prefix) bool {
++		updateAddresses6 := common.Filter(lastAddresses, func(it netip.Prefix) bool {
 diff --git a/tun_linux.go b/tun_linux.go
 index 91d4814..dfb09af 100644
 --- a/tun_linux.go

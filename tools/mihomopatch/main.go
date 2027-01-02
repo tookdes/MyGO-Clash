@@ -21,8 +21,8 @@ type dependency struct {
 var dependencies = []dependency{
 	{"github.com/metacubex/mihomo", "v1.19.36", ".deps/mihomo-v1.19.36-p0", "reload.patch",
 		"h1:5HTrhw5wjyQJP2QHD/e2lM1KfPJjlOnXpr3sbbjLDxU=", "h1:GIyoCW2dNCAI0J7YQwxRqv7Vp1VDodxEppK3lQHojnQ="},
-	{"github.com/metacubex/sing-tun", "v0.4.30", ".deps/sing-tun-v0.4.30-p1", "sing-tun.patch",
-		"h1:I2uduvwspsREhnEJ3PAOZKE/tIYgwy2TN/ipPWTBjNA=", "h1:VKxlyWilOM7GOcAcGu7tqgRPWnxmwvui1Gd1y4XKJhM="},
+	{"github.com/metacubex/sing-tun", "v0.4.30", ".deps/sing-tun-v0.4.30-p1b", "sing-tun.patch",
+		"h1:I2uduvwspsREhnEJ3PAOZKE/tIYgwy2TN/ipPWTBjNA=", "h1:57lFIcIF3C+do5Xh2DRvE5snbZaBkHVCUK7E5/bzgrY="},
 }
 
 func main() {

@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -138,14 +139,19 @@ func policyRules(t *testing.T) []netlink.Rule {
 }
 
 func TestLinuxIsolatedTUN(t *testing.T) {
-	stack := os.Getenv("MYGO_NETNS_STACK")
-	if stack == "" {
+	variant := os.Getenv("MYGO_NETNS_STACK")
+	stack, redirect := strings.CutSuffix(variant, "-nft")
+	if variant == "" {
 		t.Skip("run only in the isolated CI container")
 	}
 	if !sandbox() || os.Getpid() != 1 || (stack != "gvisor" && stack != "system") {
 		t.Fatal("refusing to change networking outside the isolated test container")
 	}
 	isolatedGateway(t)
+	var nft *redirectFixture
+	if redirect {
+		nft = newRedirectFixture(t)
+	}
 	// Same priority and family as an installed rule. The old range sweep
 	// removed this unrelated entry even on a clean start.
 	foreign := netlink.NewRule()
@@ -192,12 +198,12 @@ tun:
   mtu: 9000
   auto-route: true
   auto-detect-interface: false
-  auto-redirect: false
+  auto-redirect: %t
   iproute2-table-index: 2022
   route-address: ['198.51.100.10/32']
 proxies: [%s]
 rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
-`, stack, node.YAML())
+`, stack, redirect, node.YAML())
 	for _, scenario := range []string{"owner-exit", "core-kill", "service-restart"} {
 		crash := scenario != "owner-exit"
 		owner := exec.CommandContext(ctx, "/e2e", "fixture-owner")
@@ -271,7 +277,10 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		if err := node.Datagram(ctx, "", dst); err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("%s: real TUN TCP/UDP through service core %d", stack, st.CorePID)
+		if redirect {
+			nft.checkActive(t)
+		}
+		t.Logf("%s: real TUN TCP/UDP through service core %d", variant, st.CorePID)
 		if crash {
 			proc, err := os.FindProcess(st.CorePID)
 			if err != nil {
@@ -306,6 +315,9 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 				if len(policyRules(t)) <= len(baseline) {
 					t.Fatal("restart fixture did not leave any policy debt")
 				}
+				if redirect {
+					nft.checkReleased(t) // before any service can perform a sweep
+				}
 				server = launch()
 				client = service.NewClient(testSlug)
 			}
@@ -331,6 +343,10 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s failed to retire the journal: %v", scenario, err)
 		}
-		t.Logf("NETLEASE_CLEAN %s %s: %d -> %d -> %d, foreign priority 9000 preserved", stack, scenario, len(baseline), len(active), len(baseline))
+		if redirect {
+			nft.checkReleased(t)
+			t.Logf("NFTLEASE_CLEAN %s %s: redirected TCP counted; both foreign tables preserved", variant, scenario)
+		}
+		t.Logf("NETLEASE_CLEAN %s %s: %d -> %d -> %d, foreign priority 9000 preserved", variant, scenario, len(baseline), len(active), len(baseline))
 	}
 }

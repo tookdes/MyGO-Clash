@@ -5,7 +5,7 @@ go 1.27.3
 // Prepare the verified local copy with `go run ./tools/mihomopatch`.
 replace github.com/metacubex/mihomo v1.19.36 => ./.deps/mihomo-v1.19.36-p0
 
-replace github.com/metacubex/sing-tun v0.4.30 => ./.deps/sing-tun-v0.4.30-p1
+replace github.com/metacubex/sing-tun v0.4.30 => ./.deps/sing-tun-v0.4.30-p1b
 
 require (
 	github.com/dop251/goja v0.0.0-20261004200024-481fdb442bb4
@@ -17,6 +17,7 @@ require (
 	github.com/metacubex/chi v0.1.1
 	github.com/metacubex/http v0.1.8
 	github.com/metacubex/mihomo v1.19.36
+	github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb
 	github.com/metacubex/sing-tun v0.4.30
 	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181
 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
@@ -108,7 +109,6 @@ require (
 	github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9 // indirect
 	github.com/metacubex/mlkem v0.1.0 // indirect
 	github.com/metacubex/naiveproxy-go v0.0.0-20261223031852-b6ff08cb6b1f // indirect
-	github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb // indirect
 	github.com/metacubex/qpack v0.6.0 // indirect
 	github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4 // indirect
 	github.com/metacubex/randv2 v0.2.0 // indirect

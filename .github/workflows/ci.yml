@@ -78,7 +78,7 @@ jobs:
           printf 'FROM scratch\nCOPY e2e /e2e\nENTRYPOINT ["/e2e"]\n' > Dockerfile
           docker build --network none -t mygo-netns-ci .
           failed=0
-          for stack in gvisor system; do
+          for stack in gvisor system gvisor-nft system-nft; do
             if ! docker run --rm --network none --cap-drop ALL --cap-add NET_ADMIN \
               --device /dev/net/tun --security-opt no-new-privileges --pids-limit 256 \
               --tmpfs /tmp:rw,nosuid,nodev --env HOME=/tmp \
@@ -89,6 +89,10 @@ jobs:
               failed=1
             fi
             for scenario in owner-exit core-kill service-restart; do
+              if [[ "$stack" == *-nft ]] && ! grep -q "NFTLEASE_CLEAN $stack $scenario:" "$stack.log"; then
+                echo "::error::${stack}: missing redirect traffic or socket-owner cleanup after ${scenario}"
+                failed=1
+              fi
               if ! grep -q "NETLEASE_CLEAN $stack $scenario:" "$stack.log"; then
                 echo "::error::${stack}: missing clean policy baseline after ${scenario}"
                 failed=1

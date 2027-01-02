@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const ServiceRevision = 14
+const ServiceRevision = 15
 
 // Use the root-only /run service directory, not a configuration/provider
 // directory. Its lifetime matches the kernel policy database across service
@@ -82,10 +82,14 @@ func Sweep(dir string) error {
 	return recoverRules(l)
 }
 
-// Bind runs once in the service's child before accepting IPC. Route decisions
-// still come from sing-tun; it delegates only policy-rule installation and
-// release. A stale double Close cannot release a replacement listener.
+// Bind runs once in the child before accepting IPC. Auto-redirect always
+// needs kernel ownership, including in an elevated standalone process.
+// Only service children have a protected directory for policy-rule recovery.
 func Bind(dir string) {
+	tun.ManageRedirect = openRedirect
+	if dir == "" {
+		return
+	}
 	tun.ManageRules = func(input []*netlink.Rule) (func() error, error) {
 		if len(input) == 0 {
 			return nil, nil
