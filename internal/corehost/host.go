@@ -175,8 +175,10 @@ func Serve(boot coreapi.Bootstrap, stdin io.Reader) error {
 	// binary (upgrade) or the process (restart) behind the app's back.
 	route.SetEmbedMode(true)
 	route.Register(h.routes)
+	// ReCreateServer launches goroutines. Finish logging before the first
+	// apply can change Mihomo's unsynchronized global log level.
+	log.Infoln("MyGO-Clash core %s (mihomo %s) starting IPC at %s", AppVersion, C.Version, boot.Socket)
 	h.startIPC()
-	log.Infoln("MyGO-Clash core %s (mihomo %s) serving %s", AppVersion, C.Version, boot.Socket)
 
 	if boot.ExitWithStdin && stdin != nil {
 		go func() {

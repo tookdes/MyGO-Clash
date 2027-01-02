@@ -25,9 +25,10 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
 )
 
-// Hold the TCP port until the test is ready to apply. Both Mixed and DNS
-// also need the corresponding UDP port, which has a separate allocator.
-func reserveLocalPair(t *testing.T) net.Listener {
+// TCP and UDP have separate ephemeral allocators. Retain both sockets
+// until the handoff: DNS probes and UDP traffic can otherwise take a port
+// between checking availability and injecting the intentional conflict.
+func reserveLocalPair(t *testing.T) (net.Listener, net.PacketConn) {
 	t.Helper()
 	for range 16 {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -36,14 +37,13 @@ func reserveLocalPair(t *testing.T) net.Listener {
 		}
 		udp, err := net.ListenPacket("udp4", ln.Addr().String())
 		if err == nil {
-			_ = udp.Close()
-			t.Cleanup(func() { _ = ln.Close() })
-			return ln
+			t.Cleanup(func() { ln.Close(); udp.Close() })
+			return ln, udp
 		}
 		_ = ln.Close()
 	}
 	t.Fatal("cannot reserve a local TCP/UDP port")
-	return nil
+	return nil, nil
 }
 
 // A new connection per request, with no direct fallback, cookies or system
@@ -196,7 +196,9 @@ rules:
 		osPort.Store(int32(p.Port))
 		return nil
 	}
-	mixed, resolver, occupied := reserveLocalPair(t), reserveLocalPair(t), reserveLocalPair(t)
+	mixed, mixedUDP := reserveLocalPair(t)
+	resolver, dnsUDP := reserveLocalPair(t)
+	occupied, busy := reserveLocalPair(t)
 	firstPort, nextPort := mixed.Addr().(*net.TCPAddr).Port, occupied.Addr().(*net.TCPAddr).Port
 	addr := resolver.Addr().String()
 	v4 := localOrigin(t, "tcp4", "127.0.0.1:0")
@@ -233,7 +235,9 @@ rules:
 	}
 	configure(firstPort, 1)
 	_ = mixed.Close()
+	_ = mixedUDP.Close()
 	_ = resolver.Close()
+	_ = dnsUDP.Close()
 	if err := a.core.Start(ctx, coremgr.ServiceLauncher{Client: s}); err != nil {
 		t.Fatal(err)
 	}
@@ -300,11 +304,6 @@ rules:
 
 	// The candidate's TCP port is free but UDP is held. Neither the test OS
 	// proxy nor the real DNS responder may move until the full commit.
-	busy, err := net.ListenPacket("udp4", occupied.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer busy.Close()
 	_ = occupied.Close()
 	configure(nextPort, 2)
 	if err := a.applyConfig(ctx); !errors.As(err, &api) || api.Status != 409 || api.BindRetryID == "" {
@@ -339,7 +338,7 @@ rules:
 	if err := nodeB.Stream(inFlight, dst); err != nil {
 		t.Fatal(err)
 	}
-	// Leave one incomplete frame on the authenticated data path.
+	// Leave one incomplete frame on the verified data path.
 	if _, err := inFlight.Write(make([]byte, 32<<10)); err != nil {
 		t.Fatal(err)
 	}
@@ -348,6 +347,16 @@ rules:
 	}
 	if _, err := inFlight.Read(make([]byte, 1)); err == nil || os.IsTimeout(err) {
 		t.Fatalf("killed core did not tear down its TCP stream: %v", err)
+	}
+	// SIGKILL prevents the race detector from setting its own exit code.
+	// Wait for both output streams to drain before checking the old core.
+	select {
+	case <-child.done:
+		if bytes.Contains(child.log.Bytes(), []byte("WARNING: DATA RACE")) {
+			t.Errorf("data race before core crash:\n%s", child.log.String())
+		}
+	case <-ctx.Done():
+		t.Fatal("did not reap the killed core", ctx.Err())
 	}
 	awaitNative(t, "route withdrawal after crash", func() bool { return old.ctx.Err() != nil && osPort.Load() == 0 && a.probe() == nil })
 	awaitNative(t, "supervised restart", func() bool { return a.core.Client() != nil && int(osPort.Load()) == nextPort })
