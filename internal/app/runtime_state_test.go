@@ -195,6 +195,13 @@ func TestRuntimeFenceDeferredServiceProbe(t *testing.T) {
 		defer cancel()
 		a := &App{ctx: ctx}
 		var calls, starts int
+		// The initial call and every retry run under startMu. Snapshot all
+		// three fields under the same lock before advancing to another tick.
+		inspect := func() (int, int, bool) {
+			a.startMu.Lock()
+			defer a.startMu.Unlock()
+			return calls, starts, a.stopCoreRetry != nil
+		}
 		plan := func(context.Context) coreLaunchPlan {
 			calls++
 			if calls == 2 {
@@ -211,13 +218,13 @@ func TestRuntimeFenceDeferredServiceProbe(t *testing.T) {
 		}
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		if calls != 2 || starts != 0 {
-			t.Fatal("launched on stale positive probe", calls, starts)
+		if probes, launches, pending := inspect(); probes != 2 || launches != 0 || !pending {
+			t.Fatal("launched on stale positive probe or lost retry", probes, launches, pending)
 		}
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
-		if calls != 3 || starts != 1 || a.stopCoreRetry != nil {
-			t.Fatal("fresh service probe lost", calls, starts)
+		if probes, launches, pending := inspect(); probes != 3 || launches != 1 || pending {
+			t.Fatal("fresh service probe lost", probes, launches, pending)
 		}
 	})
 }
