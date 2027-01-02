@@ -1,0 +1,93 @@
+name: Native tests
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'test/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      test: ${{ steps.changes.outputs.test }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: changes
+        name: Skip only verified documentation-only changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # HEAD is the PR merge commit. Include both sides of renames and
+          # treat absent history (first push, force-push, dispatch) as code.
+          test=true
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --name-only --no-renames -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                docs/*|*.md) test=false ;;
+                *) test=true; break ;;
+              esac
+            done < "$RUNNER_TEMP/paths"
+          fi
+          echo "test=$test" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: preflight
+    if: needs.preflight.outputs.test == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-test, os: ubuntu-24.04, timeout: 6m }
+          - { name: macos-test, os: macos-15, timeout: 6m }
+          - { name: windows-test, os: windows-latest, timeout: 8m }
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Native toolchain
+        run: go env GOVERSION GOOS GOARCH CGO_ENABLED
+      # No Geo downloads, release keys or installer signing on PRs.
+      - name: Vet native sources and tests
+        run: go vet -mod=readonly -tags=with_gvisor ./...
+      - name: Test all packages natively
+        run: go test -mod=readonly -tags=with_gvisor -count=1 -shuffle=on -timeout=${{ matrix.timeout }} ./...
+      - name: Vet Windows ARM64 including winsetup
+        if: runner.os == 'Windows'
+        env:
+          GOARCH: arm64
+        run: go vet -mod=readonly -tags=with_gvisor ./...
+      - name: Race check all internal packages
+        if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: '1'
+        run: go test -mod=readonly -race -tags=with_gvisor -count=1 -timeout=8m ./internal/...
+      - name: Race check core desktop packages
+        if: runner.os != 'Linux'
+        env:
+          CGO_ENABLED: '1'
+        run: >-
+          go test -mod=readonly -race -tags=with_gvisor -count=1 -timeout=8m
+          ./internal/app ./internal/coremgr ./internal/profiles ./internal/service
+          ./internal/sysproxy ./internal/cloudsync ./internal/usage
