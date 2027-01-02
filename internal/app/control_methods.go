@@ -30,6 +30,7 @@ var controlHandlers map[string]controlHandler
 func init() {
 	controlHandlers = map[string]controlHandler{
 		"status":            ctlStatus,
+		"diagnostics":       ctlDiagnostics,
 		"proxies.list":      ctlProxies,
 		"proxies.select":    ctlSelect,
 		"proxies.delay":     ctlDelay,
@@ -572,7 +573,7 @@ func ctlDeleteProfile(ctx context.Context, a *App, raw json.RawMessage) (any, er
 
 // --- settings and switches
 
-// maskSettings returns a redacted snapshot for diagnostics and agent responses.
+// maskSettings returns a redacted settings snapshot for agent responses.
 // Clone the profile slices before editing so a caller can still use its original.
 func maskSettings(st config.Settings) config.Settings {
 	st.Subscriptions.SubStore = redact(st.Subscriptions.SubStore)

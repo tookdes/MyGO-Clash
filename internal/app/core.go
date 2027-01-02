@@ -15,6 +15,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 	"github.com/mygo-clash/mygo-clash/internal/easynet"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/paths"
@@ -78,17 +79,25 @@ func (a *App) recordService(ctx context.Context, st service.Status, err error) S
 	s := ServiceState{Supported: true, Updating: a.svcUpdating.Load()}
 	switch {
 	case err == nil:
-		s.Installed, s.Version = true, st.Version
+		s.Installed, s.Version, s.NetLeasePending = true, st.Version, st.NetLeasePending
 		s.Outdated = !compatibleService(st, service.UpdateKey)
 		s.Behind = !s.Outdated && serviceBehind(st.Version, Version)
 	case !errors.Is(err, service.ErrNotInstalled):
 		s.Installed, s.Error = true, err.Error()
 	}
 	if ctx.Err() == nil {
+		var previous ServiceState
 		a.updateState(func(state *AppState) {
+			previous = state.Service
 			state.Service = s
 			state.TunAvailable = state.Core.Privileged || s.Usable()
 		})
+		if serviceCode(previous) != serviceCode(s) {
+			a.note(serviceCode(s), err, 0, 0)
+		}
+		if s.NetLeasePending && !previous.NetLeasePending {
+			a.note(diag.LeasePartial, nil, 0, 0)
+		}
 	}
 	return s
 }
@@ -384,6 +393,11 @@ func (a *App) onCoreState(s coremgr.State) {
 			st.Tun = false
 		}
 	})
+	if s.Status == coremgr.StatusError && s.PID == 0 && s.Restarts > 0 {
+		a.note(diag.CoreExit, nil, 0, s.Restarts)
+	} else if s.Status == coremgr.StatusRunning {
+		a.note(diag.CoreReady, nil, 0, 0)
+	}
 	if lostTun && a.settings != nil {
 		// Never block the manager event lock on OS policy writes. applyWebRTC
 		// rereads live state under the same lock as final policy restoration.
@@ -778,6 +792,10 @@ func (a *App) applyWithIntent(ctx context.Context, initial *coreapi.Client, rout
 		return context.Canceled
 	}
 	a.lastRoutes = routes
+	a.note(diag.ApplyCommitted, nil, res.MixedPort, 0)
+	if listenerErr != nil {
+		a.note(tunCode(listenerErr), listenerErr, 0, 0)
+	}
 	if selectionErr != nil {
 		a.notify(Notice{Level: "warning", Message: selectionErr.Error(), Page: "profiles"})
 		go a.retrySelections(c, rt.ProfileUID, now)

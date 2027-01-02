@@ -84,16 +84,17 @@ type Status struct {
 	Version  string `json:"version"`
 	Revision int    `json:"revision"`
 	// Updates reports that the service updates itself (see Client.Update).
-	Updates     bool      `json:"updates"`
-	UpdateKey   string    `json:"updateKey,omitempty"` // public key only
-	Name        string    `json:"name"`
-	PID         int       `json:"pid"`
-	StartedAt   time.Time `json:"startedAt"`
-	CoreRunning bool      `json:"coreRunning"`
-	CorePID     int       `json:"corePid,omitempty"`
-	CoreID      string    `json:"coreId,omitempty"` // fingerprint of this launch, not the request nonce
-	CoreError   string    `json:"coreError,omitempty"`
-	Home        string    `json:"home"`
+	Updates         bool      `json:"updates"`
+	UpdateKey       string    `json:"updateKey,omitempty"` // public key only
+	Name            string    `json:"name"`
+	PID             int       `json:"pid"`
+	StartedAt       time.Time `json:"startedAt"`
+	CoreRunning     bool      `json:"coreRunning"`
+	CorePID         int       `json:"corePid,omitempty"`
+	CoreID          string    `json:"coreId,omitempty"` // fingerprint of this launch, not the request nonce
+	CoreError       string    `json:"coreError,omitempty"`
+	NetLeasePending bool      `json:"netLeasePending,omitempty"` // last Linux lifecycle sweep could not confirm cleanup
+	Home            string    `json:"home"`
 }
 
 // StartRequest starts the core.

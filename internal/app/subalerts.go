@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
 )
 
@@ -39,6 +40,7 @@ func (a *App) rollbackFailedProfile(ctx context.Context, applyErr error, uid str
 	if !ok {
 		return false
 	}
+	a.note(diag.ApplyRollback, applyErr, 0, 0)
 	a.notify(Notice{Level: "warning", Message: fmt.Sprintf(tr(a, "profileRolledBack"), cur.Name), Detail: applyErr.Error(), Page: "profiles", Important: true})
 	return true
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/corehost"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 	"github.com/mygo-clash/mygo-clash/internal/logx"
 	"github.com/mygo-clash/mygo-clash/internal/paths"
 	"github.com/mygo-clash/mygo-clash/internal/profiles"
@@ -84,6 +85,7 @@ type App struct {
 	alertsOnce sync.Once
 	geo        *geoCache
 	logs       *logRing
+	timeline   diag.Timeline
 
 	ts     *tailscaleManager
 	et     *easyTierManager
@@ -892,6 +894,7 @@ func (a *App) scheduleWake() {
 		if !a.nudgeWakeGuard(id) {
 			return
 		}
+		a.note(diag.Wake, nil, 0, 0)
 		// Do not tear down a functioning TUN while the physical interface
 		// is still associating or acquiring its first address.
 		if before != nil && a.settings.Get().Tun.Enabled && !a.awaitWakeLink(id, epoch, uplinkReady) {

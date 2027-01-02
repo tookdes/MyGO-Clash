@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 )
 
 var errTunProbe = errors.New("cannot verify the TUN interface")
@@ -237,6 +238,7 @@ func (a *App) reopenTun(ctx context.Context, c *coreapi.Client, epoch uint64, at
 	}
 	job, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	a.note(diag.TunReopen, nil, 0, attempt+1)
 	res, err := c.ReopenTun(job, want.Revision)
 	if !a.sameTun(c, epoch) {
 		return context.Canceled
@@ -358,6 +360,7 @@ func (a *App) publishTunCheck(c *coreapi.Client, err error) {
 		}
 	})
 	if changed {
+		a.note(tunCode(err), err, 0, 0)
 		a.applyWebRTC(a.settings.Get())
 	}
 	if warn {

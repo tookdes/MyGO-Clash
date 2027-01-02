@@ -111,6 +111,7 @@ func one(o opts, what string) (string, error) {
 
 var commands = []command{
 	{name: "status", summary: "core, system proxy, TUN, mode, profile and the exit node", method: "status", human: printStatus},
+	{name: "diagnostics", summary: "redacted runtime and recovery report (no clipboard write)", method: "diagnostics", human: printJSON},
 	{name: "groups", args: "[group]", summary: "proxy groups, or the nodes of one", method: "proxies.list",
 		build: func(o opts) (any, error) {
 			m := map[string]any{}

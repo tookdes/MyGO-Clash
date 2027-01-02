@@ -319,6 +319,9 @@ rules: ['IP-CIDR,198.51.100.10/32,NodeA,no-resolve', 'MATCH,REJECT']
 		if st.PID != server.Process.Pid || (scenario == "core-kill") != (st.CoreError != "") {
 			t.Fatalf("unexpected exit classification (crash=%t): %s", crash, st.CoreError)
 		}
+		if st.NetLeasePending {
+			t.Fatalf("%s: service reported an unresolved rule lease", scenario)
+		}
 		if _, err := net.InterfaceByName("mygo-ci0"); err == nil || len(table2022(t)) != 0 {
 			t.Fatal("TUN interface or table 2022 survived core exit")
 		}

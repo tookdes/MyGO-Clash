@@ -183,6 +183,8 @@ func TestRunCLI(t *testing.T) {
 		switch r.Method {
 		case "status":
 			return Response{Result: json.RawMessage(`{"app":"MyGO-Clash","version":"1","core":{"status":"running"},"mode":"rule","profile":{"name":"P"},"exit":{"chain":["Proxy"],"node":"HK","delay":42}}`)}
+		case "diagnostics":
+			return Response{Result: json.RawMessage(`{"Timeline":[{"code":"APPLY_BUDGET_PAUSED"}]}`)}
 		case "sysproxy.set":
 			return Response{Result: r.Args}
 		}
@@ -196,6 +198,9 @@ func TestRunCLI(t *testing.T) {
 	}
 	if code, out, _ := run("status"); code != 0 || !strings.Contains(out, "Proxy → HK (42 ms)") {
 		t.Fatalf("%d %s", code, out)
+	}
+	if code, out, _ := run("diagnostics"); code != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "APPLY_BUDGET_PAUSED") {
+		t.Fatalf("diagnostics: %d %s", code, out)
 	}
 	if code, out, _ := run("--json", "proxy", "on"); code != 0 || !strings.Contains(out, `"on": true`) {
 		t.Fatalf("%d %s", code, out)

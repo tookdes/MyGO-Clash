@@ -63,7 +63,8 @@ type ServiceState struct {
 	// Updating reports that the app is updating the service quietly: as
 	// it restarts, it does not answer for a few seconds, which is no
 	// reason to offer to install it.
-	Updating bool `json:"updating,omitempty"`
+	Updating        bool `json:"updating,omitempty"`
+	NetLeasePending bool `json:"netLeasePending,omitempty"`
 }
 
 // Usable reports whether the core can run in the service: it is installed,

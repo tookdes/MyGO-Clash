@@ -16,6 +16,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 	"github.com/mygo-clash/mygo-clash/internal/enhance"
 	"github.com/mygo-clash/mygo-clash/internal/service"
 	"github.com/mygo-clash/mygo-clash/internal/sysproxy"
@@ -995,9 +996,11 @@ func (a *App) repairSystemProxy(want sysproxy.Proxy) error {
 func (a *App) watchSystemProxy(spec sysProxySpec) {
 	if spec.guard && a.setSysProxy == nil {
 		a.guard.OnRepair = func(current sysproxy.Proxy) {
+			a.note(diag.ProxyRepair, nil, spec.want.Port, 0)
 			log.Printf("system proxy: guard restored port=%d PAC=%t (previous OS-enabled=%t PAC=%t)", spec.want.Port, spec.want.PAC != "", current.Enabled, current.PAC != "")
 		}
 		a.guard.OnContention = func() {
+			a.note(diag.ProxyContention, nil, spec.want.Port, 0)
 			log.Printf("system proxy: repeated external changes; slowing guard repairs while retaining takeover")
 			if !a.stopping() && a.settings.Get().SystemProxy.Guard {
 				a.notify(Notice{Level: "warning", Message: locales.SettingsGuardContention(), Page: "settings/network"})
@@ -1005,6 +1008,7 @@ func (a *App) watchSystemProxy(spec sysProxySpec) {
 		}
 		a.guard.OnFail = func(err error) {
 			if !errors.Is(err, context.Canceled) {
+				a.note(diag.ProxyFailed, err, spec.want.Port, 0)
 				a.notify(Notice{Level: "warning", Message: tr(a, "sysproxyFailed"), Detail: err.Error(), Page: "settings/network"})
 			}
 		}

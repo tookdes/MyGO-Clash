@@ -18,6 +18,7 @@ import (
 	"github.com/mygo-clash/mygo-clash/internal/app/locales"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
 	"github.com/mygo-clash/mygo-clash/internal/coremgr"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 )
 
 // Only failures that belong to a specific generated profile may trigger
@@ -110,6 +111,13 @@ func transientApplyError(err error) bool {
 
 func (a *App) prepareApplyRetry(p *applyRecovery, err error, port int) {
 	p.failures++
+	defer func() {
+		code := diag.ApplyRetry
+		if p.bindID != "" || p.busyPort != 0 {
+			code = diag.ApplyConflict
+		}
+		a.note(code, err, port, p.failures)
+	}()
 	var api *coreapi.APIError
 	if !errors.As(err, &api) || api.Status != http.StatusConflict {
 		return
@@ -320,6 +328,7 @@ func (a *App) scheduleApplyRecovery(p *applyRecovery) {
 	if p.conflicts >= 5 || p.failures >= maxApplyFailures {
 		a.retireApplyRetry(p)
 		a.applyPaused = p.client
+		a.note(diag.ApplyPaused, nil, p.busyPort, p.failures)
 		a.updateState(func(s *AppState) { s.ApplyPaused = true })
 		if p.bindID != "" || p.busyPort != 0 || p.id != "" {
 			a.armPausedProbe(p)

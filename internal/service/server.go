@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
@@ -49,11 +50,12 @@ type server struct {
 	paths   Paths
 	started time.Time
 
-	updating  sync.Mutex // one update at a time
-	staged    *[32]byte  // only this service's successfully verified executable
-	lifecycle sync.Mutex // serialize whole stop/start pairs, not just assignment of the PID
-	peers     sync.Map   // net.Conn -> *peerMonitor; closed even on malformed HTTP
-	owner     *launchOwner
+	updating     sync.Mutex // one update at a time
+	staged       *[32]byte  // only this service's successfully verified executable
+	lifecycle    sync.Mutex // serialize whole stop/start pairs, not just assignment of the PID
+	peers        sync.Map   // net.Conn -> *peerMonitor; closed even on malformed HTTP
+	owner        *launchOwner
+	leasePending atomic.Bool // result of the last lifecycle sweep; never a live OS probe
 
 	mu       sync.Mutex
 	core     *exec.Cmd
@@ -79,7 +81,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := prepareDirs(p); err != nil {
 		return err
 	}
-	recoverNetwork(p)
 	cleanUpdate(p)
 	s := &server{
 		cfg:     cfg,
@@ -88,6 +89,7 @@ func Run(ctx context.Context, cfg Config) error {
 		tail:    logx.NewTail(30),
 		logFile: &logx.RotatingFile{Path: filepath.Join(p.Logs, "core.log"), MaxSize: 8 << 20, MaxFiles: 3},
 	}
+	s.recoverNetwork()
 	coreAddr := p.CoreSocket
 	s.proxy = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -191,6 +193,7 @@ func (s *server) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := Status{Version: Version, Revision: Revision, Updates: UpdateKey != "", UpdateKey: UpdateKey, Name: s.cfg.Slug, PID: os.Getpid(), StartedAt: s.started, Home: s.paths.Home}
+	st.NetLeasePending = s.leasePending.Load()
 	if s.core != nil {
 		// Only an unexpected exit leaves a failed command. A deliberate
 		// stop clears it and must not look like a crash to the supervisor.
@@ -421,8 +424,10 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 // exitRestart is the status the service exits with to be started again.
 const exitRestart = 75
 
-func recoverNetwork(p Paths) {
-	if err := netlease.Sweep(filepath.Dir(p.CoreSocket)); err != nil {
+func (s *server) recoverNetwork() {
+	err := netlease.Sweep(filepath.Dir(s.paths.CoreSocket))
+	s.leasePending.Store(err != nil)
+	if err != nil {
 		// Keep status and Mixed available. TUN refuses to install on an
 		// unresolved journal; neither startup nor exit forgets the debt.
 		log.Printf("NETLEASE_CLEANUP_PARTIAL: %v", err)
@@ -430,7 +435,7 @@ func recoverNetwork(p Paths) {
 }
 
 func (s *server) startCore(req StartRequest) error {
-	recoverNetwork(s.paths)
+	s.recoverNetwork()
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -467,7 +472,7 @@ func (s *server) startCore(req StartRequest) error {
 		err := cmd.Wait()
 		// Never publish an idle slot until the old process is gone and its
 		// one bounded cleanup attempt has completed. Do not hold s.mu here.
-		recoverNetwork(s.paths)
+		s.recoverNetwork()
 		s.mu.Lock()
 		if s.core == cmd {
 			msg := "exited"

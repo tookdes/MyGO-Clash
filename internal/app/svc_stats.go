@@ -20,6 +20,7 @@ import (
 
 	"github.com/mygo-clash/mygo-clash/internal/config"
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 	"github.com/mygo-clash/mygo-clash/internal/secure"
 	"github.com/mygo-clash/mygo-clash/internal/usage"
 )
@@ -644,6 +645,7 @@ func (a *App) ownUsageSnapshot() ([]byte, time.Time, error) {
 	if o.data == nil || o.day != day {
 		data, updated, err := a.usage.DailyCompact(60)
 		if err != nil {
+			a.timeline.Record(diag.StatsProtected, diag.Detail{}, err)
 			return nil, time.Time{}, err
 		}
 		r := remoteStats{Name: a.syncer.deviceName(), OS: currentOS(), Updated: updated, Usage: data}
@@ -653,6 +655,7 @@ func (a *App) ownUsageSnapshot() ([]byte, time.Time, error) {
 		}
 		o.day, o.updated = day, updated
 	} else if err := a.usage.SnapshotError(); err != nil {
+		a.timeline.Record(diag.StatsProtected, diag.Detail{}, err)
 		return nil, time.Time{}, err
 	}
 	return o.data, o.updated, nil

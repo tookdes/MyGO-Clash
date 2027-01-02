@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mygo-clash/mygo-clash/internal/coreapi"
+	"github.com/mygo-clash/mygo-clash/internal/diag"
 )
 
 // mixedOutage never retains credentials or YAML. A failed local listener
@@ -114,6 +115,7 @@ func (a *App) markMixedOffline(c *coreapi.Client, cause error) {
 	}
 	p := &mixedOutage{client: c, id: a.mixedID, port: a.mixedPort, message: cause.Error()}
 	a.mixedRetry = p
+	a.note(diag.MixedOffline, cause, p.port, 0)
 	a.updateState(func(s *AppState) { s.MixedPort, s.ConfigError = 0, p.message })
 	// A working TUN is usable without a mixed listener. Do not cancel its
 	// health checks or weaken the policy for the whole session.
@@ -179,6 +181,7 @@ func (a *App) resumeMixed(p *mixedOutage) {
 		a.watchReadySession(p.client)
 		a.ts.coreReady()
 	}
+	a.note(diag.MixedRecovered, nil, p.port, 0)
 	st := a.settings.Get()
 	a.applyReadyProxy(st)
 	if st.Tun.Enabled && !a.snapshot().Tun && a.core.State().Privileged {

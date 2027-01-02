@@ -43,6 +43,8 @@ func (m Method) Tool() string {
 var Methods = []Method{
 	{Name: "status", ReadOnly: true,
 		Desc: "Overall state of MyGO-Clash: core status, system proxy, TUN, outbound mode, current profile, the exit node the main group goes through, mixed port and current speed."},
+	{Name: "diagnostics", ReadOnly: true,
+		Desc: "Redacted runtime, recovery and ownership summary with recent typed events. No raw logs, profiles, credentials or clipboard writes."},
 	{Name: "proxies.list", ReadOnly: true,
 		Desc: "Proxy groups with their selected member and members (type, last delay in ms: 0 failed, -1 untested). Pass group to list only that group's nodes.",
 		Params: []Param{
