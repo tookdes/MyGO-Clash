@@ -98,6 +98,7 @@ type host struct {
 	sequences               atomic.Pointer[sequenceManager]
 	stateMu                 sync.RWMutex // never held during parsing, downloads or network operations
 	stage                   string
+	geoPreparing            int
 	hash                    string
 	appliedAt               time.Time
 	receipt                 *coreapi.ApplyResponse // immutable, guarded by stateMu; never retain request credentials
@@ -306,10 +307,7 @@ func (h *host) routes(r chi.Router) {
 	r.Patch(coreapi.PathGeneral, h.general)
 	r.Post(coreapi.PathGeoUpdate, h.geoUpdate)
 	r.Get(coreapi.PathGeoFiles, func(w mhttp.ResponseWriter, r *mhttp.Request) {
-		h.applyMu.Lock()
-		files := h.geo.files(h.boot.Mode)
-		h.applyMu.Unlock()
-		writeJSON(w, http.StatusOK, files)
+		writeJSON(w, http.StatusOK, h.geo.files(h.boot.Mode))
 	})
 	r.Post(coreapi.PathEasyTierDNS, h.updateEasyTierDNS)
 	r.Get(coreapi.PathEasyTier, func(w mhttp.ResponseWriter, r *mhttp.Request) {
@@ -421,10 +419,19 @@ func (h *host) setStage(stage string) {
 	h.stateMu.Unlock()
 }
 
+func (h *host) addGeoPreparing(delta int) {
+	h.stateMu.Lock()
+	h.geoPreparing += delta
+	h.stateMu.Unlock()
+}
+
 func (h *host) health(w mhttp.ResponseWriter, r *mhttp.Request) {
 	id := r.URL.Query().Get("apply")
 	h.stateMu.RLock()
 	hash, at, stage := h.hash, h.appliedAt, h.stage
+	if stage == "" && h.geoPreparing > 0 {
+		stage = "geo"
+	}
 	var receipt *coreapi.ApplyResponse
 	if id != "" && h.receipt != nil && h.receipt.ID == id && stage == "" {
 		receipt = h.receipt
@@ -455,21 +462,33 @@ func (h *host) apply(w mhttp.ResponseWriter, r *mhttp.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("invalid apply ID"))
 		return
 	}
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
-
 	ctx, cancel := h.operation(r.Context())
 	defer cancel()
-	defer h.setStage("")
-	h.blockedBind = nil
-	h.setStage("geo")
+	geoActive := true
+	h.addGeoPreparing(1)
+	defer func() {
+		if geoActive {
+			h.addGeoPreparing(-1)
+		}
+	}()
 	plan, err := h.geo.prepare(ctx, h.boot.Mode, req.Config)
 	if err != nil {
 		log.Errorln("[Core] apply: %v", err)
 		writeError(w, http.StatusFailedDependency, err)
 		return
 	}
+
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	defer h.setStage("")
+	h.blockedBind = nil
 	h.setStage("parse")
+	h.addGeoPreparing(-1)
+	geoActive = false
+	if err := ctx.Err(); err != nil {
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
 	cfg, err := executor.ParseWithBytes([]byte(req.Config))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -711,12 +730,16 @@ func (h *host) validate(w mhttp.ResponseWriter, r *mhttp.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
 	ctx, cancel := h.operation(r.Context())
 	defer cancel()
 	if _, err := h.geo.prepare(ctx, h.boot.Mode, req.Config); err != nil {
 		writeError(w, http.StatusFailedDependency, err)
+		return
+	}
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		writeError(w, http.StatusRequestTimeout, err)
 		return
 	}
 	cfg, err := executor.ParseWithBytes([]byte(req.Config))
@@ -764,11 +787,11 @@ func (h *host) general(w mhttp.ResponseWriter, r *mhttp.Request) {
 }
 
 func (h *host) geoUpdate(w mhttp.ResponseWriter, r *mhttp.Request) {
-	if !h.applyMu.TryLock() {
-		writeError(w, http.StatusConflict, errors.New("configuration or database update in progress"))
+	if !h.geo.updateMu.TryLock() {
+		writeError(w, http.StatusConflict, errors.New("database update in progress"))
 		return
 	}
-	defer h.applyMu.Unlock()
+	defer h.geo.updateMu.Unlock()
 	ctx, cancel := h.operation(r.Context())
 	defer cancel()
 	if err := h.geo.update(ctx); err != nil {

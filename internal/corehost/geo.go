@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	geo "github.com/metacubex/mihomo/component/geodata"
@@ -132,12 +134,24 @@ func planGeo(cfg *yamlx.Map) geoPlan {
 	return p
 }
 
-// geoStore is serialized with parsing and apply. Only cache expensive DAT
+type geoFlight struct {
+	done   chan struct{}
+	source string
+	err    error
+}
+
+// geoStore coordinates Geo database validation, scheduling, and downloads
+// independently of host.applyMu. mu is a leaf lock protecting checked, plan,
+// next, and flights for short in-memory accesses only; it is never held across
+// network I/O, disk Sync, os.Lstat, or geocheck.Check. Only cache expensive DAT
 // validation; MMDBs must actually open under the current process identity.
 type geoStore struct {
-	checked map[string]os.FileInfo
-	plan    geoPlan
-	next    time.Time
+	mu       sync.Mutex
+	updateMu sync.Mutex
+	checked  map[string]os.FileInfo
+	plan     geoPlan
+	next     time.Time
+	flights  map[string]*geoFlight
 }
 
 func (g *geoStore) check(path, key string) error {
@@ -148,17 +162,106 @@ func (g *geoStore) check(path, key string) error {
 	if err != nil {
 		return err
 	}
-	if old := g.checked[path]; old != nil && os.SameFile(old, fi) && old.Size() == fi.Size() && fi.ModTime() == old.ModTime() {
+	g.mu.Lock()
+	old := g.checked[path]
+	g.mu.Unlock()
+	if old != nil && os.SameFile(old, fi) && old.Size() == fi.Size() && fi.ModTime() == old.ModTime() {
 		return nil
 	}
 	if err := geocheck.Check(path, key); err != nil {
 		return err
 	}
+	g.mu.Lock()
 	if g.checked == nil {
 		g.checked = make(map[string]os.FileInfo)
 	}
 	g.checked[path] = fi
+	g.mu.Unlock()
 	return nil
+}
+
+func (g *geoStore) invalidateChecked(path string) {
+	g.mu.Lock()
+	delete(g.checked, path)
+	g.mu.Unlock()
+}
+
+func (g *geoStore) snapshotPlan() geoPlan {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return geoPlan{
+		need:     maps.Clone(g.plan.need),
+		sources:  maps.Clone(g.plan.sources),
+		interval: g.plan.interval,
+	}
+}
+
+func (g *geoStore) due(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.plan.interval > 0 && !now.Before(g.next)
+}
+
+func (g *geoStore) scheduleNext() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.next = time.Now().Add(g.plan.interval)
+}
+
+func geoSourceKey(f geoFile, preferred string) string {
+	if _, custom := geoSources(f, preferred); custom {
+		return preferred
+	}
+	return ""
+}
+
+// doFlight coordinates per-database writes/downloads so concurrent prepare and
+// update calls targeting the same database do not download the same file twice.
+func (g *geoStore) doFlight(ctx context.Context, f geoFile, path, preferred string, fn func() error) error {
+	source := geoSourceKey(f, preferred)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		g.mu.Lock()
+		if flight, ok := g.flights[path]; ok {
+			g.mu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err == nil && flight.source == source {
+					return nil
+				}
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		flight := &geoFlight{
+			done:   make(chan struct{}),
+			source: source,
+		}
+		if g.flights == nil {
+			g.flights = make(map[string]*geoFlight)
+		}
+		g.flights[path] = flight
+		g.mu.Unlock()
+
+		var err error
+		func() {
+			defer func() {
+				g.mu.Lock()
+				flight.err = err
+				delete(g.flights, path)
+				if err == nil {
+					delete(g.checked, path)
+				}
+				g.mu.Unlock()
+				close(flight.done)
+			}()
+			err = fn()
+		}()
+		return err
+	}
 }
 
 func databasePath(f geoFile) (string, error) {
@@ -238,6 +341,7 @@ func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string
 			placeErr := place(ctx, path, r, f.key)
 			_ = r.Close()
 			if placeErr == nil {
+				g.invalidateChecked(path)
 				log.Infoln("[Geo] %s from %s", path, alias)
 				return nil
 			}
@@ -246,6 +350,7 @@ func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string
 	}
 	if b, ok := geodata.Read(f.name); ok {
 		if e := place(ctx, path, bytes.NewReader(b), f.key); e == nil {
+			g.invalidateChecked(path)
 			log.Infoln("[Geo] %s from the app", path)
 			return nil
 		} else if !errors.Is(e, geocheck.Invalid) {
@@ -258,7 +363,13 @@ func (g *geoStore) ensure(ctx context.Context, f geoFile, path, preferred string
 		}
 		return err
 	}
-	if e := fetchGeo(ctx, f, path, preferred, false); e != nil {
+	_, custom := geoSources(f, preferred)
+	if e := g.doFlight(ctx, f, path, preferred, func() error {
+		if !custom && g.check(path, f.key) == nil {
+			return nil
+		}
+		return fetchGeo(ctx, f, path, preferred, false)
+	}); e != nil {
 		return errors.Join(err, e)
 	}
 	return nil
@@ -322,15 +433,21 @@ func fetchGeo(ctx context.Context, f geoFile, path, preferred string, running bo
 	return errors.Join(errs...)
 }
 
+var geoTransport = defaultGeoTransport
+
+func defaultGeoTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 6 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 8 * time.Second, DisableKeepAlives: true,
+	}
+}
+
 func download(ctx context.Context, raw, path, key string, viaCore bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return err
 	}
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 6 * time.Second}).DialContext,
-		TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 8 * time.Second, DisableKeepAlives: true,
-	}
+	tr := geoTransport()
 	if viaCore {
 		tunnel := inner.GetTunnel()
 		tr.Proxy = nil
@@ -406,6 +523,8 @@ func place(ctx context.Context, path string, r io.Reader, key string) error {
 }
 
 func (g *geoStore) commit(plan geoPlan) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.plan.interval != plan.interval || g.next.IsZero() {
 		g.next = time.Now().Add(plan.interval)
 	}
@@ -416,12 +535,13 @@ func (g *geoStore) commit(plan geoPlan) {
 // registers its ticker. Use one host-owned job and the same verified writer
 // for manual and automatic updates. Never unlink a mapped file to make room.
 func (g *geoStore) update(ctx context.Context) error {
+	plan := g.snapshotPlan()
 	var errs []error
 	for _, f := range databases {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		active := g.plan.need[f.key]
+		active := plan.need[f.key]
 		switch f.key {
 		case "asn":
 			active = active || geo.ASNEnable()
@@ -437,7 +557,10 @@ func (g *geoStore) update(ctx context.Context) error {
 		}
 		path, err := databasePath(f)
 		if err == nil {
-			err = fetchGeo(ctx, f, path, g.plan.sources[f.key], true)
+			preferred := plan.sources[f.key]
+			err = g.doFlight(ctx, f, path, preferred, func() error {
+				return fetchGeo(ctx, f, path, preferred, true)
+			})
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s %s: %w", f.key, path, err))
@@ -446,7 +569,9 @@ func (g *geoStore) update(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	g.mu.Lock()
 	g.next = time.Now().Add(g.plan.interval)
+	g.mu.Unlock()
 	return errors.Join(errs...)
 }
 
@@ -458,19 +583,19 @@ func (h *host) autoGeo(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			if !h.applyMu.TryLock() {
+			if !h.geo.updateMu.TryLock() {
 				continue
 			}
-			if ctx.Err() == nil && h.geo.plan.interval > 0 && !now.Before(h.geo.next) {
+			if ctx.Err() == nil && h.geo.due(now) {
 				job, cancel := context.WithTimeout(ctx, 110*time.Second)
 				if err := h.geo.update(job); err != nil && ctx.Err() == nil {
 					// A job timeout must not turn the minute ticker into a retry loop.
-					h.geo.next = time.Now().Add(h.geo.plan.interval)
+					h.geo.scheduleNext()
 					log.Warnln("[Geo] automatic update: %v", err)
 				}
 				cancel()
 			}
-			h.applyMu.Unlock()
+			h.geo.updateMu.Unlock()
 		}
 	}
 }
