@@ -5,11 +5,14 @@ package app
 import (
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
-func startupSocket(t *testing.T) (string, net.Listener) {
+func configureTestCore(*exec.Cmd) {}
+
+func startupAddress(t *testing.T) string {
 	t.Helper()
 	// Keep the path short enough for macOS sockaddr_un.
 	dir, err := os.MkdirTemp("", "mc")
@@ -17,7 +20,12 @@ func startupSocket(t *testing.T) (string, net.Listener) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "api")
+	return filepath.Join(dir, "api")
+}
+
+func startupSocket(t *testing.T) (string, net.Listener) {
+	t.Helper()
+	sock := startupAddress(t)
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

@@ -48,6 +48,14 @@ func startupApp(t *testing.T, handler http.Handler) (*App, *startupLauncher) {
 	srv := &http.Server{Handler: handler}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
+	a := isolatedStartupApp(t, sock, "proxies: []\nproxy-groups: []\nrules: [MATCH]\n")
+	a.profiles.RecordSelection("G", "B")
+	return a, &startupLauncher{}
+}
+
+// Share the headless application, not the simulated core or its responses.
+func isolatedStartupApp(t *testing.T, sock, content string) *App {
+	t.Helper()
 	a := newDashTestApp(t)
 	if _, _, err := a.settings.Update(func(s *config.Settings) { s.Notifications = false }); err != nil {
 		t.Fatal(err)
@@ -62,19 +70,18 @@ func startupApp(t *testing.T, handler http.Handler) (*App, *startupLauncher) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item, err := a.profiles.Create(a.ctx, profiles.NewProfile{Type: profiles.TypeLocal, Name: "offline", Content: "proxies: []\nproxy-groups: []\nrules: [MATCH]\n"})
+	item, err := a.profiles.Create(a.ctx, profiles.NewProfile{Type: profiles.TypeLocal, Name: "offline", Content: content})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = a.profiles.SetCurrent(item.UID); err != nil {
 		t.Fatal(err)
 	}
-	a.profiles.RecordSelection("G", "B")
 	a.ts = newTailscaleManager(a)
 	a.et = &easyTierManager{a: a}
 	a.core = &coremgr.Manager{Bootstrap: func(string) coreapi.Bootstrap { return coreapi.Bootstrap{Socket: sock} }, OnState: a.onCoreState, OnReady: a.onCoreReady}
 	t.Cleanup(func() { a.core.Stop(context.Background()) })
-	return a, &startupLauncher{}
+	return a
 }
 
 func TestStartupBarrierAndRestart(t *testing.T) {
